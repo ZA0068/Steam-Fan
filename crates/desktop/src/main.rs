@@ -57,7 +57,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static
 
 // ---------------------------------------------------------------- library
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct ArtView {
     /// `art://` address with a version, so a changed picture is loaded again.
     cover: Option<String>,
@@ -85,6 +85,8 @@ struct VersionView {
     old: bool,
     /// the program it starts
     program: String,
+    /// a game of its own, placed softly as a version of this one (its page is its own)
+    soft: bool,
     /// What it shows: its own pictures, else the newest version's, else the game's.
     art: ArtView,
     /// The pictures it has of its own.
@@ -130,6 +132,16 @@ struct GameView {
     art: ArtView,
     /// Soft groups (collections) it's in.
     tags: Vec<String>,
+    /// Placed softly somewhere else: where its folder really is, and the placement.
+    soft: Option<SoftView>,
+}
+
+#[derive(Serialize)]
+struct SoftView {
+    /// its folder's group and name on the shelf
+    group: String,
+    name: String,
+    place: artwork::Place,
 }
 
 #[derive(Serialize)]
@@ -257,11 +269,14 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         art: shown_view(&shown, &tid, Some(&v.id)),
                         own_art: shown.own(&v.id),
                         own_info: steam_fan_core::own::info(v) != artwork::Info::default(),
+                        soft: false,
                     })
                     .collect();
                 // a game in versions shows the version Play uses (its own pictures, the newest's, the game's)
                 let art = if t.versions.is_empty() { shown_view(&shown, &tid, None) } else { shown_view(&shown, &tid, Some(&t.game.id)) };
-                let tags = artwork::info(&t.game).tags;
+                let info = artwork::info(&t.game);
+                let tags = info.tags;
+                let place = info.place;
                 // before Steam's library is updated, a version's old Steam entry stands for the game
                 if !ids.contains_key(&t.id()) {
                     if let Some(a) = t.versions.iter().find_map(|v| ids.get(&v.id).copied()) {
@@ -276,9 +291,14 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                 } else {
                     (library::is_installed(&cfg, &g), None)
                 };
+                // placed softly: shown under its new group and name, its folder stays
+                let soft = (!place.is_empty()).then(|| SoftView { group: g.group.clone(), name: g.name.clone(), place: place.clone() });
+                let shown_name = if place.name.is_empty() { g.name.clone() } else { place.name.clone() };
+                let shown_group = if place.shown_group().is_empty() { g.group.clone() } else { place.shown_group().to_string() };
                 GameView {
                     art,
                     tags,
+                    soft,
                     steam_id: if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.title_id()).copied() },
                     kind_label: g.kind.label(),
                     playable: g.kind == Kind::Steam || !g.program.is_empty(),
@@ -288,14 +308,14 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                     version: if g.version.is_empty() { String::new() } else { g.version_label() },
                     version_id: g.id.clone(),
                     id: g.title_id(),
-                    name: g.name,
+                    name: shown_name,
                     in_collection: g.version.is_empty() && matches!(g.kind, Kind::Fan | Kind::NonSteam) && g.rel.split('/').count() >= 3,
                     version_folder: g.version,
                     versions,
                     pinned,
                     newest_marked,
                     kind: g.kind,
-                    group: g.group,
+                    group: shown_group,
                     system: g.system,
                     platform: g.platform,
                     program: g.program,
@@ -305,6 +325,58 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                 }
             })
             .collect();
+        // games placed softly as versions of another: in that game's version list, not on their own
+        let mut views: Vec<GameView> = views;
+        let members: Vec<(String, VersionView)> = views
+            .iter()
+            .filter_map(|v| {
+                let p = &v.soft.as_ref()?.place;
+                (!p.version_of.is_empty()).then(|| {
+                    (
+                        p.version_of.clone(),
+                        VersionView {
+                            id: v.id.clone(),
+                            folder: String::new(),
+                            label: if p.label.is_empty() { v.soft.as_ref().unwrap().name.clone() } else { p.label.clone() },
+                            on_pc: v.on_pc,
+                            playable: v.playable,
+                            built: 0,
+                            old: false,
+                            program: v.program.clone(),
+                            art: v.art.clone(),
+                            own_art: vec![],
+                            own_info: false,
+                            soft: true,
+                        },
+                    )
+                })
+            })
+            .collect();
+        let hosts: std::collections::HashSet<String> = views.iter().map(|v| v.id.clone()).collect();
+        let placed: std::collections::HashSet<String> = members.iter().filter(|(h, _)| hosts.contains(h)).map(|(_, m)| m.id.clone()).collect();
+        for (host, m) in members {
+            if let Some(h) = views.iter_mut().find(|v| v.id == host) {
+                // a game without versions shows itself first, then the ones placed with it
+                if h.versions.is_empty() {
+                    h.versions.push(VersionView {
+                        id: h.version_id.clone(),
+                        folder: String::new(),
+                        label: h.name.clone(),
+                        on_pc: h.on_pc,
+                        playable: h.playable,
+                        built: 0,
+                        old: false,
+                        program: h.program.clone(),
+                        art: h.art.clone(),
+                        own_art: vec![],
+                        own_info: false,
+                        soft: false,
+                    });
+                }
+                h.versions.push(m);
+            }
+        }
+        views.retain(|v| !placed.contains(&v.id));
         Ok(LibraryView {
             games: views,
             shelf: cfg.shelf().display().to_string(),
@@ -698,6 +770,33 @@ async fn relocate_title(app: State<'_, App>, id: String, kind: Kind, group: Stri
         let t = find_title(&id)?;
         let mut db = db()?;
         library::relocate_title(&cfg, &mut db, &t, kind, &group, &name).map_err(err)
+    })
+    .await
+}
+
+/// Place a game softly (nothing moves on the shelf): shown in another group, under another
+/// name, or as a version of another game. `None`: back to where its folder is.
+#[tauri::command]
+async fn place_set(app: State<'_, App>, id: String, place: Option<artwork::Place>) -> Res<()> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let t = find_title(&id)?;
+        library::set_place(&cfg, &t, place).map_err(err)?;
+        let db = db()?;
+        db.log(&t.id(), "placed softly (its folder stays)");
+        Ok(())
+    })
+    .await
+}
+
+/// Make a soft placement real: the folder moves to where the game is shown.
+#[tauri::command]
+async fn place_make_real(app: State<'_, App>, id: String) -> Res<String> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let t = find_title(&id)?;
+        let mut db = db()?;
+        library::make_place_real(&cfg, &mut db, &t).map_err(err)
     })
     .await
 }
@@ -1515,7 +1614,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, status, details, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, theme_load, theme_save, emulators_info, emulator_get, emulator_add, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, theme_load, theme_save, emulators_info, emulator_get, emulator_add, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
         ])
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {

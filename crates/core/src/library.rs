@@ -101,6 +101,67 @@ pub fn refresh_after_adding(cfg: &Config, db: &mut Db, path: &Path) -> Result<Re
     refresh(cfg, db, false, |_| {})
 }
 
+// ---------------------------------------------------------------- soft placement
+
+/// Where a game is placed softly, if it is.
+pub fn placement(g: &Game) -> Option<crate::artwork::Place> {
+    let p = crate::artwork::info(g).place;
+    (!p.is_empty()).then_some(p)
+}
+
+/// The group a game is shown under (and Steam's collection): its soft group, else its own.
+pub fn shown_group(g: &Game) -> String {
+    match placement(g) {
+        Some(p) if !p.shown_group().is_empty() => p.shown_group().to_string(),
+        _ => g.group.clone(),
+    }
+}
+
+/// Place a game softly (nothing moves on the shelf), or take the placement away (`None`).
+pub fn set_place(cfg: &Config, t: &Title, place: Option<crate::artwork::Place>) -> Result<()> {
+    if t.game.kind == Kind::Steam {
+        bail!("Steam games are placed by Steam");
+    }
+    let mut info = crate::artwork::info(&t.game);
+    let mut p = place.unwrap_or_default();
+    p.group = p.group.trim().trim_matches('/').to_string();
+    p.name = p.name.trim().to_string();
+    p.label = p.label.trim().to_string();
+    if p.version_of == t.id() {
+        bail!("a game can't be a version of itself");
+    }
+    if !p.version_of.is_empty() && !t.versions.is_empty() {
+        bail!("{} has versions of its own: it can be placed in a group, not as a version", t.game.name);
+    }
+    info.place = p;
+    crate::artwork::save_info(cfg, &t.game, &info)
+}
+
+/// Make a soft placement real: the folder moves there. Returns the game's new id.
+pub fn make_place_real(cfg: &Config, db: &mut Db, t: &Title) -> Result<String> {
+    let p = placement(&t.game).context("it isn't placed anywhere softly")?;
+    let kind = t.game.kind;
+    let new_id = if !p.version_of.is_empty() {
+        // into the other game's folder, as one of its versions
+        let host_rel = p.version_of.split_once(':').map(|(_, r)| r).unwrap_or(&p.version_of);
+        let (group, name) = host_rel.rsplit_once('/').with_context(|| format!("{} isn't a game in a group", p.version_of))?;
+        let label = if p.label.is_empty() { t.game.name.clone() } else { p.label.clone() };
+        relocate(cfg, db, &t.game, kind, group, name, &crate::shelf::safe_name(&label))?
+    } else {
+        let name = if p.name.is_empty() { t.game.title_rel().rsplit('/').next().unwrap_or(&t.game.name).to_string() } else { p.name.clone() };
+        relocate_title(cfg, db, t, kind, &p.group, &name)?
+    };
+    // it's where it was shown now: no placement left
+    if let Some(moved) = titles(db.games()?).into_iter().find(|x| x.id() == new_id || x.versions.iter().any(|v| v.id == new_id)) {
+        let mut info = crate::artwork::info(&moved.game);
+        if !info.place.is_empty() {
+            info.place = Default::default();
+            crate::artwork::save_info(cfg, &moved.game, &info)?;
+        }
+    }
+    Ok(new_id)
+}
+
 pub fn matches(g: &Game, only: &[String]) -> bool {
     only.is_empty() || only.iter().any(|o| g.id.to_lowercase().contains(&o.to_lowercase()) || g.name.to_lowercase().contains(&o.to_lowercase()))
 }
@@ -285,7 +346,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             exe: bin.to_string_lossy().into_owned(),
             start_dir: local.to_string_lossy().into_owned(),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
-            tag: g.group.clone(),
+            tag: shown_group(g),
             icon,
             proton: false,
         }),
@@ -296,7 +357,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             exe: bin.to_string_lossy().into_owned(),
             start_dir: local.to_string_lossy().into_owned(),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
-            tag: g.group.clone(),
+            tag: shown_group(g),
             icon,
             proton: false,
         }),
@@ -309,7 +370,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
                 exe: exe.to_string_lossy().into_owned(),
                 start_dir: exe.parent().unwrap_or(&local).to_string_lossy().into_owned(),
                 launch_options: steam::launch_options(&bin, &g.title_id(), true),
-                tag: g.group.clone(),
+                tag: shown_group(g),
                 icon,
                 proton: g.platform == Platform::Windows,
             })

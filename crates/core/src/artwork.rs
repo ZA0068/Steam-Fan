@@ -674,6 +674,36 @@ pub struct Info {
     /// Soft groups: collections the game is in, without moving its folder.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Placed softly somewhere else: shown there, its folder stays where it is.
+    #[serde(default, skip_serializing_if = "Place::is_empty")]
+    pub place: Place,
+}
+
+/// Where a game is shown when it's placed softly (nothing moves on the shelf).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    /// the group it's shown in, as a path like a folder's: `Sonic The Hedgehog/Sonic - Infinity Engine`
+    #[serde(default)]
+    pub group: String,
+    /// the name it's shown with (empty: its own)
+    #[serde(default)]
+    pub name: String,
+    /// shown as a version of this game (its id; empty: a game of its own in `group`)
+    #[serde(default)]
+    pub version_of: String,
+    /// its name in that game's version list
+    #[serde(default)]
+    pub label: String,
+}
+
+impl Place {
+    pub fn is_empty(&self) -> bool {
+        self.group.trim().is_empty() && self.version_of.trim().is_empty() && self.name.trim().is_empty()
+    }
+    /// The group it's shown under: the last part of `group`.
+    pub fn shown_group(&self) -> &str {
+        self.group.trim_matches('/').rsplit('/').next().unwrap_or("")
+    }
 }
 
 /// The info on this PC (copied from the shelf), or empty.
@@ -941,5 +971,22 @@ mod page_tests {
                 "https://sonicfangameshq.com/forums/showcase/advpack.742/images/rel.png",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn a_soft_place_is_kept_only_when_set() {
+        let none = Info::default();
+        assert!(!toml::to_string(&none).unwrap().contains("place"), "no placement: nothing written");
+        let i = Info { place: Place { group: "Sonic The Hedgehog/Sonic - Infinity Engine/".into(), ..Default::default() }, ..Default::default() };
+        let back: Info = toml::from_str(&toml::to_string(&i).unwrap()).unwrap();
+        assert_eq!(back.place.shown_group(), "Sonic - Infinity Engine");
+        // an info.toml from before placements reads fine
+        let old: Info = toml::from_str("description = \"x\"").unwrap();
+        assert!(old.place.is_empty());
     }
 }

@@ -64,6 +64,9 @@
       (!q || g.name.toLowerCase().includes(q) || g.group.toLowerCase().includes(q) || (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) || !!versionHit(g, q)));
   });
 
+  /** Its real versions (folders), without games placed in it softly. */
+  const realN = (g) => (g.versions ?? []).filter((v) => !v.soft && v.folder).length;
+
   /** A version whose name, folder or program has the search words: the game is found through it. */
   function versionHit(g, q) {
     if (!q || !g.versions?.length) return null;
@@ -210,13 +213,13 @@
         <div class="grid" style="--w:{zoom}px">
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
-              <button class="card" onclick={() => onopen(g.id)} title={g.versions?.length > 1 ? `${g.name}: ${g.versions.length} versions, Play uses ${g.version}` : g.name}>
+              <button class="card" class:soft={g.soft} onclick={() => onopen(g.id)} title={g.soft ? `${g.name}: placed here softly, its folder is ${g.soft.group}/${g.soft.name}` : realN(g) > 1 ? `${g.name}: ${realN(g)} versions, Play uses ${g.version}` : g.name}>
                 <div class="art">
                   <Cover game={g} />
                   {#if b}<span class="badge {b.cls}">{b.text}</span>{/if}
-                  {#if g.versions?.length > 1}<span class="ver">{g.version} <b>· {g.versions.length}</b></span>{:else if g.version}<span class="ver">{g.version}</span>{/if}
+                  {#if realN(g) > 1}<span class="ver">{g.version} <b>· {realN(g)}</b></span>{:else if g.version}<span class="ver">{g.version}</span>{/if}
                 </div>
-                <div class="title">{g.name}</div>
+                <div class="title">{#if g.soft}<span class="softmark" title="Placed here softly">↗ </span>{/if}{g.name}</div>
                 {#if search.trim() && !g.name.toLowerCase().includes(search.trim().toLowerCase())}
                   {@const hit = versionHit(g, search.trim().toLowerCase())}
                   {#if hit}<div class="hit" title="Found inside {g.name}: one of its versions">↳ {hit.label}</div>{/if}
@@ -295,6 +298,8 @@
   .empty img { width: 110px; opacity: .9; }
   .none { padding: 20px 0; }
   footer { display: flex; align-items: center; justify-content: space-between; padding: 8px 28px; border-top: 1px solid var(--line); font-size: 12px; }
+  .card.soft :global(.art) { outline: 2px dashed rgba(var(--accent-rgb), .55); outline-offset: 3px; }
+  .softmark { color: var(--accent-text); }
   .hit { font-size: 11.5px; color: var(--accent-text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .layouts { display: inline-flex; gap: 2px; margin-left: auto; margin-right: 14px; }
   .layouts button { border: 0; background: none; color: var(--faint); padding: 4px 7px; border-radius: 6px; cursor: pointer; font-size: 14px; }

@@ -172,6 +172,8 @@
         <Details
           {game}
           {allTags}
+          allGames={lib.games}
+          onopen={(id) => go({ selected: id, tab: "overview" })}
           {status}
           {busy}
           tab={here.tab}

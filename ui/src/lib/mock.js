@@ -8,7 +8,7 @@ const mk = (kind, group, name, extra = {}) => ({
   buildid: "", steam_id: null, art: { cover: null, hero: null, logo: null, icon: null }, tags: [], ...extra,
 });
 const games = [
-  mk("fan", "Sonic The Hedgehog", "Sonic Robo Blast 2", { on_pc: true, tags: ["Favourites", "Multiplayer"] }),
+  mk("fan", "Multiplayer", "Sonic Robo Blast 2", { on_pc: true, tags: ["Favourites", "Multiplayer"], soft: { group: "Sonic The Hedgehog", name: "Sonic Robo Blast 2", place: { group: "Sonic The Hedgehog/Multiplayer", name: "", version_of: "", label: "" } } }),
   mk("fan", "Sonic The Hedgehog", "Sonic 3 A.I.R."),
   mk("fan", "Sonic The Hedgehog", "Sonic Worlds Delta"),
   mk("fan", "Super Mario Bros", "Super Mario 63", { on_pc: true, steam_id: 1, tags: ["Favourites"] }),
@@ -47,6 +47,7 @@ export function mock(cmd, args = {}) {
         { id: "pcsx2", name: "PCSX2", systems: ["ps2"], extensions: ["iso", "chd"], page: "https://pcsx2.net/downloads", builds: ["linux", "windows"], github: ["linux", "windows"], installed: ["pcsx2-qt"], installed_here: false, args: ["-fullscreen", "-batch", "--", "{rom}"] },
       ] };
     case "emulator_get": case "emulator_add": return 7;
+    case "place_set": case "place_make_real": return "fan:x";
     case "skins_list": return [{ id: "My Neon", name: "My Neon", author: "you", description: "An exported look" }];
     case "skin_load": return { json: JSON.stringify({ name: "My Neon", theme: { colors: { bg: "#0b0013", panel: "#1a0630", text: "#ffe9ff", accent: "#ff2bd6" }, radius: 2 }, layout: "grid", icon_set: "line" }), css: ".card .title { text-transform: uppercase; letter-spacing: 1px }", base: "art://localhost/skin/My%20Neon" };
     case "skin_install": return "My Neon";

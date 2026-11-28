@@ -39,6 +39,9 @@ export const api = {
   screenshotRemove: (id, name) => call("screenshot_remove", { id, name }),
   relocate: (id, kind, group, name, version = "") => call("relocate", { id, kind, group, name, version }),
   relocateTitle: (id, kind, group, name) => call("relocate_title", { id, kind, group, name }),
+  // soft placement: shown somewhere else, the folder stays (place null: back to where the folder is)
+  placeSet: (id, place) => call("place_set", { id, place }),
+  placeMakeReal: (id) => call("place_make_real", { id }),
   setVersion: (id, version) => call("set_version", { id, version }),
   setNewest: (id, version) => call("set_newest", { id, version }),
   setSeparate: (id, separate) => call("set_separate", { id, separate }),

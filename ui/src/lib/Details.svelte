@@ -6,12 +6,14 @@
   import Move from "./Move.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, status, busy, hasKey, allTags = [], tab = "overview", ontab, onnav, ondroptarget, onchanged, onmoved } = $props();
+  let { game, status, busy, hasKey, allTags = [], allGames = [], onopen = () => {}, tab = "overview", ontab, onnav, ondroptarget, onchanged, onmoved } = $props();
   // a game kept in versions: each version has a profile of its own (pictures, about);
   // what it leaves empty comes from the newest version, then from the game
   let viewFor = $state({ id: null, ver: null });
   const ver = $derived(viewFor.id === game.id ? viewFor.ver : null);
-  const viewed = $derived(ver ? (game.versions?.find((v) => v.id === ver) ?? null) : null);
+  // its real versions (folders), without games placed here softly
+  const real = $derived((game.versions ?? []).filter((v) => !v.soft && v.folder));
+  const viewed = $derived(ver ? (real.find((v) => v.id === ver) ?? null) : null);
   const shown = $derived(viewed ? { ...game, art: viewed.art } : game);
   function view(id) {
     viewFor = { id: game.id, ver: id };
@@ -21,8 +23,8 @@
   let adding = $state(null); // the Add version dialog
   // "versions" that start different programs are usually different games (an engine's folder
   // full of fan games, a collection): say so, once, with the button to show them separately
-  const programs = $derived([...new Set((game.versions ?? []).map((v) => (v.program ?? "").split(/[\/\\]/).pop().toLowerCase()).filter(Boolean))]);
-  const looksLikeGames = $derived((game.versions?.length ?? 0) >= 3 && programs.length >= Math.max(3, Math.ceil(game.versions.length / 2)));
+  const programs = $derived([...new Set(real.map((v) => (v.program ?? "").split(/[\/\\]/).pop().toLowerCase()).filter(Boolean))]);
+  const looksLikeGames = $derived(real.length >= 3 && programs.length >= Math.max(3, Math.ceil(real.length / 2)));
   let tagging = $state(null); // the collection name being typed
   async function addTag() {
     const t = (tagging ?? "").trim();
@@ -116,9 +118,9 @@
   );
   // a game kept in several versions: Play uses the one chosen here (or the newest)
   let picker = $state(null);
-  const newest = $derived(game.versions?.[0]);
+  const newest = $derived(real[0]);
   // the version Verify, Check for update and Re-download work on: the one shown, else the one Play uses
-  const target = $derived(viewed ?? game.versions?.find((v) => v.id === game.version_id) ?? null);
+  const target = $derived(viewed ?? real.find((v) => v.id === game.version_id) ?? null);
   const targetId = $derived(target?.id ?? game.id);
   async function markNewest() {
     error = "";
@@ -196,7 +198,7 @@
         <div class="meta">
           <button class="pill link" onclick={() => onnav(game.kind)} title="All {game.kind_label}">{game.kind_label}</button>
           {#if game.group}<button class="pill link" onclick={() => onnav(game.kind, { group: game.group })} title="Everything in {game.group}">{game.group}</button>{/if}
-          {#if game.versions?.length > 1}<button class="pill ver link" onclick={() => picker?.focus()} title="Choose the version Play uses">{game.versions.length} versions</button>{/if}
+          {#if real.length > 1}<button class="pill ver link" onclick={() => picker?.focus()} title="Choose the version Play uses">{real.length} versions</button>{/if}
           <button class="pill link" onclick={() => onnav(game.kind, kindFilter)} title="More like this">{kindText}</button>
           {#if game.size}<span class="pill">{human(game.size)}</span>{/if}
           {#if game.kind === "Steam"}
@@ -223,30 +225,38 @@
             {/if}
           </div>
         {/if}
+        {#if game.soft}
+          {@const p = game.soft.place}
+          <div class="softnote">
+            <span>↗ Placed softly {p.version_of ? `as a version of ${allGames.find((x) => x.id === p.version_of)?.name ?? p.version_of}` : `in ${p.group}`}: its folder is still <span class="mono">{game.soft.group}/{game.soft.name}</span>.</span>
+            <button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.placeMakeReal(game.id).then((id) => onmoved(id)))} title="Move the folder to where it's shown">Make it real</button>
+            <button class="btn small ghost" disabled={busy} onclick={() => run(api.placeSet(game.id, null).then(onchanged))} title="Show it where its folder is">Undo</button>
+          </div>
+        {/if}
         {#if looksLikeGames && editable}
           <div class="hint">
-            These {game.versions.length} "versions" start {programs.length} different programs ({programs.slice(0, 3).join(", ")}{programs.length > 3 ? "…" : ""}). If they're different games, show each as a game of its own:
+            These {real.length} "versions" start {programs.length} different programs ({programs.slice(0, 3).join(", ")}{programs.length > 3 ? "…" : ""}). If they're different games, show each as a game of its own:
             <button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.setSeparate(game.id, true).then(onchanged))}>Show them as separate games</button>
           </div>
         {/if}
         {#if game.versions?.length}
           <div class="vstrip" role="tablist" title="Each version has its own profile: pictures and about. What it leaves empty comes from the newest version, then the game.">
             <button class:on={!viewed} onclick={() => view(null)}>The game</button>
-            {#each game.versions as v, i}
-              <button class:on={viewed?.id === v.id} onclick={() => view(v.id)}
-                title="{v.label}{i === 0 ? ' · newest' : ''}{v.id === game.version_id ? ' · Play uses it' : ''}{v.on_pc ? ' · on this PC' : ''}">
-                {v.label}{#if i === 0}<span class="vmark">★</span>{/if}{#if v.id === game.version_id}<span class="vmark">▶</span>{/if}{#if v.on_pc}<span class="dot good"></span>{/if}
+            {#each game.versions.filter((x) => x.soft || x.folder) as v}
+              <button class:on={viewed?.id === v.id} class:softv={v.soft} onclick={() => (v.soft ? onopen(v.id) : view(v.id))}
+                title="{v.label}{v.soft ? ' · placed here softly' : v.id === real[0]?.id ? ' · newest' : ''}{v.id === game.version_id ? ' · Play uses it' : ''}{v.on_pc ? ' · on this PC' : ''}">
+                {v.label}{#if v.soft}<span class="vmark" title="Placed here softly: opens its own page">↗</span>{/if}{#if v.id === real[0]?.id}<span class="vmark">★</span>{/if}{#if v.id === game.version_id}<span class="vmark">▶</span>{/if}{#if v.on_pc}<span class="dot good"></span>{/if}
               </button>
             {/each}
           </div>
         {/if}
-        {#if game.versions?.length}
+        {#if real.length}
           <div class="vpick">
             <span class="faint">Version</span>
             <select class="input" bind:this={picker} value={game.pinned ? game.version_folder : ""} disabled={busy || !status.shelf_online}
               onchange={(e) => chooseVersion(e.currentTarget.value)} title="The version Play uses (and copies to this PC)">
               <option value="">Newest: {newest?.label ?? "?"}{game.newest_marked ? " (marked by you)" : ""}</option>
-              {#each game.versions as v}
+              {#each real as v}
                 <option value={v.folder}>{v.label}{v.built ? ` · ${day(v.built)}` : ""}{v.on_pc ? " · on this PC" : ""}{v.playable ? "" : " · no program found"}{v.old ? " · old" : ""}</option>
               {/each}
             </select>
@@ -391,11 +401,11 @@
         {#if game.kind !== "Steam"}
           <div class="box">
             <h4>Files</h4>
-            {#if game.versions?.length > 1}
+            {#if real.length > 1}
               <div class="vtarget">
                 <span class="faint">Version</span>
                 <select class="input" value={target?.id} onchange={(e) => view(e.currentTarget.value)} title="The version Verify, Check for update and Re-download work on (shows its profile)">
-                  {#each game.versions as v, i}
+                  {#each real as v, i}
                     <option value={v.id}>{v.label}{i === 0 ? " · newest" : ""}{v.id === game.version_id ? " · Play uses it" : ""}{v.on_pc ? " · on this PC" : ""}</option>
                   {/each}
                 </select>
@@ -486,7 +496,7 @@
     <div class="modal small">
       <header><h2>Add a version of {game.name}</h2><button class="btn ghost" onclick={() => (adding = null)}>✕</button></header>
       <div class="body addv">
-        {#if !game.versions?.length}
+        {#if !real.length}
           <p class="muted small">{game.name} isn't kept in versions yet. The copy on the shelf becomes one version, the new one another; both stay one entry in Steam, with a version menu.</p>
           <label class="field"><span>The version you already have is called</span><input class="input" bind:value={adding.current} placeholder="e.g. 0.0.1" /></label>
         {/if}
@@ -510,7 +520,7 @@
       <footer>
         <button class="btn" onclick={() => (adding = null)}>Cancel</button>
         <button class="btn primary"
-          disabled={!adding.version.trim() || (!game.versions?.length && !adding.current.trim()) || (adding.how === "file" ? !adding.source : !adding.url.trim())}
+          disabled={!adding.version.trim() || (!real.length && !adding.current.trim()) || (adding.how === "file" ? !adding.source : !adding.url.trim())}
           onclick={addVersion}>Add {adding.version.trim() || "version"}</button>
       </footer>
     </div>
@@ -518,7 +528,7 @@
 {/if}
 
 {#if moving}
-  <Move {game} onclose={() => (moving = false)} onmoved={(id) => { moving = false; onmoved(id); }} />
+  <Move {game} {allGames} onclose={() => (moving = false)} onplaced={onchanged} onmoved={(id) => { moving = false; onmoved(id); }} />
 {/if}
 
 {#if picking}
@@ -535,6 +545,8 @@
 {/if}
 
 <style>
+  .softnote { margin: 12px 0 14px; padding: 9px 14px; border-radius: var(--r); border: 1px dashed rgba(var(--accent-rgb), .6); background: rgba(var(--accent-rgb), .08); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; max-width: 900px; }
+  .vstrip button.softv { font-style: italic; }
   .hint { margin-top: 12px; padding: 10px 14px; border-radius: var(--r); background: rgba(var(--warn-rgb), .1); border: 1px solid rgba(var(--warn-rgb), .4); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; max-width: 900px; }
   .dlog { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
