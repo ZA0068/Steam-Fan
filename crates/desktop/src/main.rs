@@ -83,6 +83,8 @@ struct VersionView {
     built: i64,
     /// An "Old" folder: never the default.
     old: bool,
+    /// the program it starts
+    program: String,
     /// What it shows: its own pictures, else the newest version's, else the game's.
     art: ArtView,
     /// The pictures it has of its own.
@@ -251,6 +253,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         playable: !v.program.is_empty(),
                         built: v.built,
                         old: steam_fan_core::shelf::is_old_version(&v.version),
+                        program: v.program.clone(),
                         art: shown_view(&shown, &tid, Some(&v.id)),
                         own_art: shown.own(&v.id),
                         own_info: steam_fan_core::own::info(v) != artwork::Info::default(),
@@ -348,6 +351,8 @@ struct Details {
     info: artwork::Info,
     /// Shown for one version: what it has of its own (empty fields: inherited).
     own: Option<artwork::Info>,
+    /// The next start writes Proton's full log.
+    detailed_log: bool,
     /// Shown for one version: what it would inherit (the newest version's, then the game's).
     inherited: Option<artwork::Info>,
     /// (file name, art:// address)
@@ -393,6 +398,7 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
             },
             info: ver.as_ref().map(|v| v.0.clone()).unwrap_or_else(|| artwork::info(&g)),
             own: ver.as_ref().map(|v| v.1.clone()),
+            detailed_log: steam_fan_core::launch::detailed_log(&g),
             inherited: ver.as_ref().map(|v| v.2.clone()),
             screenshots: artwork::screenshots(&g)
                 .into_iter()
@@ -621,6 +627,12 @@ async fn info_save(app: State<'_, App>, id: String, info: artwork::Info, version
         artwork::save_info(&cfg, &g, &info).map_err(err)
     })
     .await
+}
+
+/// Proton's full log on the next start (for finding problems; it slows 3D games down a lot).
+#[tauri::command]
+fn detailed_log_set(id: String, on: bool) -> Res<()> {
+    steam_fan_core::launch::set_detailed_log(&find(&id)?, on).map_err(err)
 }
 
 /// Put a game in soft groups (collections): nothing moves on the shelf, the names are kept with its info.
@@ -1503,7 +1515,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, status, details, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, tags_set, groups, info_save, screenshots_add, screenshot_remove, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, theme_load, theme_save, emulators_info, emulator_get, emulator_add, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
+            import_place, add_version, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, theme_load, theme_save, emulators_info, emulator_get, emulator_add, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
         ])
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {

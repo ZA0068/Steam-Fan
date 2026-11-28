@@ -5,7 +5,10 @@
 //! comes from the newest version, then from the game itself. The download link is the
 //! exception: an older version without its own link has none (the game's link brings the newest).
 //!
-//! On the shelf: `artwork/<kind>/<game>/<version folder>/` (beside the version's checksums).
+//! On the shelf: `artwork/<kind>/<game>/<version folder>/own/`. Pictures lying in the version's
+//! folder itself are from before versions were one game (each was a game then, with pictures
+//! found for it automatically); they don't count as its own, so every version shows the newest
+//! version's or the game's until you give it something of its own.
 //! On this PC: `<the game's picture cache>/versions/<crc of the folder name>/`.
 
 use crate::artwork::{self, Art, Info, EXTS};
@@ -22,7 +25,7 @@ const REMOTE_ART: &str = "server-art.json";
 
 /// The version's own folder on the shelf.
 pub fn dir(cfg: &Config, v: &Game) -> PathBuf {
-    artwork::version_dir(cfg, v)
+    artwork::version_dir(cfg, v).join("own")
 }
 
 /// The version's own folder on this PC.

@@ -49,6 +49,11 @@ pub struct Config {
     /// macOS (or Linux without Steam): the Wine that starts Windows games, e.g.
     /// `["wine64"]`. Empty: CrossOver's if installed (bottle "Steam-Fan"), else `wine`.
     pub wine: Vec<String>,
+    /// Linux: extra settings for Windows games, `NAME=value` each, e.g. `PROTON_ENABLE_WAYLAND=1`.
+    pub windows_env: Vec<String>,
+    /// Linux: start Windows games inside gamescope (its own small screen: the game always gets
+    /// focus and shows its picture; helps on Plasma/GNOME Wayland with NVIDIA).
+    pub gamescope: bool,
 }
 
 /// One system folder in `roms/` and the emulator that plays it.
@@ -100,6 +105,8 @@ impl Default for Config {
             emulators: default_emulators(),
             servers: vec![],
             wine: vec![],
+            windows_env: vec![],
+            gamescope: false,
         }
     }
 }

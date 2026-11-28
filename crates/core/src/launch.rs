@@ -44,9 +44,25 @@ pub fn log_dir(g: &Game) -> std::path::PathBuf {
     crate::config::data_dir().join("logs").join(format!("{:08x}", crc32fast::hash(g.id.as_bytes())))
 }
 
+/// Whether the next start writes Proton's full log (slow; for finding problems).
+pub fn detailed_log(g: &Game) -> bool {
+    log_dir(g).join("detailed").exists()
+}
+
+pub fn set_detailed_log(g: &Game, on: bool) -> Result<()> {
+    let f = log_dir(g).join("detailed");
+    if on {
+        std::fs::create_dir_all(log_dir(g))?;
+        std::fs::write(f, "")?;
+    } else {
+        let _ = std::fs::remove_file(f);
+    }
+    Ok(())
+}
+
 /// The lines of the last Proton log that say what went wrong (errors, crashes), at most `n`.
 pub fn log_summary(g: &Game, n: usize) -> Option<(std::path::PathBuf, Vec<String>)> {
-    let newest = std::fs::read_dir(log_dir(g)).ok()?.flatten().max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?.path();
+    let newest = std::fs::read_dir(log_dir(g)).ok()?.flatten().filter(|e| e.file_name() != "detailed").max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?.path();
     let text = String::from_utf8_lossy(&std::fs::read(&newest).ok()?).into_owned();
     let interesting = |l: &str| {
         let low = l.to_lowercase();
@@ -132,17 +148,41 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
     let exe = local.join(&g.program);
     let dir = if exe.is_file() { exe.parent().map(Path::to_path_buf).unwrap_or(local.clone()) } else { local.clone() };
     // Proton writes what went wrong into a log; keep the last run of each game
+    // Linux, Windows games: gamescope around the game, and extra settings from Settings > This PC
+    let windows_game = crate::platform::LINUX && g.platform == crate::shelf::Platform::Windows;
+    let wrapped: Vec<String>;
+    let cmd = if windows_game && cfg.gamescope {
+        wrapped = ["gamescope", "-f", "--"].iter().map(|s| s.to_string()).chain(cmd.iter().cloned()).collect();
+        &wrapped[..]
+    } else {
+        cmd
+    };
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]).current_dir(&dir);
+    if windows_game {
+        for kv in &cfg.windows_env {
+            if let Some((k, v)) = kv.split_once('=') {
+                if !k.trim().is_empty() {
+                    command.env(k.trim(), v.trim());
+                }
+            }
+        }
+    }
     if crate::platform::LINUX && std::env::var_os("PROTON_LOG").is_none() {
         let logdir = log_dir(g);
         let _ = std::fs::create_dir_all(&logdir);
         if let Ok(rd) = std::fs::read_dir(&logdir) {
-            for e in rd.flatten() {
+            for e in rd.flatten().filter(|e| e.file_name() != "detailed") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
         command.env("PROTON_LOG", "1").env("PROTON_LOG_DIR", &logdir);
+        // Proton's full log (every debug message a game prints) slows 3D games down until they
+        // look frozen. Errors and crashes are enough to say what went wrong; the full log only
+        // when asked for (the game's page: "Full Proton log", which puts a `detailed` file in the log folder).
+        if std::env::var_os("WINEDEBUG").is_none() && !logdir.join("detailed").exists() {
+            command.env("WINEDEBUG", "-all,err+all,+seh");
+        }
     }
     let status = command.status().with_context(|| format!("cannot start {}", cmd[0]))?;
     let rc = status.code().unwrap_or(1);

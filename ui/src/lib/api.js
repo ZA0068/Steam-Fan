@@ -33,6 +33,7 @@ export const api = {
   groups: () => call("groups"),
   infoSave: (id, info, version = null) => call("info_save", { id, info, version }),
   tagsSet: (id, tags) => call("tags_set", { id, tags }),
+  detailedLogSet: (id, on) => call("detailed_log_set", { id, on }),
   addVersion: (id, version, current, source, url) => call("add_version", { id, version, current, source, url }),
   screenshotsAdd: (id, paths) => call("screenshots_add", { id, paths }),
   screenshotRemove: (id, name) => call("screenshot_remove", { id, name }),

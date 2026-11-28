@@ -61,8 +61,16 @@
       (view === "all" || (view === "pc" ? g.on_pc : view === "tags" ? g.tags?.length : g.kind === view)) &&
       (!group || (view === "tags" ? g.tags?.includes(group) : g.group === group)) &&
       (!filter || (keep[filter] ?? (() => true))(g)) &&
-      (!q || g.name.toLowerCase().includes(q) || g.group.toLowerCase().includes(q) || (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) || (g.versions ?? []).some((v) => v.label.toLowerCase().includes(q))));
+      (!q || g.name.toLowerCase().includes(q) || g.group.toLowerCase().includes(q) || (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) || !!versionHit(g, q)));
   });
+
+  /** A version whose name, folder or program has the search words: the game is found through it. */
+  function versionHit(g, q) {
+    if (!q || !g.versions?.length) return null;
+    const hay = (v) => `${v.label} ${v.folder} ${v.program ?? ""}`.toLowerCase().replace(/[_\-.]+/g, " ");
+    const words = q.replace(/[_\-.]+/g, " ").split(/\s+/).filter(Boolean);
+    return g.versions.find((v) => words.every((w) => hay(v).includes(w) || hay(v).replace(/\s+/g, "").includes(w))) ?? null;
+  }
 
   // sections: by kind on the overview pages, by group (Sonic, Kirby, wii...) inside a kind
   const sections = $derived.by(() => {
@@ -209,6 +217,10 @@
                   {#if g.versions?.length > 1}<span class="ver">{g.version} <b>· {g.versions.length}</b></span>{:else if g.version}<span class="ver">{g.version}</span>{/if}
                 </div>
                 <div class="title">{g.name}</div>
+                {#if search.trim() && !g.name.toLowerCase().includes(search.trim().toLowerCase())}
+                  {@const hit = versionHit(g, search.trim().toLowerCase())}
+                  {#if hit}<div class="hit" title="Found inside {g.name}: one of its versions">↳ {hit.label}</div>{/if}
+                {/if}
               </button>
             {/each}
           </div>
@@ -283,6 +295,7 @@
   .empty img { width: 110px; opacity: .9; }
   .none { padding: 20px 0; }
   footer { display: flex; align-items: center; justify-content: space-between; padding: 8px 28px; border-top: 1px solid var(--line); font-size: 12px; }
+  .hit { font-size: 11.5px; color: var(--accent-text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .layouts { display: inline-flex; gap: 2px; margin-left: auto; margin-right: 14px; }
   .layouts button { border: 0; background: none; color: var(--faint); padding: 4px 7px; border-radius: 6px; cursor: pointer; font-size: 14px; }
   .layouts button:hover { color: var(--text); background: var(--panel); }

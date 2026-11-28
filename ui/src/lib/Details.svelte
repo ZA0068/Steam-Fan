@@ -19,6 +19,10 @@
     updateMsg = "";
   }
   let adding = $state(null); // the Add version dialog
+  // "versions" that start different programs are usually different games (an engine's folder
+  // full of fan games, a collection): say so, once, with the button to show them separately
+  const programs = $derived([...new Set((game.versions ?? []).map((v) => (v.program ?? "").split(/[\/\\]/).pop().toLowerCase()).filter(Boolean))]);
+  const looksLikeGames = $derived((game.versions?.length ?? 0) >= 3 && programs.length >= Math.max(3, Math.ceil(game.versions.length / 2)));
   let tagging = $state(null); // the collection name being typed
   async function addTag() {
     const t = (tagging ?? "").trim();
@@ -219,6 +223,12 @@
             {/if}
           </div>
         {/if}
+        {#if looksLikeGames && editable}
+          <div class="hint">
+            These {game.versions.length} "versions" start {programs.length} different programs ({programs.slice(0, 3).join(", ")}{programs.length > 3 ? "…" : ""}). If they're different games, show each as a game of its own:
+            <button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.setSeparate(game.id, true).then(onchanged))}>Show them as separate games</button>
+          </div>
+        {/if}
         {#if game.versions?.length}
           <div class="vstrip" role="tablist" title="Each version has its own profile: pictures and about. What it leaves empty comes from the newest version, then the game.">
             <button class:on={!viewed} onclick={() => view(null)}>The game</button>
@@ -371,6 +381,12 @@
               <dt>In Steam</dt><dd>{game.steam_id ? "yes" : "not yet: Update Steam library"}</dd>
             {/if}
           </dl>
+          {#if game.platform === "Windows" && info}
+            <label class="dlog" title="Proton writes everything the game does. Use it to find out why a game won't start; it makes 3D games very slow.">
+              <input type="checkbox" checked={info.detailed_log} onchange={(e) => run(api.detailedLogSet(game.id, e.currentTarget.checked).then(loadInfo))} />
+              <span>Full Proton log on the next start (only to find problems: it makes games slow)</span>
+            </label>
+          {/if}
         </div>
         {#if game.kind !== "Steam"}
           <div class="box">
@@ -519,6 +535,8 @@
 {/if}
 
 <style>
+  .hint { margin-top: 12px; padding: 10px 14px; border-radius: var(--r); background: rgba(var(--warn-rgb), .1); border: 1px solid rgba(var(--warn-rgb), .4); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; max-width: 900px; }
+  .dlog { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
   .tag { display: inline-flex; align-items: center; border: 1px solid rgba(var(--accent-rgb), .45); background: rgba(var(--accent-rgb), .12); border-radius: 99px; overflow: hidden; }
   .tagName, .tagX, .tagAdd { border: 0; background: none; color: var(--accent-text); cursor: pointer; font-size: 12px; padding: 3px 9px; }

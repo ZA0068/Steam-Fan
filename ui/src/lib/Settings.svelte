@@ -185,7 +185,10 @@
           <label class="field"><span>Steam folder</span><input class="input" bind:value={c.steam_root} /></label>
           <label class="field"><span>Proton for Windows games (Linux)</span><input class="input" bind:value={c.proton} placeholder="empty: Steam's default" /></label>
           <label class="field"><span>Wine for Windows games (Mac)</span><input class="input mono" value={words(c.wine)} oninput={(ev) => (c.wine = split(ev.target.value))} placeholder="empty: CrossOver bottle Steam-Fan, else wine" /></label>
+          <label class="field"><span>Extra settings for Windows games (Linux)</span><input class="input mono" value={words(c.windows_env ?? [])} oninput={(ev) => (c.windows_env = split(ev.target.value))} placeholder="e.g. PROTON_ENABLE_WAYLAND=1" /></label>
+          <label class="field check"><input type="checkbox" bind:checked={c.gamescope} /><span>Start Windows games in <b>gamescope</b> (Linux): the game always gets focus and shows its picture. Needs <span class="mono">gamescope</span> installed.</span></label>
         </div>
+        <p class="faint small">Game windows that stay hidden, freeze until you click elsewhere, or don't take the keyboard (Plasma or GNOME on Wayland, especially with NVIDIA): try <span class="mono">PROTON_ENABLE_WAYLAND=1</span> first (Proton 10 or newer), else gamescope.</p>
       </section>
 
       <Emulators bind:c onerror={(e) => (error = e)} />
@@ -221,4 +224,6 @@
   footer { display: flex; align-items: center; gap: 14px; justify-content: flex-end; padding: 12px 32px; border-top: 1px solid var(--line); }
   .error { color: var(--bad); margin-right: auto; }
   .good { color: var(--good); }
+  .field.check { display: flex; gap: 8px; align-items: flex-start; }
+  .small { font-size: 12px; }
 </style>
