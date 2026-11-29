@@ -7,12 +7,14 @@
   async function addUrls(urls) {
     adding = true;
     error = "";
+    note = "";
     try {
       const r = await api.screenshotsAddUrls(game.id, urls);
       fromPage = false;
       onchanged();
       // some pictures may not have come through; the rest are on the shelf
       if (r?.failed?.length) error = `${r.added} added; ${r.failed.length} couldn't be downloaded: ${r.failed.join("; ")}`;
+      if (r?.skipped) note = `${r.added} added; ${r.skipped} left out: icons or badges, or pictures this game already has.`;
     } catch (e) {
       error = String(e);
     } finally {
@@ -21,6 +23,9 @@
   }
   let open = $state(-1);
   let error = $state("");
+  let note = $state("");
+  // the row shows small copies; the full view a window-sized one
+  const small = (url) => `${url}${url.includes("?") ? "&" : "?"}size=thumb`;
 
   async function add(paths) {
     if (!paths?.length) return;
@@ -64,12 +69,13 @@
   {#if shots.length}
     <div class="strip">
       {#each shots as [name, url], i (name)}
-        <button class="shot" onclick={() => (open = i)}><img src={url} alt={name} loading="lazy" decoding="async" /></button>
+        <button class="shot" onclick={() => (open = i)}><img src={small(url)} alt={name} loading="lazy" decoding="async" /></button>
       {/each}
     </div>
   {:else}
     <p class="muted">No screenshots yet. Add some, or drop pictures onto this page.</p>
   {/if}
+  {#if note}<p class="muted">{note}</p>{/if}
   {#if error}<p class="error">{error}</p>{/if}
 </div>
 

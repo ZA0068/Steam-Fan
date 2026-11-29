@@ -3,6 +3,7 @@
 //! * Plain file links (itch.io/GameJolt CDN links, GitHub releases, Dropbox) are downloaded directly.
 //! * Google Drive share links are turned into their download address.
 //! * Game Jolt game pages (`gamejolt.com/games/<name>/<id>`): the newest Windows build (see `gamejolt`).
+//! * GameBanana pages (`gamebanana.com/mods/<id>`): the newest uploaded file (see `gamebanana`).
 //! * GitHub projects (`github.com/STJr/SRB2`, `.../releases`): the latest release's Windows
 //!   game file, e.g. `SRB2-v2215-Full.zip` (see `github`).
 //! * MEGA links need the `megatools` program (`sudo pacman -S megatools`).
@@ -27,6 +28,8 @@ pub enum Host {
     Mega,
     /// A Game Jolt game page: its number.
     GameJolt(u64),
+    /// A GameBanana page: its kind (`Mod`, `Wip`...) and number.
+    GameBanana(&'static str, u64),
     /// A GitHub project's releases: owner, repo, tag (none: the latest).
     GitHub(String, String, Option<String>),
     /// Needs a browser; the name says which site.
@@ -42,6 +45,9 @@ pub fn host_of(url: &str) -> Host {
     }
     if let Some(id) = crate::gamejolt::game_id(url) {
         return Host::GameJolt(id);
+    }
+    if let Some((m, id)) = crate::gamebanana::item_of(url) {
+        return Host::GameBanana(m, id);
     }
     if let Some((o, r, t)) = crate::github::repo_of(url) {
         return Host::GitHub(o, r, t);
@@ -161,6 +167,10 @@ pub fn fetch(url: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Resul
             let (u, b) = crate::gamejolt::resolve(id)?;
             direct_named(&u, Some(&b.filename), &dir, cancel, cb)
         }
+        Host::GameBanana(m, id) => {
+            let f = crate::gamebanana::resolve(m, id)?;
+            direct_named(&f.url, Some(&f.name), &dir, cancel, cb)
+        }
         Host::GitHub(o, r, t) => {
             let a = crate::github::resolve(&o, &r, t.as_deref())?;
             direct_named(&a.url, Some(&a.name), &dir, cancel, cb)
@@ -174,6 +184,7 @@ pub fn remote_stamp(url: &str) -> Result<Option<String>> {
     let u = match host_of(url) {
         Host::Direct(u) => u,
         Host::GameJolt(id) => return Ok(Some(crate::gamejolt::latest_build(id)?.stamp())),
+        Host::GameBanana(m, id) => return Ok(Some(crate::gamebanana::resolve(m, id)?.stamp())),
         Host::GitHub(o, r, t) => return Ok(Some(crate::github::resolve(&o, &r, t.as_deref())?.stamp())),
         _ => return Ok(None),
     };
@@ -207,6 +218,10 @@ pub fn describe(url: &str) -> Result<String> {
                 b.filename,
                 b.size
             )
+        }
+        Host::GameBanana(m, id) => {
+            let f = crate::gamebanana::resolve(m, id)?;
+            format!("GameBanana {m} {id}\n  file:  {} ({} bytes, file {})\n  from:  {}", f.name, f.size, f.id, f.url)
         }
         Host::GitHub(o, r, t) => {
             let a = crate::github::resolve(&o, &r, t.as_deref())?;
@@ -290,6 +305,8 @@ mod tests {
         let sfghq = "https://sonicfangameshq.com/forums/dl-attach.php?uri=attachments/sonic-quantum-collision_sage2020_etherealspeed-zip.8819/";
         assert_eq!(host_of(sfghq), Host::Direct(sfghq.into()));
         assert_eq!(host_of("https://gamejolt.com/games/ChaosShards/415280"), Host::GameJolt(415280));
+        assert_eq!(host_of("https://gamebanana.com/mods/548177"), Host::GameBanana("Mod", 548177));
+        assert_eq!(host_of("https://gamebanana.com/dl/1699200"), Host::Direct("https://gamebanana.com/dl/1699200".into()));
         assert_eq!(host_of("https://drive.google.com/drive/folders/abc"), Host::Manual("Google Drive (folder links)"));
         assert_eq!(host_of("https://github.com/a/b/releases/download/v1/game.zip"), Host::Direct("https://github.com/a/b/releases/download/v1/game.zip".into()));
         assert_eq!(file_name_from("https://x/y/Game%20v2.zip?x=1", None), "Game%20v2.zip");

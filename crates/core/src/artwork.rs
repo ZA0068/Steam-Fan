@@ -210,6 +210,7 @@ fn clear_cached(g: &Game, art: Art) {
     for e in EXTS {
         let _ = fs::remove_file(cache_dir(g).join(format!("{}.{e}", art.name())));
     }
+    forget_views(&cache_dir(g), art.name());
 }
 
 /// Bring the shelf's pictures for one game to this PC. Returns true if anything changed.
@@ -646,6 +647,124 @@ pub fn thumb(g: &Game) -> Option<PathBuf> {
     Some(out)
 }
 
+// ---------------------------------------------------------------- window-sized copies
+
+/// Where the window-sized copies of the pictures in a folder are kept. Steam and the
+/// shelf only ever see the originals; this folder is skipped when pictures are listed.
+pub const VIEWS: &str = ".views";
+
+/// How big a picture is ever shown in the window. `None`: a screenshot.
+pub fn view_size(art: Option<Art>, thumb: bool) -> (u32, u32) {
+    if thumb {
+        return match art {
+            Some(Art::Cover) => (320, 480),
+            Some(Art::Icon) => (128, 128),
+            _ => (480, 270),
+        };
+    }
+    match art {
+        Some(Art::Cover) => (600, 900),
+        Some(Art::Hero) => (2560, 1440),
+        Some(Art::Logo) => (1280, 720),
+        Some(Art::Icon) => (256, 256),
+        Some(Art::Wide) => (920, 430),
+        None => (1920, 1080),
+    }
+}
+
+/// Smaller than this, and not bigger than shown, a picture is used as it is.
+const VIEW_AS_IS: u64 = 1_500_000;
+
+/// At most this many big pictures are decoded at once: a page full of 25 MB banners
+/// would otherwise take every core and all the memory at the same time.
+const DECODERS: u32 = 3;
+static DECODING: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct Slot;
+impl Slot {
+    fn take() -> Slot {
+        let (lock, cv) = &DECODING;
+        let mut n = lock.lock().unwrap();
+        while *n >= DECODERS {
+            n = cv.wait(n).unwrap();
+        }
+        *n += 1;
+        Slot
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (lock, cv) = &DECODING;
+        *lock.lock().unwrap() -= 1;
+        cv.notify_one();
+    }
+}
+
+/// Forget the window-sized copies of one picture (it was replaced or removed).
+pub fn forget_views(dir: &Path, stem: &str) {
+    let Ok(rd) = fs::read_dir(dir.join(VIEWS)) else { return };
+    let prefix = format!("{stem}.");
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The picture to show for `src` at most `max` big: `src` itself when it's small already,
+/// else a copy made once in `.views/` beside it (JPEG; PNG when it's see-through, like a
+/// logo). Made again when the original changes. When anything goes wrong: `src`.
+pub fn view_copy(src: &Path, max: (u32, u32)) -> PathBuf {
+    let Ok((w, h)) = image::image_dimensions(src) else { return src.to_path_buf() };
+    let Ok(meta) = fs::metadata(src) else { return src.to_path_buf() };
+    if w <= max.0 && h <= max.1 && meta.len() <= VIEW_AS_IS {
+        return src.to_path_buf();
+    }
+    let (Some(dir), Some(name)) = (src.parent(), src.file_name()) else { return src.to_path_buf() };
+    let stem = format!("{}@{}x{}", name.to_string_lossy(), max.0, max.1);
+    let made = |p: &Path| fs::metadata(p).ok().and_then(|m| m.modified().ok()) >= meta.modified().ok();
+    for ext in ["jpg", "png"] {
+        let p = dir.join(VIEWS).join(format!("{stem}.{ext}"));
+        if p.is_file() && made(&p) {
+            return p;
+        }
+    }
+    let _slot = Slot::take();
+    // another request may have made it while this one waited
+    for ext in ["jpg", "png"] {
+        let p = dir.join(VIEWS).join(format!("{stem}.{ext}"));
+        if p.is_file() && made(&p) {
+            return p;
+        }
+    }
+    make_view(src, dir, &stem, max).unwrap_or_else(|| src.to_path_buf())
+}
+
+fn make_view(src: &Path, dir: &Path, stem: &str, max: (u32, u32)) -> Option<PathBuf> {
+    let img = image::ImageReader::open(src).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let img = if img.width() > max.0 || img.height() > max.1 { img.resize(max.0, max.1, image::imageops::FilterType::Triangle) } else { img };
+    let see_through = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] < 250);
+    let views = dir.join(VIEWS);
+    fs::create_dir_all(&views).ok()?;
+    let (out, ext) = if see_through { (img.to_rgba8().into(), "png") } else { (image::DynamicImage::from(img.to_rgb8()), "jpg") };
+    let dst = views.join(format!("{stem}.{ext}"));
+    // written beside it, then renamed: a picture shown at the same moment is never half written
+    let tmp = views.join(format!(".{stem}.{}.tmp", std::process::id()));
+    let mut f = std::io::BufWriter::new(fs::File::create(&tmp).ok()?);
+    let ok = if see_through {
+        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut f, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive);
+        out.write_with_encoder(enc).is_ok()
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 88).encode_image(&out).is_ok()
+    };
+    drop(f);
+    if !ok || fs::rename(&tmp, &dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    Some(dst)
+}
+
 // ---------------------------------------------------------------- about the game
 
 /// What a game is about, kept on the shelf in `artwork/<game>/info.toml`.
@@ -801,6 +920,7 @@ pub fn remove_screenshot(cfg: &Config, g: &Game, name: &str) -> Result<()> {
     }
     let _ = fs::remove_file(shelf_dir(cfg, g).join("screenshots").join(name));
     let _ = fs::remove_file(cache_dir(g).join("screenshots").join(name));
+    forget_views(&cache_dir(g).join("screenshots"), name.rsplit_once('.').map_or(name, |(s, _)| s));
     Ok(())
 }
 
@@ -845,6 +965,10 @@ pub fn page_images(url: &str) -> Result<Vec<String>> {
     // Game Jolt pages are built in the browser: ask its API instead
     if let Some(id) = crate::gamejolt::game_id(url) {
         return crate::gamejolt::images(id);
+    }
+    // GameBanana's too: its HTML has only a small preview and the site's icons
+    if let Some((model, id)) = crate::gamebanana::item_of(url) {
+        return crate::gamebanana::images(model, id);
     }
     let html = ureq::get(url)
         .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Steam-Fan/0.1")
@@ -917,6 +1041,35 @@ pub fn images_in_html(page: &str, html: &str) -> Vec<String> {
 pub struct Added {
     pub added: usize,
     pub failed: Vec<String>,
+    /// Left out: icons and badges, and pictures the game already has.
+    pub skipped: usize,
+}
+
+/// Smaller than this is a site's icon or badge, not a screenshot.
+const MIN_SHOT: (u32, u32) = (200, 112);
+
+fn digest(bytes: &[u8]) -> Vec<u8> {
+    <sha2::Sha256 as sha2::Digest>::digest(bytes).to_vec()
+}
+
+/// Fingerprints of the pictures a game has on the shelf: its cover, banner... and screenshots.
+fn known_pictures(cfg: &Config, g: &Game) -> std::collections::HashSet<Vec<u8>> {
+    let dir = shelf_dir(cfg, g);
+    pictures_in(&dir)
+        .into_iter()
+        .chain(pictures_in(&dir.join("screenshots")))
+        .filter_map(|(_, p)| fs::read(p).ok())
+        .map(|b| digest(&b))
+        .collect()
+}
+
+/// Is a downloaded picture worth adding as a screenshot? Not an icon, and readable.
+fn shot_worth_adding(bytes: &[u8]) -> bool {
+    let Ok(r) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else { return false };
+    match r.into_dimensions() {
+        Ok((w, h)) => w >= MIN_SHOT.0 && h >= MIN_SHOT.1,
+        Err(_) => false,
+    }
 }
 
 /// Download pictures and add them as screenshots (onto the shelf). One that fails doesn't stop the others.
@@ -929,12 +1082,13 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
     fs::create_dir_all(&dir)?;
     let mut files = vec![];
     let mut out = Added::default();
-    let mut seen = std::collections::HashSet::new();
+    // the same picture under two addresses, or one the game has already
+    let mut seen = known_pictures(cfg, g);
     for (i, u) in urls.iter().enumerate() {
         match download(u) {
             Ok(bytes) => {
-                // the same picture under two addresses
-                if !seen.insert(<sha2::Sha256 as sha2::Digest>::digest(&bytes).to_vec()) {
+                if !shot_worth_adding(&bytes) || !seen.insert(digest(&bytes)) {
+                    out.skipped += 1;
                     continue;
                 }
                 let p = dir.join(format!("{i:03}"));
@@ -947,7 +1101,7 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
     let n = if files.is_empty() { Ok(0) } else { add_screenshots(cfg, g, &files) };
     let _ = fs::remove_dir_all(&dir);
     out.added = n?;
-    if out.added == 0 && !out.failed.is_empty() {
+    if out.added == 0 && out.skipped == 0 && !out.failed.is_empty() {
         bail!("none of the pictures could be downloaded: {}", out.failed.join("; "));
     }
     Ok(out)
@@ -971,6 +1125,60 @@ mod page_tests {
                 "https://sonicfangameshq.com/forums/showcase/advpack.742/images/rel.png",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn big_pictures_get_a_window_sized_copy() {
+        let t = tempfile::tempdir().unwrap();
+        // a small picture is shown as it is
+        let small = t.path().join("icon.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([9, 9, 9])).save(&small).unwrap();
+        assert_eq!(view_copy(&small, view_size(Some(Art::Icon), false)), small);
+        // a huge banner gets a copy once, at most as big as shown, and the original stays
+        let hero = t.path().join("hero.png");
+        image::RgbImage::from_fn(3840, 1240, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 239) as u8])).save(&hero).unwrap();
+        let v = view_copy(&hero, view_size(Some(Art::Hero), false));
+        assert!(v.starts_with(t.path().join(VIEWS)) && v.extension().unwrap() == "jpg", "{v:?}");
+        let (w, h) = image::image_dimensions(&v).unwrap();
+        assert!(w <= 2560 && h <= 1440 && w == 2560, "{w}x{h}");
+        assert_eq!(view_copy(&hero, view_size(Some(Art::Hero), false)), v, "made once");
+        assert!(pictures_in(t.path()).iter().all(|(_, p)| !p.starts_with(t.path().join(VIEWS))), "copies aren't pictures of the game");
+        // a see-through logo stays see-through
+        let logo = t.path().join("logo.png");
+        image::RgbaImage::from_fn(2000, 800, |x, _| image::Rgba([200, 10, 10, if x < 1000 { 0 } else { 255 }])).save(&logo).unwrap();
+        let lv = view_copy(&logo, view_size(Some(Art::Logo), false));
+        assert_eq!(lv.extension().unwrap(), "png");
+        // a broken file: the original is shown (and the window says it can't)
+        let bad = t.path().join("cover.png");
+        fs::write(&bad, b"not a picture").unwrap();
+        assert_eq!(view_copy(&bad, (10, 10)), bad);
+        // replaced: its copies are forgotten
+        forget_views(t.path(), "hero");
+        assert!(!v.exists());
+    }
+}
+
+#[cfg(test)]
+mod shot_tests {
+    use super::*;
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(w, h, image::Rgb([1, 2, 3])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn icons_are_not_screenshots() {
+        assert!(!shot_worth_adding(&png(64, 64)), "a site icon");
+        assert!(!shot_worth_adding(&png(400, 60)), "a badge");
+        assert!(shot_worth_adding(&png(400, 224)), "a small preview is still a picture of the game");
+        assert!(!shot_worth_adding(b"<html>not a picture</html>"));
     }
 }
 

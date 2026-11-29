@@ -465,6 +465,8 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
             },
             art_on_shelf: match &ver {
                 Some((_, _, _, own_art)) => own_art.clone(),
+                // with a server: what it said it has (asking again would wait for the network)
+                None if !cfg.servers.is_empty() && steam_fan_core::remote::art_kinds(&g).is_some() => steam_fan_core::remote::art_kinds(&g).unwrap_or_default(),
                 None if cfg.shelf_online() => artwork::shelf_pictures(&cfg, &g).into_iter().map(|(a, _)| a).collect(),
                 None => vec![],
             },
@@ -1496,7 +1498,10 @@ fn play(id: String) -> Res<()> {
         format!("steam://rungameid/{}", g.appid)
     } else {
         let cfg = Config::load().map_err(err)?;
-        let appid = steam_ids(&cfg).get(&g.id).copied().ok_or("not in Steam's library yet: press Update Steam library")?;
+        // Steam's entry is the whole game's (it starts the version Play uses); an entry
+        // from before the game was kept in versions has the version's own id
+        let ids = steam_ids(&cfg);
+        let appid = ids.get(&g.title_id()).or_else(|| ids.get(&g.id)).copied().ok_or("not in Steam's library yet: press Update Steam library")?;
         steam::run_url(appid)
     };
     open(url);
@@ -1508,8 +1513,20 @@ fn human(bytes: u64) -> String {
     transfer::human(bytes)
 }
 
-/// Pictures for the interface: `art://localhost/<game id>/<cover|hero|logo|icon|wide>`.
-/// With a server, pictures not cached yet are fetched from it first.
+/// A picture file as the window gets it.
+fn picture_reply(p: &std::path::Path) -> Option<(Vec<u8>, &'static str)> {
+    let body = std::fs::read(p).ok()?;
+    let mime = match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Some((body, mime))
+}
+
+/// Pictures for the interface: `art://localhost/<game id>/<cover|hero|logo|icon|wide|shot:<name>>`,
+/// `?size=thumb` for a small one. What's cached on this PC is shown at once, as a
+/// window-sized copy (the originals can be 25 MB); the server is asked only for what isn't.
 fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Cow<'static, [u8]>> {
     let path = req.uri().path().trim_start_matches('/');
     let reply = |status: u16, mime: &str, body: Vec<u8>| {
@@ -1530,9 +1547,11 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
     }
     let Some((id, kind)) = path.rsplit_once('/') else { return reply(400, "text/plain", vec![]) };
     let kind = decode(kind);
+    let query = |k: &str| req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(decode));
+    let thumb = query("size").as_deref() == Some("thumb") || kind == "cover-thumb";
+    let shown = |p: std::path::PathBuf, art: Option<Art>| artwork::view_copy(&p, artwork::view_size(art, thumb));
     // a version's own picture: `?own=<version folder>`
-    let own = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("own=")).map(decode));
-    if let Some(folder) = own {
+    if let Some(folder) = query("own") {
         let tid = decode(id);
         let a = Art::parse(kind.trim_end_matches("-thumb"));
         let look = || a.and_then(|a| steam_fan_core::artwork::pick_in(&steam_fan_core::own::cache_for(&tid, &folder), a));
@@ -1546,15 +1565,8 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
                 }
             }
         }
-        return match file.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
-            Some((p, body)) => {
-                let mime = match p.extension().and_then(|e| e.to_str()) {
-                    Some("jpg" | "jpeg") => "image/jpeg",
-                    Some("webp") => "image/webp",
-                    _ => "image/png",
-                };
-                reply(200, mime, body)
-            }
+        return match file.and_then(|p| picture_reply(&shown(p, a))) {
+            Some((body, mime)) => reply(200, mime, body),
             None => reply(404, "text/plain", vec![]),
         };
     }
@@ -1574,29 +1586,27 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
         size: 0,
         built: 0,
     };
-    if cfg.server_mode() {
-        if let Some(name) = kind.strip_prefix("shot:") {
+    // With servers set up, the server is asked only for what this PC doesn't have yet
+    // (no "is the server there?" check for a picture that's cached).
+    let with_server = !cfg.servers.is_empty();
+    if let Some(name) = kind.strip_prefix("shot:") {
+        let cached = artwork::cache_dir(&stub).join("screenshots").join(name);
+        if with_server && !cached.is_file() && artwork::screenshots(&stub).iter().any(|p| p == &cached) {
             let _ = steam_fan_core::remote::screenshot(cfg, &stub, name);
-        } else {
-            let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
         }
+    } else if with_server && steam_fan_core::remote::art_stale(&stub) {
+        let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
     }
-    let file = if kind == "cover-thumb" {
-        artwork::thumb(&stub)
+    let (file, art) = if kind == "cover-thumb" {
+        (artwork::thumb(&stub), Some(Art::Cover))
     } else if let Some(name) = kind.strip_prefix("shot:") {
-        artwork::screenshots(&stub).into_iter().find(|p| p.file_name().map_or(false, |f| f.to_string_lossy() == name))
+        (artwork::screenshots(&stub).into_iter().find(|p| p.file_name().map_or(false, |f| f.to_string_lossy() == name)), None)
     } else {
-        Art::parse(&kind).and_then(|a| artwork::local(&stub, a))
+        let a = Art::parse(&kind);
+        (a.and_then(|a| artwork::local(&stub, a)), a)
     };
-    match file.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
-        Some((p, body)) => {
-            let mime = match p.extension().and_then(|e| e.to_str()) {
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("webp") => "image/webp",
-                _ => "image/png",
-            };
-            reply(200, mime, body)
-        }
+    match file.and_then(|p| picture_reply(&shown(p, art))) {
+        Some((body, mime)) => reply(200, mime, body),
         None => reply(404, "text/plain", vec![]),
     }
 }

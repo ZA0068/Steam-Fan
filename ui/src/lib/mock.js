@@ -14,12 +14,13 @@ const games = [
   mk("fan", "Super Mario Bros", "Super Mario 63", { on_pc: true, steam_id: 1, tags: ["Favourites"] }),
   mk("fan", "Kirby", "Kirby's Dream Course DX"),
   mk("fan", "Sonic The Hedgehog", "Sonic World", {
-    version: "DX 1.2.4", version_folder: "Sonic World DX 1.2.4", version_id: "fan:Sonic The Hedgehog/Sonic World/Sonic World DX 1.2.4", pinned: false, on_pc: true,
+    steam_id: 2, version: "DX 1.2.4", version_folder: "Sonic World DX 1.2.4", version_id: "fan:Sonic The Hedgehog/Sonic World/Sonic World DX 1.2.4", pinned: false, on_pc: true,
     versions: [
-      { id: "v1", folder: "Sonic World DX 1.2.4", label: "DX 1.2.4", on_pc: true, playable: true, built: 1702425600, old: false, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: true },
+      { id: "fan:Sonic The Hedgehog/Sonic World/Sonic World DX 1.2.4", folder: "Sonic World DX 1.2.4", label: "DX 1.2.4", on_pc: true, playable: true, built: 1702425600, old: false, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: true },
       { id: "v2", folder: "Sonic World Release 10", label: "Release 10", on_pc: false, playable: true, built: 1596153600, old: false, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: false },
       { id: "v3", folder: "Sonic World Release 9", label: "Release 9", on_pc: false, playable: true, built: 1542585600, old: false, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: false },
       { id: "v4", folder: "Old", label: "Old", on_pc: false, playable: true, built: 1390000000, old: true, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: false },
+      { id: "fan:Sonic The Hedgehog/Sonic World Battle", folder: "", label: "Sonic World Battle", on_pc: false, playable: true, built: 0, old: false, soft: true, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: false },
     ],
   }),
   mk("nonsteam", "Demos", "Rog and Roll"),

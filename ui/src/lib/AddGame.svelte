@@ -91,6 +91,7 @@
           <div>
             <div class="mono">{found.source}</div>
             <div class="faint">{found.files} files · {human(found.size)}{found.is_archive ? " · unpacked onto the shelf" : " · copied onto the shelf"}</div>
+            {#if found.inner}<div class="faint">Holds another archive, <span class="mono">{found.inner}</span>: it's unpacked too.</div>{/if}
           </div>
           <button class="btn small ghost" onclick={() => (found = null)}>Change</button>
         </div>
@@ -135,6 +136,8 @@
 
         {#if found.found.length}
           <p class="muted small">{kind === "Rom" ? "Game file" : "Program"} found: <span class="mono">{found.found.join(", ")}</span></p>
+        {:else if found.inner}
+          <p class="muted small">The program is probably in <span class="mono">{found.inner}</span> (too big to look into first). If it isn't, the game goes on the shelf as it is.</p>
         {:else}
           <p class="warn small">No program or game file found inside. It can still go on the shelf, but won't be playable until there is one.</p>
         {/if}

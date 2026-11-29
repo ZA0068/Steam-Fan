@@ -161,7 +161,42 @@
     game.kind === "Rom" ? { group: game.group } : game.kind === "Steam" ? {} : { filter: game.platform === "Linux" ? "linux" : "windows" },
   );
   const canRestore = $derived(["OnlyShelf", "ShelfNewer", "Unknown"].includes(game.fresh_code));
+
+  // Play ▾: which version (or game placed here softly) to play
+  const choices = $derived((game.versions ?? []).filter((v) => v.soft || v.folder || v.id === game.version_id));
+  let playMenu = $state(null); // where the menu opens: { x, y }
+  let playBox = $state(null);
+  function togglePlayMenu() {
+    if (playMenu) return (playMenu = null);
+    const r = playBox.getBoundingClientRect();
+    // drawn on the page's top level (the banner would cut it off), under the button,
+    // above it when there's no room below
+    const below = window.innerHeight - r.bottom > Math.min(360, choices.length * 44 + 20);
+    playMenu = { x: Math.max(8, Math.min(r.left, window.innerWidth - 330)), y: below ? r.bottom + 6 : null, up: below ? null : window.innerHeight - r.top + 6 };
+  }
+  async function playPick(v) {
+    playMenu = null;
+    // a game placed here softly: it has its own Steam entry
+    if (v.soft) return run(api.play(v.id));
+    await run(
+      (async () => {
+        if (v.folder && v.id !== game.version_id) {
+          await api.setVersion(game.id, v.folder);
+          await onchanged();
+        }
+        await api.play(game.id);
+      })(),
+    );
+  }
+  function closeMenu(e) {
+    if (!playMenu) return;
+    if (e.type === "keydown" && e.key !== "Escape") return;
+    if (e.type === "pointerdown" && (e.target.closest?.(".playmenu") || playBox?.contains(e.target))) return;
+    playMenu = null;
+  }
 </script>
+
+<svelte:window onpointerdown={closeMenu} onkeydown={closeMenu} onresize={() => (playMenu = null)} />
 
 <div class="page">
   <div class="hero">
@@ -270,7 +305,13 @@
           </div>
         {/if}
         <div class="buttons">
-          {#if game.steam_id}
+          {#if choices.length > 1}
+            <div class="playgroup" bind:this={playBox}>
+              <button class="btn play" disabled={busy || !game.steam_id} onclick={() => run(api.play(game.id))}
+                title={game.steam_id ? `Start ${game.name}${game.version ? ` ${game.version}` : ""} in Steam` : "Press Update Steam library first"}><Icon name="play" /> Play{game.version ? ` ${game.version}` : ""}</button>
+              <button class="btn play more" disabled={busy} aria-haspopup="menu" aria-expanded={!!playMenu} onclick={togglePlayMenu} title="Choose which version or game to play">▾</button>
+            </div>
+          {:else if game.steam_id}
             <button class="btn play" onclick={() => run(api.play(game.id))}><Icon name="play" /> Play</button>
           {:else if game.kind !== "Steam"}
             <button class="btn play" disabled title="Press Update Steam library first"><Icon name="play" /> Play</button>
@@ -527,6 +568,22 @@
   </div>
 {/if}
 
+{#if playMenu}
+  <div class="playmenu" role="menu" style:left="{playMenu.x}px" style:top={playMenu.y != null ? `${playMenu.y}px` : null} style:bottom={playMenu.up != null ? `${playMenu.up}px` : null}>
+    {#each choices as v (v.id)}
+      <button role="menuitem" class:on={v.id === game.version_id} class:softv={v.soft} disabled={v.soft ? false : !game.steam_id || (v.folder && !v.playable) || (!v.folder && !game.playable)}
+        onclick={() => playPick(v)}>
+        <span class="pname">{v.label}{#if v.soft}<span class="vmark">↗</span>{/if}</span>
+        <span class="faint small">
+          {#if v.soft}its own game, placed here softly{:else}{v.id === real[0]?.id ? "newest" : v.built ? day(v.built) : ""}{v.old ? " · old" : ""}{v.folder && !v.playable ? " · no program found" : ""}{/if}{v.on_pc ? " · on this PC" : ""}
+        </span>
+        {#if v.id === game.version_id}<span class="vmark" title="Play starts this one">▶</span>{/if}
+      </button>
+    {/each}
+    {#if !game.steam_id}<p class="faint small pad">Press Update Steam library first.</p>{/if}
+  </div>
+{/if}
+
 {#if moving}
   <Move {game} {allGames} onclose={() => (moving = false)} onplaced={onchanged} onmoved={(id) => { moving = false; onmoved(id); }} />
 {/if}
@@ -602,6 +659,18 @@
   .buttons { display: flex; flex-wrap: wrap; gap: 10px; }
   .buttons .btn { padding: 10px 18px; }
   .play { font-size: 15px; padding: 10px 26px !important; }
+  .playgroup { display: inline-flex; }
+  .playgroup .play:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .playgroup .more { padding: 10px 13px !important; border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 1px solid rgba(0, 0, 0, .25); }
+  .playmenu { position: fixed; z-index: 90; min-width: 260px; max-width: 320px; max-height: 360px; overflow-y: auto; padding: 5px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); animation: fade .1s; }
+  .playmenu button { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 10px; width: 100%; text-align: left; border: 0; background: none; color: var(--text); padding: 7px 10px; border-radius: calc(var(--r) - 2px); cursor: pointer; }
+  .playmenu button .faint { grid-column: 1; }
+  .playmenu button .vmark:last-child { grid-column: 2; grid-row: 1 / span 2; }
+  .playmenu button:hover:not(:disabled) { background: var(--hover); }
+  .playmenu button.on { background: rgba(var(--accent-rgb), .14); }
+  .playmenu button.softv .pname { font-style: italic; }
+  .playmenu button:disabled { opacity: .45; cursor: not-allowed; }
+  .playmenu .pad { margin: 6px 10px; }
   .error { color: var(--bad); margin: 10px 0 0; user-select: text; }
   .tabs { display: flex; gap: 4px; padding: 0 32px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 3; }
   .tabs button { padding: 12px 16px; border: 0; background: none; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }

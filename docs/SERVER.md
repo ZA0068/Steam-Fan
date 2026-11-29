@@ -4,7 +4,7 @@ The shelf as a service. It runs in Docker on the NAS, next to the games, and doe
 the heavy work so the PC app doesn't have to:
 
 - **Catalog:** reads the shelf every 15 minutes (and when asked) and keeps the database.
-- **Downloads:** direct links (SFGHQ attachments, itch.io files), GitHub projects' latest release, Game Jolt game pages, Google Drive,
+- **Downloads:** direct links (SFGHQ attachments, itch.io files), GitHub projects' latest release, Game Jolt game pages, GameBanana pages, Google Drive,
   Dropbox and MEGA (megatools is in the image). Unpacks zip, 7z, rar and tar.
 - **Updates:** every 12 hours it asks each game's download link whether it serves a
   new file. It reports it, or with `SF_AUTO_UPDATE=replace` downloads it by itself.
@@ -127,7 +127,7 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `GET` `PUT` `DELETE` | `/art?id=&kind=` | `cover` `hero` `logo` `icon` `wide` (`thumb` to get a small cover); `&shot=<name>` for a screenshot |
 | `POST` `DELETE` | `/screenshot?id=&name=` | add (body: the picture) or remove a screenshot |
 | `PUT` | `/info?id=` | description, developer, page, download link… |
-| `GET` | `/page-images?url=` | pictures on a game's web page (SFGHQ, Game Jolt, itch.io…) |
+| `GET` | `/page-images?url=` | pictures on a game's web page (SFGHQ, Game Jolt, GameBanana, itch.io…) |
 | `POST` | `/screenshots-from-urls` | `{id, urls}`: the server downloads them onto the shelf → `{added, failed}` |
 | `POST` | `/refresh` | `{full}`: read the shelf (job) |
 | `POST` | `/artwork` | `{id?, again}`: find artwork (job) |

@@ -396,6 +396,31 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
     Ok(crate::library::RefreshReport { complete: true, games: n, ..Default::default() })
 }
 
+/// The pictures the server has for a game, as last heard from it (no network).
+/// None: nothing heard from a server about this game.
+pub fn art_kinds(g: &Game) -> Option<Vec<Art>> {
+    let t = fs::read_to_string(artwork::cache_dir(g).join(REMOTE_ART)).ok()?;
+    let want: Vec<(Art, i64)> = serde_json::from_str(&t).ok()?;
+    Some(want.into_iter().map(|(a, _)| a).collect())
+}
+
+/// Does a game's picture cache lack something the server has, or hold one it removed?
+/// Only then is the server asked (no network here). A cached picture is shown right away,
+/// even when the server is away.
+pub fn art_stale(g: &Game) -> bool {
+    let dir = artwork::cache_dir(g);
+    let Some(want) = fs::read_to_string(dir.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str::<Vec<(Art, i64)>>(&t).ok()) else {
+        return false;
+    };
+    Art::all().into_iter().any(|a| {
+        let have = artwork::local(g, a);
+        match want.iter().find(|(k, _)| *k == a) {
+            None => have.is_some(),
+            Some((_, mtime)) => !have.map_or(false, |p| crate::shelf::mtime(&p) / 1_000_000_000 >= *mtime),
+        }
+    })
+}
+
 /// Bring a game's pictures from the server into the artwork cache (only new or changed ones).
 /// Returns whether anything changed.
 pub fn fetch_art(cfg: &Config, g: &Game) -> Result<bool> {
@@ -424,6 +449,7 @@ pub fn fetch_art(cfg: &Config, g: &Game) -> Result<bool> {
                 if let Some(p) = have {
                     let _ = fs::remove_file(p);
                 }
+                artwork::forget_views(&dir, a.name());
                 let ext = match image::guess_format(&bytes) {
                     Ok(image::ImageFormat::Jpeg) => "jpg",
                     Ok(image::ImageFormat::WebP) => "webp",
@@ -851,10 +877,13 @@ pub fn screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Result<
     struct A {
         added: usize,
         failed: Vec<String>,
+        /// an older server doesn't say
+        #[serde(default)]
+        skipped: usize,
     }
     let a: A = require(cfg)?.post("/screenshots-from-urls", serde_json::json!({ "id": g.title_id(), "urls": urls }))?;
     update_entry(cfg, g)?;
-    Ok(artwork::Added { added: a.added, failed: a.failed })
+    Ok(artwork::Added { added: a.added, failed: a.failed, skipped: a.skipped })
 }
 
 /// Verify a game: the copy on this PC against the server's file list and checksums

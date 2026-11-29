@@ -2,7 +2,9 @@
 //!
 //! 1. `inspect` looks inside without unpacking and guesses what it is.
 //! 2. `unpack` unpacks into a temporary folder on this PC and drops the usual
-//!    clutter: a single extra folder level, `__MACOSX`.
+//!    clutter: wrapper folders (also with a readme beside them; the readme comes along),
+//!    `__MACOSX`, `Thumbs.db`. An archive inside the archive (a zip holding a rar) is
+//!    unpacked too, when it holds the program.
 //! 3. `place` copies the result onto the shelf where it belongs.
 
 use crate::config::Config;
@@ -27,6 +29,8 @@ pub struct Inspect {
     pub found: Vec<String>,
     pub files: usize,
     pub size: u64,
+    /// The game is in an archive inside this one (its name); it's unpacked too.
+    pub inner: String,
 }
 
 const ARCHIVES: [&str; 9] = [".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2"];
@@ -145,7 +149,20 @@ pub fn inspect(cfg: &Config, source: &Path) -> Result<Inspect> {
         vec![(source.file_name().unwrap().to_string_lossy().into_owned(), fs::metadata(source)?.len())]
     };
     let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).filter(|n| !n.contains("__MACOSX")).collect();
-    let (kind, system, found) = guess(cfg, &names);
+    let (mut kind, mut system, mut found) = guess(cfg, &names);
+    // nothing to play, but an archive inside: look into that one
+    let mut inner = String::new();
+    if archive && found.is_empty() {
+        if let Some((name, size)) = entries.iter().find(|(n, _)| is_archive_name(n) && !n.contains("__MACOSX")) {
+            inner = name.clone();
+            if *size <= PEEK_LIMIT {
+                if let Ok(names) = peek_inner(source, name) {
+                    (kind, system, found) = guess(cfg, &names);
+                    found = found.into_iter().map(|f| format!("{inner} → {f}")).collect();
+                }
+            }
+        }
+    }
     Ok(Inspect {
         source: source.to_string_lossy().into_owned(),
         is_archive: archive,
@@ -155,7 +172,53 @@ pub fn inspect(cfg: &Config, source: &Path) -> Result<Inspect> {
         found,
         files: names.len(),
         size: entries.iter().map(|(_, s)| s).sum(),
+        inner,
     })
+}
+
+/// An inner archive bigger than this isn't looked into before adding (it'd take a while);
+/// it's still unpacked when the game is added.
+const PEEK_LIMIT: u64 = 1 << 30;
+
+fn is_archive_name(n: &str) -> bool {
+    let n = n.to_lowercase();
+    ARCHIVES.iter().any(|e| n.ends_with(e))
+}
+
+/// The files in an archive inside an archive: the inner one is taken out into a temporary
+/// folder and listed.
+fn peek_inner(outer: &Path, inner: &str) -> Result<Vec<String>> {
+    let dir = temp_root().join(format!("peek-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let res = (|| {
+        let file = extract_one(outer, inner, &dir)?;
+        Ok(archive_entries(&file)?.into_iter().map(|(n, _)| n).collect())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+/// Take one file out of an archive into `dir`. Returns where it is.
+fn extract_one(archive: &Path, entry: &str, dir: &Path) -> Result<PathBuf> {
+    let name = Path::new(entry).file_name().context("bad name in the archive")?;
+    let out = dir.join(name);
+    if archive.to_string_lossy().to_lowercase().ends_with(".zip") {
+        let mut z = zip::ZipArchive::new(fs::File::open(archive)?)?;
+        let mut f = z.by_name(entry)?;
+        std::io::copy(&mut f, &mut fs::File::create(&out)?)?;
+        return Ok(out);
+    }
+    let ok = Command::new("bsdtar").arg("-xf").arg(archive).arg("-C").arg(dir).arg(entry).status().map_or(false, |s| s.success())
+        || Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", dir.display())).arg(archive).arg(entry).status().map_or(false, |s| s.success());
+    let at = dir.join(entry);
+    if ok && at.is_file() {
+        if at != out {
+            fs::rename(&at, &out)?;
+        }
+        return Ok(out);
+    }
+    bail!("can't take {entry} out of the archive")
 }
 
 fn temp_root() -> PathBuf {
@@ -172,11 +235,52 @@ pub fn unpack(source: &Path) -> Result<PathBuf> {
     let dest = temp_root().join(format!("{}", std::process::id() as u64 * 1000 + (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_millis() as u64)));
     let _ = fs::remove_dir_all(&dest);
     fs::create_dir_all(&dest)?;
+    unpack_into(source, &dest)?;
+    let mut root = game_root(&dest);
+    // an archive inside the archive, holding the program (a zip with a rar in it): unpacked
+    // in its place, a few levels deep at most
+    for level in 1..=3 {
+        let Some(inner) = inner_game_archive(&root) else { break };
+        // beside the outer folder, not in it: the outer one is removed afterwards
+        let here = dest.with_file_name(format!("{}-inner{level}", dest.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&here);
+        fs::create_dir_all(&here)?;
+        unpack_into(&inner, &here)?;
+        fs::remove_file(&inner)?;
+        let found = game_root(&here);
+        // what lay beside the inner archive (a readme) comes along
+        for e in shelf::listing(&root).unwrap_or_default() {
+            if e.is_file && !found.join(&e.name).exists() {
+                let _ = fs::rename(root.join(&e.name), found.join(&e.name));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+        root = found;
+    }
+    Ok(root)
+}
+
+/// An archive lying in an unpacked game that has no program of its own, when the
+/// archive holds one.
+fn inner_game_archive(root: &Path) -> Option<PathBuf> {
+    let has_program = walkdir::WalkDir::new(root).max_depth(6).into_iter().flatten().any(|e| e.file_type().is_file() && shelf::is_program(&e.file_name().to_string_lossy()));
+    if has_program {
+        return None;
+    }
+    shelf::listing(root)
+        .ok()?
+        .into_iter()
+        .filter(|e| e.is_file && is_archive_name(&e.name))
+        .map(|e| root.join(e.name))
+        .find(|p| archive_entries(p).map_or(false, |l| l.iter().any(|(n, _)| shelf::is_program(Path::new(n).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default().as_str()))))
+}
+
+fn unpack_into(source: &Path, dest: &Path) -> Result<()> {
     let low = source.to_string_lossy().to_lowercase();
     if low.ends_with(".zip") {
         let mut z = zip::ZipArchive::new(fs::File::open(source)?)?;
-        z.extract(&dest).context("cannot unpack the zip file")?;
-        keep_zip_dates(&mut z, &dest);
+        z.extract(dest).context("cannot unpack the zip file")?;
+        keep_zip_dates(&mut z, dest);
     } else {
         let ok = Command::new("bsdtar").arg("-xf").arg(source).arg("-C").arg(&dest).status().map_or(false, |s| s.success())
             || Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", dest.display())).arg(source).status().map_or(false, |s| s.success())
@@ -186,7 +290,7 @@ pub fn unpack(source: &Path) -> Result<PathBuf> {
         }
     }
     let _ = fs::remove_dir_all(dest.join("__MACOSX"));
-    Ok(game_root(&dest))
+    Ok(())
 }
 
 /// Files keep the dates stored in the zip (bsdtar and 7z do this themselves): a version's
@@ -221,15 +325,42 @@ fn zip_time(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<std::time::Sy
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64))
 }
 
-/// If a folder holds nothing but one folder, the game is in that one.
+/// Files beside a wrapper folder that don't make it a game: a readme comes along into
+/// the game's folder; Windows' clutter is dropped.
+fn beside_wrapper(name: &str) -> Option<bool> {
+    let low = name.to_lowercase();
+    if ["thumbs.db", "desktop.ini", ".ds_store"].contains(&low.as_str()) {
+        return Some(false);
+    }
+    let ext = Path::new(&low).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let doc = ["txt", "md", "nfo", "url", "pdf", "rtf", "htm", "html", "lnk", "webloc"].contains(&ext.as_str()) || low.starts_with("readme") || low.starts_with("read me");
+    doc.then_some(true)
+}
+
+/// If a folder holds nothing but one folder (and maybe a readme), the game is in that one.
 fn game_root(dir: &Path) -> PathBuf {
     let mut cur = dir.to_path_buf();
     loop {
         let items: Vec<_> = shelf::listing(&cur).unwrap_or_default();
-        match items.as_slice() {
-            [only] if only.is_dir => cur = cur.join(&only.name),
-            _ => return cur,
+        // dot files (.DS_Store) aren't listed; Thumbs.db is
+        let dirs: Vec<_> = items.iter().filter(|e| e.is_dir && e.name != "__MACOSX").collect();
+        let rest: Vec<_> = items.iter().filter(|e| !e.is_dir).collect();
+        if dirs.len() != 1 || !rest.iter().all(|e| beside_wrapper(&e.name).is_some()) {
+            return cur;
         }
+        let inner = cur.join(&dirs[0].name);
+        for e in rest {
+            let p = cur.join(&e.name);
+            match beside_wrapper(&e.name) {
+                Some(true) if !inner.join(&e.name).exists() => {
+                    let _ = fs::rename(&p, inner.join(&e.name));
+                }
+                _ => {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        cur = inner;
     }
 }
 
@@ -370,6 +501,52 @@ mod tests {
         // a ROM is recognised by its type
         let (k, sys, _) = guess(&cfg, &["Galaxy/game.iso".to_string()]);
         assert_eq!((k, sys.as_str()), (Kind::Rom, "wii"));
+    }
+
+    fn zip_of(path: &Path, files: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let o: zip::write::SimpleFileOptions = Default::default();
+        for (n, b) in files {
+            z.start_file(*n, o).unwrap();
+            z.write_all(b).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn wrappers_with_a_readme_and_archives_inside() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path().join("cache"));
+        let cfg = Config::default();
+        // Game/Game v2/game.exe with a readme and Thumbs.db beside the inner folder
+        let a = t.path().join("a.zip");
+        zip_of(&a, &[("Game/Game v2/game.exe", b"MZ"), ("Game/Game v2/data.win", b"d"), ("Game/README.txt", b"r"), ("Game/Thumbs.db", b"x")]);
+        let root = unpack(&a).unwrap();
+        assert!(root.ends_with("Game v2"), "{root:?}");
+        assert!(root.join("game.exe").exists() && root.join("README.txt").exists() && !root.join("Thumbs.db").exists());
+        // a folder that is the game (a program beside the folder) stays as it is
+        let b = t.path().join("b.zip");
+        zip_of(&b, &[("Game/game.exe", b"MZ"), ("Game/data/x", b"d")]);
+        assert!(unpack(&b).unwrap().join("game.exe").exists());
+        // a zip holding a zip holding the game, with a readme beside it
+        let inner = t.path().join("Game 1.0.zip");
+        zip_of(&inner, &[("Game 1.0/game.exe", b"MZ"), ("Game 1.0/data.win", b"d")]);
+        let c = t.path().join("c.zip");
+        zip_of(&c, &[("Game 1.0.zip", &fs::read(&inner).unwrap()), ("how to play.txt", b"h")]);
+        let i = inspect(&cfg, &c).unwrap();
+        assert_eq!(i.inner, "Game 1.0.zip");
+        assert_eq!(i.found, ["Game 1.0.zip → Game 1.0/game.exe"]);
+        let root = unpack(&c).unwrap();
+        assert!(root.join("game.exe").exists() && root.join("data.win").exists() && root.join("how to play.txt").exists(), "{root:?}");
+        assert!(!root.join("Game 1.0.zip").exists());
+        // an archive that is the game's own data (no program in it) is left alone
+        let d = t.path().join("d.zip");
+        let data = t.path().join("music.zip");
+        zip_of(&data, &[("track1.ogg", b"o")]);
+        zip_of(&d, &[("Game/game.exe", b"MZ"), ("Game/music.zip", &fs::read(&data).unwrap())]);
+        assert!(unpack(&d).unwrap().join("music.zip").exists());
+        clean_temp();
     }
 
     #[test]
