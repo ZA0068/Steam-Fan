@@ -8,3 +8,6 @@
 /steam-nas.pub
 id_*
 *.pem
+
+# Claude session notes (local only)
+/PROGRESS-CLAUDE.md
