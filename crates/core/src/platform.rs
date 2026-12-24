@@ -71,10 +71,21 @@ pub fn processes() -> Vec<Proc> {
         .collect()
 }
 
-/// Is the Steam app running?
+/// Is the Steam app running? Only the programs' names are read (the window asks every few
+/// seconds); on Linux straight from /proc, a few milliseconds.
 pub fn steam_running() -> bool {
-    processes().iter().any(|p| {
-        let n = p.name.to_lowercase();
+    #[cfg(target_os = "linux")]
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        return rd.flatten().any(|e| {
+            e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+                && std::fs::read_to_string(e.path().join("comm")).map_or(false, |c| matches!(c.trim_end().to_lowercase().as_str(), "steam" | "steamwebhelper"))
+        });
+    }
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    sys.processes().values().any(|p| {
+        let n = p.name().to_string_lossy().to_lowercase();
         matches!(n.as_str(), "steam" | "steam.exe" | "steamwebhelper" | "steamwebhelper.exe" | "steam_osx")
     })
 }
@@ -111,15 +122,148 @@ pub fn quit_steam(cfg: &Config) {
     }
 }
 
+/// How Steam-Fan starts Steam on Linux: closing Steam's window quits Steam, instead of hiding
+/// it in the tray (where it keeps running, and Steam's library can't be updated). A
+/// STEAM_FRAME_FORCE_CLOSE set by hand wins.
+pub fn steam_env(c: &mut Command) -> &mut Command {
+    if std::env::var_os("STEAM_FRAME_FORCE_CLOSE").is_none() {
+        c.env("STEAM_FRAME_FORCE_CLOSE", "1");
+    }
+    c
+}
+
 /// Start Steam, detached from Steam-Fan.
 pub fn start_steam(cfg: &Config) {
     if WINDOWS {
         let _ = Command::new(steam_exe(cfg)).spawn();
     } else if MACOS {
         let _ = Command::new("open").args(["-a", "Steam"]).spawn();
-    } else if Command::new("setsid").args(["-f", "steam"]).spawn().is_err() {
-        let _ = Command::new("steam").spawn();
+    } else if steam_env(Command::new("setsid").args(["-f", "steam"])).spawn().is_err() {
+        let _ = steam_env(&mut Command::new("steam")).spawn();
     }
+}
+
+/// Why Windows games (Proton) can't get a graphics card right now, with the fix; None when one
+/// can be used (or it can't be told). Proton gives games Direct3D through Vulkan (DXVK): with no
+/// graphics card that has a working Vulkan driver, a 3D game stops with "a D3D11-compatible GPU
+/// is required", or seems to hang behind its error box.
+pub fn graphics_problem(cfg: &Config) -> Option<String> {
+    if !LINUX {
+        return None;
+    }
+    // set up by hand (another Vulkan driver, or Direct3D through OpenGL): not second-guessed
+    let by_hand = ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "PROTON_USE_WINED3D"];
+    if by_hand.iter().any(|k| std::env::var_os(k).is_some()) || cfg.windows_env.iter().any(|kv| by_hand.iter().any(|k| kv.trim_start().starts_with(k))) {
+        return None;
+    }
+    graphics_problem_in(Path::new("/"), &home())
+}
+
+fn home() -> PathBuf {
+    crate::config::home()
+}
+
+/// `graphics_problem`, with the system's folders under `root` (tests use a made-up one).
+fn graphics_problem_in(root: &Path, home: &Path) -> Option<String> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    // the graphics cards: PCI devices of class 0x03xxxx, by maker
+    let mut cards = vec![];
+    for e in std::fs::read_dir(at("/sys/bus/pci/devices")).ok()?.flatten() {
+        let read = |f: &str| std::fs::read_to_string(e.path().join(f)).unwrap_or_default().trim().to_lowercase();
+        if read("class").starts_with("0x03") {
+            cards.push(read("vendor"));
+        }
+    }
+    if cards.is_empty() {
+        return None;
+    }
+    // the Vulkan drivers installed (their files say which maker's cards they drive)
+    let mut icds: Vec<String> = vec![];
+    for d in ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"].iter().map(|d| at(d)).chain([home.join(".local/share/vulkan/icd.d")]) {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            icds.extend(rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()));
+        }
+    }
+    let has = |w: &[&str]| icds.iter().any(|i| w.iter().any(|x| i.contains(x)));
+    let loaded = |m: &str| at(&format!("/sys/module/{m}")).exists();
+    const NVIDIA: &str = "0x10de";
+    const INTEL: &str = "0x8086";
+    const AMD: &str = "0x1002";
+    let usable = cards.iter().any(|v| match v.as_str() {
+        NVIDIA => (has(&["nvidia"]) && loaded("nvidia")) || (has(&["nouveau"]) && loaded("nouveau")),
+        INTEL => has(&["intel"]),
+        AMD => has(&["radeon", "amd"]),
+        _ => true, // a maker this doesn't know: assume it works
+    });
+    if usable {
+        return None;
+    }
+    let kernel = std::fs::read_to_string(at("/proc/sys/kernel/osrelease")).unwrap_or_default().trim().to_string();
+    let pacman = at("/usr/bin/pacman").exists();
+    let mut why = vec!["No graphics card can be used for 3D: Windows games get Direct3D through Vulkan, and no Vulkan driver works right now.".to_string()];
+    let mut fix = vec![];
+    // updated since it started: the running kernel's drivers are gone, a restart starts the new one
+    let replaced = !kernel.is_empty() && at("/usr/lib/modules").is_dir() && !at(&format!("/usr/lib/modules/{kernel}")).exists();
+    if replaced {
+        why.push(format!("The system was updated since this PC started: the kernel it runs ({kernel}) has been replaced, so its graphics driver can't be loaded."));
+        fix.push("Restart the PC (after the update has finished).".into());
+    } else if cards.iter().any(|v| v == NVIDIA) && has(&["nvidia"]) && !loaded("nvidia") {
+        // which kernels have the NVIDIA driver built
+        let mut built: Vec<String> = std::fs::read_dir(at("/usr/lib/modules"))
+            .map(|rd| rd.flatten().filter(|k| has_module(&k.path(), "nvidia")).map(|k| k.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        built.sort();
+        if !built.contains(&kernel) {
+            why.push(format!("The NVIDIA driver isn't built for the kernel this PC started with ({kernel}){}.", if built.is_empty() { String::new() } else { format!(", only for {}", built.join(", ")) }));
+            if !built.is_empty() {
+                fix.push(format!("Restart and pick {} in the boot menu, or", built.join(" or ")));
+            }
+            let dkms = std::fs::read_dir(at("/var/lib/dkms/nvidia")).ok().and_then(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|v| v.chars().next().map_or(false, |c| c.is_ascii_digit())));
+            match dkms {
+                Some(v) => fix.push(format!("build it for this kernel, then restart:  sudo dkms install nvidia/{v} -k {kernel}")),
+                None => fix.push(format!("install the NVIDIA driver for this kernel ({kernel}), then restart")),
+            }
+        } else {
+            why.push("The NVIDIA driver is installed but not loaded.".into());
+            fix.push("Restart, or load it now:  sudo modprobe nvidia".into());
+        }
+    }
+    if cards.iter().any(|v| v == INTEL) && !has(&["intel"]) {
+        why.push("The Intel graphics has no Vulkan driver.".into());
+        fix.push(if pacman { "For the Intel graphics (slower, but works):  sudo pacman -S vulkan-intel lib32-vulkan-intel".into() } else { "For the Intel graphics (slower, but works): install Mesa's Vulkan driver for Intel (vulkan-intel), 64- and 32-bit".into() });
+    }
+    if cards.iter().any(|v| v == AMD) && !has(&["radeon", "amd"]) {
+        why.push("The AMD graphics has no Vulkan driver.".into());
+        fix.push(if pacman { "sudo pacman -S vulkan-radeon lib32-vulkan-radeon".into() } else { "install Mesa's Vulkan driver for AMD (vulkan-radeon), 64- and 32-bit".into() });
+    }
+    let mut msg = why.join("\n");
+    if !fix.is_empty() {
+        msg.push_str("\n\nTo fix it:\n");
+        msg.push_str(&fix.iter().map(|f| format!("  • {f}")).collect::<Vec<_>>().join("\n"));
+    }
+    Some(msg)
+}
+
+/// Is there a kernel module of this name (nvidia.ko, .ko.zst…) in a kernel's module folder?
+/// Looked for where drivers from outside the kernel go (DKMS, packages), then in modules.dep:
+/// the kernel's own thousands of modules aren't walked.
+fn has_module(kernel_dir: &Path, name: &str) -> bool {
+    fn find(dir: &Path, name: &str) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().map_or(false, |t| t.is_dir()) {
+                find(&e.path(), name)
+            } else {
+                n == format!("{name}.ko") || n.starts_with(&format!("{name}.ko."))
+            }
+        })
+    }
+    ["updates", "extramodules", "extra", "misc", "kernel/drivers/video"].iter().any(|d| find(&kernel_dir.join(d), name))
+        || std::fs::read_to_string(kernel_dir.join("modules.dep")).map_or(false, |t| t.lines().any(|l| {
+            let file = l.split(':').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+            file == format!("{name}.ko") || file.starts_with(&format!("{name}.ko."))
+        }))
 }
 
 /// Open a folder or web address with what the system uses for it.
@@ -131,6 +275,10 @@ pub fn open(target: &str) {
 /// A desktop notification (best effort; nothing on Windows yet).
 pub fn notify(title: &str, body: &str) {
     use std::process::Stdio;
+    // tests don't pop up on the desktop
+    if cfg!(test) {
+        return;
+    }
     if MACOS {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
@@ -182,6 +330,51 @@ pub fn game_command(cfg: &Config, exe: &Path, platform: Platform) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This PC as it was: an RTX 2060 whose driver is built for the zen kernel only, started
+    /// with the Arch kernel, and Intel graphics without a Vulkan driver.
+    #[test]
+    fn says_why_no_graphics_card_can_be_used() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let w = |p: &str, text: &str| {
+            let p = r.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        w("sys/bus/pci/devices/0000:00:02.0/class", "0x030000\n");
+        w("sys/bus/pci/devices/0000:00:02.0/vendor", "0x8086\n");
+        w("sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
+        w("sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+        w("sys/bus/pci/devices/0000:01:00.1/class", "0x040300\n"); // its sound part
+        w("sys/bus/pci/devices/0000:01:00.1/vendor", "0x10de\n");
+        w("usr/share/vulkan/icd.d/nvidia_icd.json", "{}");
+        w("proc/sys/kernel/osrelease", "7.3.6-arch1-2\n");
+        w("usr/lib/modules/7.3.6-zen1-2-zen/updates/dkms/nvidia.ko.zst", "");
+        w("usr/lib/modules/7.3.6-arch1-2/updates/dkms/gpu_unlock.ko.zst", "");
+        std::fs::create_dir_all(r.join("var/lib/dkms/nvidia/620.85.02")).unwrap();
+        w("usr/bin/pacman", "");
+        let home = r.join("home");
+        let msg = graphics_problem_in(r, &home).expect("nothing can draw 3D");
+        assert!(msg.contains("isn't built for the kernel this PC started with (7.3.6-arch1-2), only for 7.3.6-zen1-2-zen"), "{msg}");
+        assert!(msg.contains("sudo dkms install nvidia/620.85.02 -k 7.3.6-arch1-2"), "{msg}");
+        assert!(msg.contains("pick 7.3.6-zen1-2-zen in the boot menu"), "{msg}");
+        assert!(msg.contains("sudo pacman -S vulkan-intel lib32-vulkan-intel"), "{msg}");
+        // started with the zen kernel: the driver is there once loaded
+        std::fs::create_dir_all(r.join("sys/module/nvidia")).unwrap();
+        assert_eq!(graphics_problem_in(r, &home), None);
+        // or the Intel graphics has its Vulkan driver
+        std::fs::remove_dir_all(r.join("sys/module/nvidia")).unwrap();
+        w("usr/share/vulkan/icd.d/intel_icd.x86_64.json", "{}");
+        assert_eq!(graphics_problem_in(r, &home), None);
+        // a PC this can't read: no warning
+        assert_eq!(graphics_problem_in(&r.join("nothing"), &home), None);
+        // updated since it started (the running kernel's folder is gone): restart
+        std::fs::remove_file(r.join("usr/share/vulkan/icd.d/intel_icd.x86_64.json")).unwrap();
+        std::fs::remove_dir_all(r.join("usr/lib/modules/7.3.6-arch1-2")).unwrap();
+        let msg = graphics_problem_in(r, &home).unwrap();
+        assert!(msg.contains("updated since this PC started") && msg.contains("Restart the PC"), "{msg}");
+    }
 
     #[test]
     fn this_system() {

@@ -205,6 +205,22 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The games started lately, newest first, each id once (at most `n`).
+    pub fn recently_started(&self, n: usize) -> Vec<String> {
+        let Ok(mut st) = self.conn.prepare("SELECT game FROM events WHERE msg = 'started' ORDER BY rowid DESC LIMIT 1000") else { return vec![] };
+        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else { return vec![] };
+        let mut out: Vec<String> = Vec::new();
+        for id in rows.flatten() {
+            if !id.is_empty() && !out.contains(&id) {
+                out.push(id);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     pub fn last_event(&self, game: &str) -> Option<Event> {
         self.conn
             .query_row(

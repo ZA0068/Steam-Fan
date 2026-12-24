@@ -21,6 +21,8 @@ fn fail(e: anyhow::Error) -> i32 {
 
 pub fn sync(dry_run: bool, only: &[String], rescan: bool) -> i32 {
     let Ok((cfg, mut db)) = setup() else { return 2 };
+    // asked for: look whether the shelf is there now, not what was found out a while ago
+    cfg.recheck_shelf();
     let res = library::sync_to_steam(&cfg, &mut db, only, rescan, dry_run, |s| eprintln!("  {s} ..."));
     match res {
         Ok(out) => {
@@ -52,7 +54,8 @@ pub fn sync(dry_run: bool, only: &[String], rescan: bool) -> i32 {
 /// Used by the Steam menu entry: update the library first, quietly, then start Steam.
 pub fn steam(args: &[String]) -> i32 {
     if let Ok((cfg, mut db)) = setup() {
-        if !steam::running() && shelf_reachable(&cfg) {
+        // what's remembered about the shelf: a NAS that is away doesn't hold up Steam's start
+        if !steam::running() && cfg.shelf_online() {
             match library::sync_to_steam(&cfg, &mut db, &[], false, false, |_| {}) {
                 Ok(out) if !out.steam.is_empty() => steam_fan_core::notify("Steam-Fan", &out.steam.summary()),
                 Ok(_) => {}
@@ -60,7 +63,8 @@ pub fn steam(args: &[String]) -> i32 {
             }
         }
     }
-    replace_with(std::process::Command::new("steam").args(args), "steam")
+    // closing Steam's window quits it (instead of hiding it in the tray)
+    replace_with(steam_fan_core::platform::steam_env(&mut std::process::Command::new("steam")).args(args), "steam")
 }
 
 /// Become another program (Linux, macOS), or start it and wait (Windows).
@@ -82,16 +86,6 @@ fn replace_with(cmd: &mut std::process::Command, what: &str) -> i32 {
             }
         }
     }
-}
-
-/// A NAS that is off can make the mount hang; give it 15 seconds.
-fn shelf_reachable(cfg: &Config) -> bool {
-    let shelf = cfg.shelf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(steam_fan_core::config::shelf_online(&shelf));
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap_or(false)
 }
 
 pub fn find(db: &Db, what: &str) -> anyhow::Result<Game> {
@@ -151,7 +145,7 @@ pub fn install(what: &str) -> i32 {
         return fail(e);
     }
     let g = &games[0];
-    eprintln!("Copying {} from the shelf", g.name);
+    eprintln!("Copying {} from the shelf", g.version_name());
     match library::install(&cfg, &db, g, &transfer::Cancel::default(), &mut bar) {
         Ok(()) => {
             eprintln!("\nDone: {} is on this PC.", g.name);

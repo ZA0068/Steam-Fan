@@ -110,6 +110,21 @@ impl Game {
         if self.version.is_empty() { self.name.clone() } else { format!("{} ({})", self.name, self.version_label()) }
     }
 
+    /// What to call the one version being copied or started: `Sonic Boll Deluxe` (a version
+    /// with a name of its own), `Sonic World Release 10`, `Sonic Boll V 0.6`.
+    pub fn version_name(&self) -> String {
+        if self.version.is_empty() {
+            return self.name.clone();
+        }
+        let label = self.version_label();
+        let first = label.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
+        let bare = label != self.version.trim()
+            || label.starts_with(|c: char| c.is_ascii_digit())
+            || (first.len() > 1 && first.starts_with('v') && first[1..].chars().all(|c| c.is_ascii_digit()))
+            || ["v", "ver", "version", "demo", "beta", "alpha", "release", "build", "update", "patch", "final", "dx", "old", "new", "full"].contains(&first.as_str());
+        if bare { format!("{} {label}", self.name) } else { label }
+    }
+
     /// The version without the game's name in front: `Sonic World Release 10` in
     /// `Sonic World` is `Release 10`, `SurgeEngineDemo_v1.3` in `Sonic - Surge Engine` is `Demo v1.3`.
     pub fn version_label(&self) -> String {
@@ -906,6 +921,18 @@ mod tests {
         assert_eq!(label("Sonic Momentum", "Sonic_Momentum_Beta_Edition_m1_8"), "Beta Edition m1 8");
         assert!(is_old_version("Old") && is_old_version("Sonic Eclipse (OLD)") && is_old_version("Poker Boll (April Fools)"));
         assert!(!is_old_version("Golden") && !is_old_version("Bolder"));
+        let named = |n: &str, v: &str| {
+            let mut g = blank(Kind::Fan, "", format!("S/{n}/{v}"), n.into(), "S".into());
+            g.version = v.into();
+            g.version_name()
+        };
+        assert_eq!(named("Sonic Boll (Series)", "Sonic Boll Deluxe"), "Sonic Boll Deluxe");
+        assert_eq!(named("Sonic Boll (Series)", "Poker Boll (April Fools)"), "Poker Boll (April Fools)");
+        assert_eq!(named("Sonic World", "Sonic World Release 10"), "Sonic World Release 10");
+        assert_eq!(named("Sonic of the Ring", "V 0.6"), "Sonic of the Ring V 0.6");
+        assert_eq!(named("Sonic Omens", "3.2.0"), "Sonic Omens 3.2.0");
+        assert_eq!(named("Boll", "v1.5"), "Boll v1.5");
+        assert_eq!(named("Boll", "Demo 2"), "Boll Demo 2");
 
         let v = |name: &str, built: i64| {
             let mut g = blank(Kind::Fan, "", format!("S/W/{name}"), "W".into(), "S".into());

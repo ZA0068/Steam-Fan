@@ -20,7 +20,56 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Game sites are asked as a browser: some refuse anything else.
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) Steam-Fan/0.1";
+/// Programs' downloads (emulators) are asked for as what Steam-Fan is: some sites check browsers
+/// for bots (Ryujinx's shows a "not a bot" page) and give programs the file.
+const PROGRAM_UA: &str = concat!("Steam-Fan/", env!("CARGO_PKG_VERSION"));
+/// What to do when a game's link answers with a web page.
+const GAME_BY_HAND: &str = "Download it in your browser, then use Re-download > Use a file I downloaded.";
+
+fn downloads_root() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/downloads")
+}
+
+thread_local! {
+    /// This job's download folder (each job runs in a thread of its own).
+    static MINE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A folder for this job's download: one of its own, so downloads at the same time (several
+/// emulators, a game) don't empty each other's. Emptied for each download, like before.
+fn download_dir() -> Result<PathBuf> {
+    let root = downloads_root();
+    prune_downloads(&root);
+    let dir = MINE.with(|m| m.borrow().clone()).unwrap_or_else(|| {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    });
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    MINE.with(|m| *m.borrow_mut() = Some(dir.clone()));
+    Ok(dir)
+}
+
+/// Downloads left behind by a run that stopped halfway: gone once nothing in them changed for a day.
+fn prune_downloads(root: &Path) {
+    let day = std::time::Duration::from_secs(86400);
+    let old = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(false, |a| a > day);
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            // a download still being written changes its file's date
+            let quiet = old(&p) && fs::read_dir(&p).map_or(true, |r| r.flatten().all(|f| old(&f.path())));
+            if quiet {
+                let _ = fs::remove_dir_all(&p);
+            }
+        } else if old(&p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Host {
@@ -92,19 +141,17 @@ fn file_name_from(url: &str, disposition: Option<&str>) -> String {
 }
 
 fn direct(url: &str, dir: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
-    direct_named(url, None, dir, cancel, cb)
+    direct_named(url, None, dir, UA, GAME_BY_HAND, cancel, cb)
 }
 
-fn direct_named(url: &str, name: Option<&str>, dir: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
+/// `ua`: who to say is asking. `by_hand`: what to do if the link answers with a web page.
+fn direct_named(url: &str, name: Option<&str>, dir: &Path, ua: &str, by_hand: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
     // a long timeout: a game can be gigabytes
     let agent = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).timeout_read(std::time::Duration::from_secs(120)).build();
-    let r = agent.get(url).set("User-Agent", UA).call().map_err(|e| net_error(url, e))?;
+    let r = agent.get(url).set("User-Agent", ua).call().map_err(|e| net_error(url, e))?;
     let ctype = r.header("Content-Type").unwrap_or("").to_lowercase();
     if ctype.starts_with("text/html") {
-        bail!(
-            "the link answered with a web page, not a file (it may need a login, a captcha or a click). \
-             Download it in your browser, then use Re-download > Use a file I downloaded."
-        );
+        bail!("the link answered with a web page, not a file (it may need a login, a captcha or a click). {by_hand}");
     }
     let total: u64 = r.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let name = match name.filter(|n| !n.is_empty()) {
@@ -157,23 +204,21 @@ fn mega(url: &str, dir: &Path) -> Result<PathBuf> {
 
 /// Download the game file from its link into a fresh temporary folder. Returns the file.
 pub fn fetch(url: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
-    let dir = dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/downloads");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = download_dir()?;
     match host_of(url) {
         Host::Direct(u) => direct(&u, &dir, cancel, cb),
         Host::Mega => mega(url, &dir),
         Host::GameJolt(id) => {
             let (u, b) = crate::gamejolt::resolve(id)?;
-            direct_named(&u, Some(&b.filename), &dir, cancel, cb)
+            direct_named(&u, Some(&b.filename), &dir, UA, GAME_BY_HAND, cancel, cb)
         }
         Host::GameBanana(m, id) => {
             let f = crate::gamebanana::resolve(m, id)?;
-            direct_named(&f.url, Some(&f.name), &dir, cancel, cb)
+            direct_named(&f.url, Some(&f.name), &dir, UA, GAME_BY_HAND, cancel, cb)
         }
         Host::GitHub(o, r, t) => {
             let a = crate::github::resolve(&o, &r, t.as_deref())?;
-            direct_named(&a.url, Some(&a.name), &dir, cancel, cb)
+            direct_named(&a.url, Some(&a.name), &dir, UA, GAME_BY_HAND, cancel, cb)
         }
         Host::Manual(site) => bail!("{site} can't be downloaded automatically. Download it in your browser, then use Re-download > Use a file I downloaded."),
     }
@@ -261,9 +306,18 @@ pub fn net_error(url: &str, e: ureq::Error) -> anyhow::Error {
     }
 }
 
+/// A program's download (an emulator's release file), saved under `name`. `page`: where to get
+/// it by hand if the site won't give it.
+pub fn fetch_program(url: &str, name: &str, page: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
+    let dir = download_dir()?;
+    let by_hand = format!("Download it from {page} in your browser, then use file… in Settings > Emulators.");
+    direct_named(url, Some(name), &dir, PROGRAM_UA, &by_hand, cancel, cb)
+}
+
+/// This job's download is used: gone (other jobs' downloads stay).
 pub fn downloads_dir_clean() {
-    if let Some(d) = dirs::cache_dir() {
-        let _ = fs::remove_dir_all(d.join("steam-fan/downloads"));
+    if let Some(d) = MINE.with(|m| m.borrow_mut().take()) {
+        let _ = fs::remove_dir_all(d);
     }
 }
 

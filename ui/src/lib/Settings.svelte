@@ -3,6 +3,7 @@
   import { api, pickFile } from "./api.js";
   import Appearance from "./Appearance.svelte";
   import Emulators from "./Emulators.svelte";
+  import Trash from "./Trash.svelte";
 
   let { onsaved } = $props();
   let s = $state(null);
@@ -16,7 +17,35 @@
     const r = await api.settings();
     c = JSON.parse(JSON.stringify(r.config));
     s = r;
+    if (r.config.servers.length) loadBuilds();
   }
+
+  // the code the server runs, and the server program this PC can send it
+  let builds = $state(null);
+  let updating = $state(false);
+  let updated = $state("");
+  async function loadBuilds() {
+    builds = null;
+    try {
+      builds = await api.serverBuilds();
+    } catch (e) {
+      builds = { state: "away" };
+    }
+  }
+  async function updateServer() {
+    updating = true;
+    updated = error = "";
+    try {
+      const b = await api.serverUpdate();
+      updated = `Updated: the server now runs this PC's code (built ${when(b.built)}).`;
+      await loadBuilds();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      updating = false;
+    }
+  }
+  const when = (t) => (t ? new Date(t * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "an unknown day");
   onMount(load);
 
   // Steam-Fan-Server
@@ -128,7 +157,7 @@
           {/if}
         </div>
         <div class="line">
-          <input class="input" placeholder="http://10.0.0.36:8484" bind:value={newServer} />
+          <input class="input" placeholder="http://192.168.1.41:8484" bind:value={newServer} />
           <input class="input code" placeholder="pairing code" maxlength="6" bind:value={code} />
           <button class="btn" disabled={!newServer.trim() || code.trim().length < 6 || pairing} onclick={pair}>{pairing ? "Pairing…" : "Pair"}</button>
           <button class="btn ghost" disabled={!newServer.trim()} onclick={addServer}>Add without pairing</button>
@@ -137,6 +166,36 @@
           {#if s.paired}<span class="dot good"></span> This PC is paired.{:else}Not paired yet.{/if}
           Get a code on the NAS with <span class="mono">docker exec steam-fan-server steam-fan-server pair</span>. Another address of the same server needs no new code.
         </p>
+        {#if s.config.servers.length}
+          <div class="build">
+            <span class="dot" class:good={builds?.state === "same"}></span>
+            <div class="grow">
+              {#if !builds}
+                Asking the server which code it runs…
+              {:else if builds.state === "away"}
+                The server doesn't answer right now, so its code can't be compared with this PC's.
+              {:else if builds.state === "same"}
+                The server runs the same code as this PC (built {when(builds.server.built)}).
+              {:else if builds.state === "older"}
+                The server runs older code (built {when(builds.server.built)}) than this PC (built {when(builds.here.built)}).
+              {:else if builds.state === "newer"}
+                The server runs newer code (built {when(builds.server.built)}) than this PC (built {when(builds.here.built)}): another PC updated it. Update Steam-Fan here to match.
+              {:else if builds.state === "no-program"}
+                This PC has no standalone server program to send it: <span class="mono">./install.sh</span> builds one (or <span class="mono">scripts/build-server.sh</span>).
+              {:else if builds.state === "once"}
+                This server can't update itself yet. Update it once from this PC, in the Steam-Fan project folder (it asks for the NAS password):
+                <span class="mono sel">{builds.command}</span>
+                From then on, Update server here does it in seconds.
+              {/if}
+              {#if updated}<div class="good">{updated}</div>{/if}
+            </div>
+            {#if builds?.state === "older"}
+              <button class="btn" disabled={updating} onclick={updateServer}
+                title="Sends this PC's server program to the server. It waits until no PC is copying files, starts the new program in place of its own, and goes back to the old one if the new one doesn't stay up.">{updating ? "Updating…" : "Update server"}</button>
+            {/if}
+            <button class="btn ghost small" disabled={!builds || updating} onclick={loadBuilds}>Check again</button>
+          </div>
+        {/if}
       </section>
 
       <section>
@@ -152,6 +211,8 @@
           <span class="pill"><span class="dot" class:good={reachable} class:bad={reachable === false}></span>{reachable ? "reachable" : "not reachable"}</span>
         </div>
       </section>
+
+      <Trash />
 
       <Appearance />
 
@@ -213,6 +274,10 @@
   section > p { margin: 0 0 12px; font-size: 13px; }
   .line { display: flex; gap: 8px; align-items: center; }
   .line.small { margin-top: 10px; }
+  .build { display: flex; gap: 10px; align-items: center; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); font-size: 13px; line-height: 1.5; }
+  .build .grow { white-space: normal; }
+  .build .btn { flex: none; }
+  .sel { user-select: text; display: block; margin: 4px 0; }
   .key { display: grid; grid-template-columns: 1fr 1.2fr; gap: 16px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
   .small { font-size: 12.5px; margin-top: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   a { color: var(--accent); }

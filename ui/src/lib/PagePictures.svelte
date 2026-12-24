@@ -16,7 +16,8 @@
     images = [];
     chosen = [];
     try {
-      images = await api.pageImages(url.trim());
+      // {url, show}: shown through Steam-Fan, which keeps them, so using one later doesn't fetch it again
+      images = (await api.pageImages(url.trim())).map((x) => (typeof x === "string" ? { url: x, show: x } : x));
       if (!images.length) error = "No pictures found on that page.";
     } catch (e) {
       error = String(e);
@@ -26,7 +27,7 @@
   }
   // a picture that doesn't load is gone from the list, and from the selection
   function drop(u) {
-    images = images.filter((x) => x !== u);
+    images = images.filter((x) => x.url !== u);
     chosen = chosen.filter((x) => x !== u);
     if (!images.length) error = "None of the pictures on that page could be loaded.";
   }
@@ -43,9 +44,9 @@
 {#if error}<p class="error">{error}</p>{/if}
 {#if images.length}
   <div class="grid">
-    {#each images as u (u)}
+    {#each images as { url: u, show } (u)}
       <button class="pic" class:on={chosen.includes(u)} onclick={() => click(u)} title={u}>
-        <img src={u} alt="" loading="lazy" onerror={() => drop(u)} />
+        <img src={show} alt="" loading="lazy" onerror={() => drop(u)} />
         {#if multiple && chosen.includes(u)}<span class="tick">✓</span>{/if}
       </button>
     {/each}
@@ -53,7 +54,7 @@
   {#if multiple}
     <div class="row">
       <button class="btn primary small" disabled={!chosen.length} onclick={() => onpick(chosen)}>Add {chosen.length || ""} selected</button>
-      <button class="btn small ghost" onclick={() => (chosen = [...images])}>Select all</button>
+      <button class="btn small ghost" onclick={() => (chosen = images.map((x) => x.url))}>Select all</button>
     </div>
   {/if}
 {/if}

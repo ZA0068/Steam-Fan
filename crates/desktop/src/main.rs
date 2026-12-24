@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod jobs;
+mod tray;
 
 use jobs::{Jobs, Ctx};
 use serde::Serialize;
@@ -15,8 +16,8 @@ use steam_fan_core::archive;
 use steam_fan_core::artwork::{self, Art};
 use steam_fan_core::config::secrets;
 use steam_fan_core::steam::{self, Manifest};
-use steam_fan_core::{import, library, transfer, Config, Db, Game, Kind, Platform};
-use tauri::{Manager, State};
+use steam_fan_core::{import, library, trash, transfer, Config, Db, Game, Kind, Platform};
+use tauri::{Emitter, Manager, State};
 
 pub struct App {
     cfg: Mutex<Config>,
@@ -394,22 +395,83 @@ struct Status {
     steam_running: bool,
     /// how the shelf is reached: the server, the mounted folder (server not answering), …
     via: String,
+    /// changes made on this PC that wait for the shelf
+    pending: usize,
 }
 
+/// What the sidebar shows. Whether the shelf is there is what was found out last (asked again
+/// now and then in the background, see `reach`): this never waits for the network.
 #[tauri::command]
 async fn status(app: State<'_, App>) -> Res<Status> {
     let c = cfg(&app);
-    // a NAS that is off can make the mount hang: give up after 4 seconds
-    // (with a server: whether it answers)
-    let online = blocking(move || {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send((c.shelf_online(), c.shelf_via()));
-        });
-        Ok(rx.recv_timeout(std::time::Duration::from_secs(4)).unwrap_or((false, "no answer within 4 seconds".into())))
+    blocking(move || Ok(Status { shelf_online: c.shelf_online(), via: c.shelf_via(), steam_running: steam::running(), pending: steam_fan_core::pending::count() })).await
+}
+
+/// "Check now": ask whether the shelf is there right away (a few seconds at most).
+#[tauri::command]
+async fn shelf_check(handle: tauri::AppHandle, app: State<'_, App>) -> Res<Status> {
+    let c = cfg(&app);
+    blocking(move || {
+        c.recheck_shelf();
+        Ok(())
     })
     .await?;
-    Ok(Status { shelf_online: online.0, steam_running: steam::running(), via: online.1 })
+    send_waiting(&handle);
+    status(app).await
+}
+
+/// Watches whether the shelf is there, without asking it each time: what was found out last is
+/// used, and asked again only when it's time (every minute while it's there; while it's away
+/// after 30 seconds, then less and less often, up to every 5 minutes). When it's back, the
+/// changes made on this PC meanwhile are sent, and the window is told.
+fn watch_shelf(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut was = None;
+        loop {
+            let cfg = handle.state::<App>().cfg.lock().unwrap().clone();
+            let there = cfg.shelf_online();
+            if was != Some(there) {
+                if was.is_some() {
+                    let _ = handle.emit("shelf", there);
+                }
+                was = Some(there);
+            }
+            if there {
+                send_waiting(&handle);
+            }
+            // a game started (from Steam, or Steam-Fan's window): the tray's "Played lately"
+            tray::refresh(&handle);
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+    });
+}
+
+/// Send the changes made on this PC while the shelf was away (when there are any and the shelf
+/// is there), then tell the window. After a failure, again a minute later.
+fn send_waiting(handle: &tauri::AppHandle) {
+    static FAILED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if steam_fan_core::pending::count() == 0 || FAILED.lock().unwrap().map_or(false, |t| t.elapsed().as_secs() < 60) {
+        return;
+    }
+    let cfg = handle.state::<App>().cfg.lock().unwrap().clone();
+    if !cfg.shelf_online() {
+        return;
+    }
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        let Ok(db) = db() else { return };
+        match steam_fan_core::pending::flush(&cfg, &db) {
+            Ok(0) => {}
+            Ok(n) => {
+                db.log("", &format!("{n} changes made while the shelf was away were sent to it"));
+                let _ = handle.emit("library-changed", ());
+            }
+            Err(e) => {
+                *FAILED.lock().unwrap() = Some(std::time::Instant::now());
+                db.log("", &format!("changes kept on this PC weren't sent to the shelf: {e:#}"));
+            }
+        }
+    });
 }
 
 #[derive(Serialize)]
@@ -425,10 +487,21 @@ struct Details {
     own: Option<artwork::Info>,
     /// The next start writes Proton's full log.
     detailed_log: bool,
-    /// Shown for one version: what it would inherit (the newest version's, then the game's).
+    /// Shown for one version: what it would show without text of its own (the game's).
     inherited: Option<artwork::Info>,
     /// (file name, art:// address)
     screenshots: Vec<(String, String)>,
+    /// Shown for one version without screenshots of its own: whose these are (the newest version's label).
+    shots_from: Option<String>,
+    /// Shown for one version: the game's own text from before it was kept in versions
+    /// (not shown on any version; offered to take as its own).
+    series: Option<artwork::Info>,
+    /// Shown for one version: how many screenshots the game itself has (offered the same way).
+    series_shots: usize,
+    /// Shown for one version: the game's own pictures (Steam's library entry uses them), and
+    /// which of them were chosen in the app.
+    game_art: Option<ArtView>,
+    game_art_set: Vec<Art>,
 }
 
 /// A game's page. With `version` (a version's id): that version's profile.
@@ -436,23 +509,36 @@ struct Details {
 async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Res<Details> {
     let cfg = cfg(&app);
     blocking(move || {
-        let (g, ver) = match version.filter(|v| !v.is_empty()) {
+        let mut series = None;
+        let mut series_shots = 0;
+        let mut game_art = None;
+        let mut game_art_set = vec![];
+        let (g, ver, shots, shots_from) = match version.filter(|v| !v.is_empty()) {
             Some(vid) => {
                 let t = find_title(&vid)?;
                 let v = t.versions.iter().find(|x| x.id == vid).cloned().ok_or_else(|| format!("{vid} is not a version"))?;
                 let inherited = steam_fan_core::own::inherited_info(&t, &v);
-                (v.clone(), Some((steam_fan_core::own::effective_info(&t, &v), steam_fan_core::own::info(&v), inherited, steam_fan_core::own::arts(&v))))
+                let (s, from) = steam_fan_core::own::shown_shots(&t, &v);
+                let shots = shot_urls(s);
+                let from = from.map(|f| steam_fan_core::shelf::version_label(&v.name, &f));
+                series = steam_fan_core::own::series(&t);
+                series_shots = artwork::shot_names(artwork::Shots::Game(&t.game)).len();
+                game_art = Some(shown_view(&steam_fan_core::own::Shown::of(&t), &t.id(), None));
+                game_art_set = art_chosen(&cfg, &t.game);
+                (v.clone(), Some((steam_fan_core::own::effective_info(&t, &v), steam_fan_core::own::info(&v), inherited, steam_fan_core::own::arts(&v))), shots, from)
             }
-            None => (find(&id)?, None),
+            None => {
+                let g = find(&id)?;
+                let shots = shot_urls(artwork::Shots::Game(&g));
+                (g, None, shots, None)
+            }
         };
         let db = db()?;
         Ok(Details {
             shelf_path: g.shelf_path(&cfg).display().to_string(),
             local_path: if g.kind == Kind::Steam { String::new() } else { g.local_path(&cfg).display().to_string() },
             saves_path: g.save_path(&cfg).display().to_string(),
-            rom_command: (g.kind == Kind::Rom).then(|| {
-                steam_fan_core::launch::rom_command(&cfg, &g).map(|c| c.join(" ")).unwrap_or_else(|e| format!("{e:#}"))
-            }),
+            rom_command: (g.kind == Kind::Rom).then(|| steam_fan_core::launch::rom_command_shown(&cfg, &g)),
             history: {
                 // the game's own events and its version's, newest first
                 let mut h = db.events(Some(&g.id), 12).map_err(err)?;
@@ -465,26 +551,65 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
             },
             art_on_shelf: match &ver {
                 Some((_, _, _, own_art)) => own_art.clone(),
-                // with a server: what it said it has (asking again would wait for the network)
-                None if !cfg.servers.is_empty() && steam_fan_core::remote::art_kinds(&g).is_some() => steam_fan_core::remote::art_kinds(&g).unwrap_or_default(),
-                None if cfg.shelf_online() => artwork::shelf_pictures(&cfg, &g).into_iter().map(|(a, _)| a).collect(),
-                None => vec![],
+                None => art_chosen(&cfg, &g),
             },
             info: ver.as_ref().map(|v| v.0.clone()).unwrap_or_else(|| artwork::info(&g)),
             own: ver.as_ref().map(|v| v.1.clone()),
             detailed_log: steam_fan_core::launch::detailed_log(&g),
             inherited: ver.as_ref().map(|v| v.2.clone()),
-            screenshots: artwork::screenshots(&g)
-                .into_iter()
-                .map(|p| {
-                    let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                    let url = format!("{ART}/{}/shot:{}", encode(&g.title_id()), encode(&n));
-                    (n, url)
-                })
-                .collect(),
+            screenshots: shots,
+            shots_from,
+            series,
+            series_shots,
+            game_art,
+            game_art_set,
         })
     })
     .await
+}
+
+/// Which of a game's pictures were chosen in the app (those can be taken away again).
+fn art_chosen(cfg: &Config, g: &Game) -> Vec<Art> {
+    // changed on this PC, not on the shelf yet: what's here
+    if steam_fan_core::pending::waiting(&g.title_id()) {
+        return Art::all().into_iter().filter(|a| artwork::local(g, *a).is_some()).collect();
+    }
+    // with a server: what it said it has (asking again would wait for the network)
+    if !cfg.servers.is_empty() {
+        if let Some(k) = steam_fan_core::remote::art_kinds(g) {
+            return k;
+        }
+    }
+    if cfg.shelf_online() {
+        return artwork::shelf_pictures(cfg, g).into_iter().map(|(a, _)| a).collect();
+    }
+    vec![]
+}
+
+/// Screenshots as (file name, art:// address). The address carries the file's date when it's
+/// on this PC, so a changed picture is loaded again.
+fn shot_urls(s: artwork::Shots) -> Vec<(String, String)> {
+    let g = s.game();
+    artwork::shots_in(s)
+        .into_iter()
+        .map(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            let v = stamp(&p).unwrap_or(0);
+            let url = match s {
+                artwork::Shots::Game(_) => format!("{ART}/{}/shot:{}?v={v}", encode(&g.title_id()), encode(&n)),
+                artwork::Shots::Version(_) => format!("{ART}/{}/shot:{}?own={}&v={v}", encode(&g.title_id()), encode(&n), encode(&g.version)),
+            };
+            (n, url)
+        })
+        .collect()
+}
+
+/// Whose screenshots a command works on: the version's own (`version` given) or the game's.
+fn shots_target(id: &str, version: &Option<String>) -> Res<Game> {
+    match own_target(version)? {
+        Some(v) => Ok(v),
+        None => find(id),
+    }
 }
 
 // ---------------------------------------------------------------- jobs
@@ -503,6 +628,9 @@ fn job_cancel(app: State<'_, App>, id: u64) {
 fn refresh(handle: tauri::AppHandle, app: State<'_, App>, full: bool) -> u64 {
     let cfg = cfg(&app);
     app.jobs.spawn(&handle, "Reading the shelf", move |ctx: Ctx| {
+        // asked for: whether the shelf is there now, not what was found out a while ago
+        ctx.status("looking for the shelf");
+        cfg.recheck_shelf();
         let mut db = Db::open_default()?;
         let rep = library::refresh(&cfg, &mut db, full, |k| ctx.status(&format!("reading {k}")))?;
         let mut games = db.games()?;
@@ -542,7 +670,7 @@ fn sync_steam(handle: tauri::AppHandle, app: State<'_, App>) -> u64 {
 fn install(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res<u64> {
     let cfg = cfg(&app);
     let g = find(&id)?;
-    let title = if g.kind == Kind::Steam { format!("Installing {} from the shelf", g.name) } else { format!("Copying {} to this PC", g.name) };
+    let title = if g.kind == Kind::Steam { format!("Installing {} from the shelf", g.name) } else { format!("Copying {} to this PC", g.version_name()) };
     Ok(app.jobs.spawn(&handle, &title, move |ctx: Ctx| {
         let db = Db::open_default()?;
         let mut v = vec![g];
@@ -563,11 +691,74 @@ fn remove(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res<u64>
     }))
 }
 
+// ---------------------------------------------------------------- the shelf's trash
+
+/// Steam's library after a game left the shelf or came back: updated now when Steam is closed
+/// (its entry can't be changed while Steam runs). Returns what to add to the message.
+fn steam_after(cfg: &Config, db: &mut Db, ctx: &Ctx, back: bool) -> String {
+    if steam::running() {
+        return if back {
+            "; press Update Steam library to have it in Steam again".into()
+        } else {
+            "; it leaves Steam when you press Update Steam library (Steam is open now)".into()
+        };
+    }
+    ctx.status("updating Steam's library");
+    match library::sync_to_steam(cfg, db, &[], false, false, |_| {}) {
+        Ok(_) if back => "; it's in Steam again".into(),
+        Ok(_) => "; it's out of Steam too".into(),
+        Err(e) => format!("; Steam's library wasn't updated ({e:#}): press Update Steam library"),
+    }
+}
+
+/// Remove a game, or one of its versions (`version`: its id), from the shelf into its trash.
+#[tauri::command]
+fn trash_remove(handle: tauri::AppHandle, app: State<'_, App>, id: String, version: Option<String>) -> Res<u64> {
+    let cfg = cfg(&app);
+    let t = find_title(&id)?;
+    let one = version.as_deref().and_then(|v| t.versions.iter().find(|x| x.id == v)).filter(|_| t.versions.len() > 1);
+    let name = one.map_or_else(|| t.game.name.clone(), Game::full_name);
+    Ok(app.jobs.spawn(&handle, &format!("Removing {name} from the shelf"), move |ctx: Ctx| {
+        let mut db = Db::open_default()?;
+        let mut said = trash::remove(&cfg, &mut db, &t, version.as_deref())?;
+        said.push_str(&steam_after(&cfg, &mut db, &ctx, false));
+        Ok(said)
+    }))
+}
+
+#[tauri::command]
+async fn trash_list(app: State<'_, App>) -> Res<Vec<trash::Entry>> {
+    let cfg = cfg(&app);
+    blocking(move || trash::list(&cfg).map_err(err)).await
+}
+
+#[tauri::command]
+fn trash_restore(handle: tauri::AppHandle, app: State<'_, App>, key: String, name: String) -> Res<u64> {
+    let cfg = cfg(&app);
+    Ok(app.jobs.spawn(&handle, &format!("Putting {name} back on the shelf"), move |ctx: Ctx| {
+        let mut db = Db::open_default()?;
+        let mut said = trash::restore(&cfg, &mut db, &key)?;
+        said.push_str(&steam_after(&cfg, &mut db, &ctx, true));
+        Ok(said)
+    }))
+}
+
+/// Delete one entry for good, or (no key) empty the trash.
+#[tauri::command]
+fn trash_delete(handle: tauri::AppHandle, app: State<'_, App>, key: Option<String>, name: Option<String>) -> Res<u64> {
+    let cfg = cfg(&app);
+    let title = match (&key, &name) {
+        (Some(_), Some(n)) => format!("Deleting {n} for good"),
+        _ => "Emptying the shelf's trash".into(),
+    };
+    Ok(app.jobs.spawn(&handle, &title, move |_| Ok(trash::delete(&cfg, key.as_deref())?)))
+}
+
 #[tauri::command]
 fn archive_upload(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res<u64> {
     let cfg = cfg(&app);
     let g = find(&id)?;
-    Ok(app.jobs.spawn(&handle, &format!("Copying {} to the shelf", g.name), move |ctx: Ctx| {
+    Ok(app.jobs.spawn(&handle, &format!("Copying {} to the shelf", g.version_name()), move |ctx: Ctx| {
         archive::upload(&cfg, g.appid, &ctx.cancel, &mut |p| ctx.progress(p))?;
         Ok(format!("{} copied to the shelf", g.name))
     }))
@@ -630,18 +821,17 @@ fn after_art_change(cfg: &Config, g: &Game) {
 }
 
 #[tauri::command]
-async fn art_set_url(app: State<'_, App>, id: String, art: String, url: String, sgdb_id: Option<u64>, version: Option<String>) -> Res<()> {
+async fn art_set_url(app: State<'_, App>, id: String, art: String, url: String, sgdb_id: Option<u64>, version: Option<String>, crop: Option<artwork::Crop>) -> Res<()> {
     let cfg = cfg(&app);
     let a = Art::parse(&art).ok_or("unknown picture type")?;
     blocking(move || {
+        let bytes = picture_bytes(&cfg, &url, crop)?;
         if let Some(v) = own_target(&version)? {
-            let bytes = artwork::download(&url).map_err(err)?;
             steam_fan_core::own::store(&cfg, &v, a, &bytes).map_err(err)?;
             db()?.log(&v.id, &format!("{} picture of {} changed", a.name(), v.version_label()));
             return Ok(());
         }
         let g = find(&id)?;
-        let bytes = artwork::download(&url).map_err(err)?;
         artwork::store(&cfg, &g, a, &bytes).map_err(err)?;
         let db = db()?;
         if let Some(s) = sgdb_id {
@@ -655,18 +845,22 @@ async fn art_set_url(app: State<'_, App>, id: String, art: String, url: String, 
 }
 
 #[tauri::command]
-async fn art_set_file(app: State<'_, App>, id: String, art: String, path: String, version: Option<String>) -> Res<()> {
+async fn art_set_file(app: State<'_, App>, id: String, art: String, path: String, version: Option<String>, crop: Option<artwork::Crop>) -> Res<()> {
     let cfg = cfg(&app);
     let a = Art::parse(&art).ok_or("unknown picture type")?;
     blocking(move || {
+        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let bytes = match crop {
+            Some(c) => artwork::crop(&bytes, c).map_err(err)?,
+            None => bytes,
+        };
         if let Some(v) = own_target(&version)? {
-            let bytes = std::fs::read(&path).map_err(err)?;
             steam_fan_core::own::store(&cfg, &v, a, &bytes).map_err(err)?;
             db()?.log(&v.id, &format!("{} picture of {} uploaded", a.name(), v.version_label()));
             return Ok(());
         }
         let g = find(&id)?;
-        artwork::store_file(&cfg, &g, a, &PathBuf::from(path)).map_err(err)?;
+        artwork::store(&cfg, &g, a, &bytes).map_err(err)?;
         db()?.log(&g.id, &format!("{} picture uploaded", a.name()));
         after_art_change(&cfg, &g);
         Ok(())
@@ -695,7 +889,8 @@ async fn info_save(app: State<'_, App>, id: String, info: artwork::Info, version
     let cfg = cfg(&app);
     blocking(move || {
         if let Some(v) = own_target(&version)? {
-            return steam_fan_core::own::save_info(&cfg, &v, &info).map_err(err);
+            let t = find_title(&v.id)?;
+            return steam_fan_core::own::save_info_alone(&cfg, &t, &v, &info).map_err(err);
         }
         let g = find(&id)?;
         artwork::save_info(&cfg, &g, &info).map_err(err)
@@ -730,12 +925,12 @@ async fn tags_set(app: State<'_, App>, id: String, tags: Vec<String>) -> Res<()>
 }
 
 #[tauri::command]
-async fn screenshots_add(app: State<'_, App>, id: String, paths: Vec<String>) -> Res<usize> {
+async fn screenshots_add(app: State<'_, App>, id: String, paths: Vec<String>, version: Option<String>) -> Res<usize> {
     let cfg = cfg(&app);
     blocking(move || {
-        let g = find(&id)?;
+        let g = shots_target(&id, &version)?;
         let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let n = artwork::add_screenshots(&cfg, &g, &files).map_err(err)?;
+        let n = artwork::add_shots(&cfg, artwork::Shots::of(&g, version.is_some()), &files).map_err(err)?;
         db()?.log(&g.id, &format!("{n} screenshots added"));
         Ok(n)
     })
@@ -743,11 +938,31 @@ async fn screenshots_add(app: State<'_, App>, id: String, paths: Vec<String>) ->
 }
 
 #[tauri::command]
-async fn screenshot_remove(app: State<'_, App>, id: String, name: String) -> Res<()> {
+async fn screenshot_remove(app: State<'_, App>, id: String, name: String, version: Option<String>) -> Res<()> {
     let cfg = cfg(&app);
     blocking(move || {
-        let g = find(&id)?;
-        artwork::remove_screenshot(&cfg, &g, &name).map_err(err)
+        let g = shots_target(&id, &version)?;
+        artwork::remove_shot(&cfg, artwork::Shots::of(&g, version.is_some()), &name).map_err(err)
+    })
+    .await
+}
+
+/// The game's own screenshots (from before it was kept in versions) become this version's own.
+#[tauri::command]
+async fn screenshots_adopt(app: State<'_, App>, version: String) -> Res<usize> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let t = find_title(&version)?;
+        let v = t.versions.iter().find(|x| x.id == version).ok_or_else(|| format!("{version} is not a version"))?;
+        let game = artwork::Shots::Game(&t.game);
+        let mut files = vec![];
+        for n in artwork::shot_names(game) {
+            let here = game.cache().join(&n);
+            files.push(if here.is_file() || cfg.servers.is_empty() { here } else { steam_fan_core::remote::shot(&cfg, game, &n).map_err(err)? });
+        }
+        let n = artwork::add_shots(&cfg, artwork::Shots::Version(v), &files).map_err(err)?;
+        db()?.log(&v.id, &format!("{n} screenshots of the game became {}'s own", v.version_label()));
+        Ok(n)
     })
     .await
 }
@@ -926,23 +1141,90 @@ async fn check_update(app: State<'_, App>, id: String) -> Res<String> {
 }
 
 #[tauri::command]
-async fn page_images(app: State<'_, App>, url: String) -> Res<Vec<String>> {
+async fn page_images(app: State<'_, App>, url: String) -> Res<Vec<PagePicture>> {
     let cfg = cfg(&app);
     blocking(move || {
-        if cfg.server_mode() {
-            return steam_fan_core::remote::page_images(&cfg, &url).map_err(err);
+        let list = if cfg.server_mode() { steam_fan_core::remote::page_images(&cfg, &url).map_err(err)? } else { artwork::page_images(&url).map_err(err)? };
+        artwork::remember_page(&url, &list);
+        Ok(list.iter().map(|u| page_picture(u)).collect())
+    })
+    .await
+}
+
+/// A picture on a web page: its address, and where the window shows it from (this PC keeps it
+/// once shown, so using it later doesn't fetch it again).
+#[derive(Serialize)]
+struct PagePicture {
+    url: String,
+    show: String,
+}
+
+fn page_picture(u: &str) -> PagePicture {
+    PagePicture { url: u.to_string(), show: format!("{ART}/page-picture?url={}&size=thumb", encode(u)) }
+}
+
+fn art_label(a: Art) -> &'static str {
+    match a {
+        Art::Cover => "Cover",
+        Art::Hero => "Banner",
+        Art::Logo => "Logo",
+        Art::Icon => "Icon",
+        Art::Wide => "Wide",
+    }
+}
+
+/// A picture already on this PC that can be used again: where to show it from (also what to
+/// pass back to use it), and what it is.
+#[derive(Serialize)]
+struct Here {
+    url: String,
+    label: String,
+}
+
+/// Pictures a game already has here, for a cover, banner, logo or icon without fetching anything:
+/// its screenshots and its versions', the pictures the game and its versions have, and pictures
+/// kept from web pages looked at lately.
+#[derive(Serialize)]
+struct PicturesHere {
+    shots: Vec<Here>,
+    pictures: Vec<Here>,
+    pages: Vec<(String, Vec<PagePicture>)>,
+}
+
+#[tauri::command]
+async fn art_here(id: String) -> Res<PicturesHere> {
+    blocking(move || {
+        let t = find_title(&id)?;
+        let tid = t.game.title_id();
+        let title_game = { let mut g = t.game.clone(); g.id = tid.clone(); g.version.clear(); g };
+        let mut shots: Vec<Here> = shot_urls(artwork::Shots::Game(&title_game)).into_iter().map(|(_, url)| Here { url, label: t.game.name.clone() }).collect();
+        let mut pictures = vec![];
+        for a in Art::all() {
+            if let Some(p) = artwork::local(&title_game, a) {
+                pictures.push(Here { url: format!("{ART}/{}/{}?v={}", encode(&tid), a.name(), stamp(&p).unwrap_or(0)), label: format!("{} · {}", art_label(a), t.game.name) });
+            }
         }
-        artwork::page_images(&url).map_err(err)
+        for v in &t.versions {
+            shots.extend(shot_urls(artwork::Shots::Version(v)).into_iter().map(|(_, url)| Here { url, label: v.version_label() }));
+            let dir = steam_fan_core::own::cache_for(&tid, &v.version);
+            for a in Art::all() {
+                if let Some(p) = artwork::pick_in(&dir, a) {
+                    pictures.push(Here { url: format!("{ART}/{}/{}?own={}&v={}", encode(&tid), a.name(), encode(&v.version), stamp(&p).unwrap_or(0)), label: format!("{} · {}", art_label(a), v.version_label()) });
+                }
+            }
+        }
+        let pages = artwork::seen_pages().into_iter().map(|p| (p.page, p.pictures.iter().map(|u| page_picture(u)).collect())).collect();
+        Ok(PicturesHere { shots, pictures, pages })
     })
     .await
 }
 
 #[tauri::command]
-async fn screenshots_add_urls(app: State<'_, App>, id: String, urls: Vec<String>) -> Res<artwork::Added> {
+async fn screenshots_add_urls(app: State<'_, App>, id: String, urls: Vec<String>, version: Option<String>) -> Res<artwork::Added> {
     let cfg = cfg(&app);
     blocking(move || {
-        let g = find(&id)?;
-        let a = artwork::add_screenshots_from_urls(&cfg, &g, &urls).map_err(err)?;
+        let g = shots_target(&id, &version)?;
+        let a = artwork::add_shots_from_urls(&cfg, artwork::Shots::of(&g, version.is_some()), &urls).map_err(err)?;
         db()?.log(&g.id, &format!("{} screenshots added from a web page", a.added));
         Ok(a)
     })
@@ -1203,6 +1485,8 @@ struct EmuDefView {
     /// systems it has a build for, and those of them downloadable from GitHub
     builds: Vec<&'static str>,
     github: Vec<&'static str>,
+    /// systems with a line of test builds too, and its name (Ryujinx's "canary")
+    preview: Vec<(&'static str, &'static str)>,
     installed: Vec<&'static str>,
     installed_here: bool,
     args: Vec<&'static str>,
@@ -1236,6 +1520,7 @@ async fn emulators_info(app: State<'_, App>) -> Res<EmulatorsInfo> {
                     page: d.page,
                     builds: d.builds.iter().map(|b| b.os).collect(),
                     github: d.builds.iter().filter(|b| !b.repo.is_empty()).map(|b| b.os).collect(),
+                    preview: d.builds.iter().filter_map(|b| b.preview.map(|(n, _)| (b.os, n))).collect(),
                     installed: d.installed.to_vec(),
                     installed_here: d.installed.iter().any(|c| here(c)),
                     args: d.args.to_vec(),
@@ -1251,16 +1536,35 @@ async fn emulators_info(app: State<'_, App>) -> Res<EmulatorsInfo> {
 
 /// Download the newest release of an emulator for a system onto the shelf.
 #[tauri::command]
-fn emulator_get(handle: tauri::AppHandle, app: State<'_, App>, id: String, os: String) -> Res<u64> {
+/// `channel`: its line of test builds (Ryujinx's "canary") instead of its releases.
+fn emulator_get(handle: tauri::AppHandle, app: State<'_, App>, id: String, os: String, channel: Option<String>) -> Res<u64> {
     let cfg = cfg(&app);
     let d = steam_fan_core::emulators::def(&id).ok_or("no such emulator")?;
-    Ok(app.jobs.spawn(&handle, &format!("Getting {} for {os}", d.name), move |ctx: Ctx| {
+    let what = match &channel {
+        Some(c) => format!("Getting {} {c} for {os}", d.name),
+        None => format!("Getting {} for {os}", d.name),
+    };
+    Ok(app.jobs.spawn(&handle, &what, move |ctx: Ctx| {
+        let ch = channel.as_deref();
         if cfg.server_mode() {
-            steam_fan_core::remote::emulator_get(&cfg, d.id, &os, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+            steam_fan_core::remote::emulator_get(&cfg, d.id, &os, ch, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         } else {
-            steam_fan_core::emulators::get(&cfg, d, &os, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+            steam_fan_core::emulators::get(&cfg, d, &os, ch, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         }
     }))
+}
+
+/// Whether there are newer releases of the emulators on the shelf (asked at most once a day;
+/// `again`: now).
+#[tauri::command]
+async fn emulator_newest(app: State<'_, App>, again: bool) -> Res<Vec<steam_fan_core::emulators::Newest>> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        use steam_fan_core::emulators as emu;
+        let on = if cfg.server_mode() { steam_fan_core::remote::emulators_on_server(&cfg).map_err(err)? } else if cfg.shelf_online() { emu::on_shelf(&cfg) } else { vec![] };
+        Ok(emu::newest(&on, again))
+    })
+    .await
 }
 
 /// Put an emulator on the shelf from a file or folder on this PC.
@@ -1271,10 +1575,42 @@ fn emulator_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, os: S
     Ok(app.jobs.spawn(&handle, &format!("Putting {} for {os} on the shelf", d.name), move |ctx: Ctx| {
         let src = PathBuf::from(&path);
         if cfg.server_mode() {
-            steam_fan_core::remote::emulator_upload(&cfg, d.id, &os, &src, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+            steam_fan_core::remote::emulator_upload(&cfg, d.id, &os, &src, None, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         } else {
             steam_fan_core::emulators::place(&cfg, d, &os, &src, "by hand", &ctx.cancel, &mut |p| ctx.progress(p))?;
             Ok(format!("{} for {os} is on the shelf", d.name))
+        }
+    }))
+}
+
+/// Keys, firmware and BIOS files the emulators on the shelf have (and need).
+#[tauri::command]
+async fn emulator_system(app: State<'_, App>) -> Res<Vec<steam_fan_core::system_files::Have>> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        if cfg.server_mode() {
+            steam_fan_core::remote::system_files_on_server(&cfg).map_err(|e| format!("{e:#}"))
+        } else if cfg.shelf_online() {
+            Ok(steam_fan_core::system_files::state(&cfg))
+        } else {
+            Err("the shelf isn't reachable".to_string())
+        }
+    })
+    .await
+}
+
+/// Put keys, a firmware or a BIOS you picked (a file, an archive or a folder) in place for an emulator, on the shelf.
+#[tauri::command]
+fn emulator_system_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, kind: String, path: String) -> Res<u64> {
+    let cfg = cfg(&app);
+    let d = steam_fan_core::emulators::def(&id).ok_or("no such emulator")?;
+    let n = steam_fan_core::system_files::need(&id, &kind).ok_or("that emulator doesn't need it")?;
+    Ok(app.jobs.spawn(&handle, &format!("Adding {}'s {}", d.name, n.in_text()), move |ctx: Ctx| {
+        let src = PathBuf::from(&path);
+        if cfg.server_mode() {
+            steam_fan_core::remote::system_file_upload(&cfg, d.id, n.kind, &src, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+        } else {
+            steam_fan_core::system_files::add(&cfg, d.id, n.kind, &src, &ctx.cancel)
         }
     }))
 }
@@ -1465,23 +1801,38 @@ async fn server_discover() -> Res<Vec<String>> {
     blocking(|| Ok(steam_fan_core::remote::discover())).await
 }
 
+/// The server's program and the one this PC can send it (Settings: Update server).
+#[tauri::command]
+async fn server_builds(app: State<'_, App>) -> Res<steam_fan_core::remote::Builds> {
+    let cfg = cfg(&app);
+    blocking(move || Ok(steam_fan_core::remote::builds(&cfg))).await
+}
+
+/// Send this PC's server program to the server, which starts it in place of its own.
+#[tauri::command]
+async fn server_update(app: State<'_, App>) -> Res<steam_fan_core::remote::Build> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let db = db()?;
+        let b = steam_fan_core::remote::update_server(&cfg, &mut |_| {}).map_err(err)?;
+        db.log("", &format!("Steam-Fan-Server updated from this PC (code {})", b.stamp));
+        Ok(b)
+    })
+    .await
+}
+
 /// Whether a server address answers.
 #[tauri::command]
 async fn server_reachable(url: String) -> Res<bool> {
     blocking(move || {
-        let mut c = Config::default();
-        c.servers = vec![url];
-        steam_fan_core::remote::forget();
-        let ok = steam_fan_core::remote::active(&c).is_some();
-        steam_fan_core::remote::forget();
-        Ok(ok)
+        Ok(steam_fan_core::remote::answers(&url))
     })
     .await
 }
 
 #[tauri::command]
 fn shelf_reachable(path: String) -> bool {
-    steam_fan_core::config::shelf_online(&steam_fan_core::config::expand(&path))
+    steam_fan_core::config::folder_answers(&steam_fan_core::config::expand(&path))
 }
 
 // ---------------------------------------------------------------- desktop
@@ -1492,9 +1843,14 @@ fn open(target: String) {
 }
 
 #[tauri::command]
-fn play(id: String) -> Res<()> {
+fn play(app: tauri::AppHandle, id: String) -> Res<()> {
     let g = find(&id)?;
     let url = if g.kind == Kind::Steam {
+        // Steam starts its own games without Steam-Fan: noted here, for "Played lately"
+        if let Ok(db) = db() {
+            db.log(&g.id, "started");
+        }
+        tray::refresh(&app);
         format!("steam://rungameid/{}", g.appid)
     } else {
         let cfg = Config::load().map_err(err)?;
@@ -1545,33 +1901,58 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
             None => reply(404, "text/plain", vec![]),
         };
     }
-    let Some((id, kind)) = path.rsplit_once('/') else { return reply(400, "text/plain", vec![]) };
-    let kind = decode(kind);
     let query = |k: &str| req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(decode));
-    let thumb = query("size").as_deref() == Some("thumb") || kind == "cover-thumb";
+    let thumb = query("size").as_deref() == Some("thumb") || path.ends_with("/cover-thumb");
     let shown = |p: std::path::PathBuf, art: Option<Art>| artwork::view_copy(&p, artwork::view_size(art, thumb));
-    // a version's own picture: `?own=<version folder>`
-    if let Some(folder) = query("own") {
-        let tid = decode(id);
-        let a = Art::parse(kind.trim_end_matches("-thumb"));
-        let look = || a.and_then(|a| steam_fan_core::artwork::pick_in(&steam_fan_core::own::cache_for(&tid, &folder), a));
-        let mut file = look();
-        if file.is_none() && cfg.server_mode() {
-            let vid = format!("{tid}/{folder}");
-            if let Ok(games) = db().and_then(|d| d.games().map_err(err)) {
-                if let Some(v) = games.iter().find(|g| g.id == vid) {
-                    let _ = steam_fan_core::own::fetch(cfg, v);
-                    file = look();
-                }
-            }
+    // a picture on a web page: fetched once, kept on this PC (using it later doesn't fetch it again)
+    if path == "page-picture" {
+        let url = query("url").unwrap_or_default();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return reply(400, "text/plain", vec![]);
         }
-        return match file.and_then(|p| picture_reply(&shown(p, a))) {
+        return match artwork::page_picture(&url).ok().and_then(|p| picture_reply(&shown(p, None))) {
             Some((body, mime)) => reply(200, mime, body),
             None => reply(404, "text/plain", vec![]),
         };
     }
-    let stub = Game {
-        id: decode(id),
+    // a picture file on this PC (one picked to upload, shown to choose the part to use): as it is
+    if path == "local-file" {
+        let p = PathBuf::from(query("path").unwrap_or_default());
+        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tga"].contains(&ext.as_str()) || !p.is_file() {
+            return reply(404, "text/plain", vec![]);
+        }
+        return match std::fs::read(&p) {
+            Ok(body) => reply(200, if ext == "png" { "image/png" } else if ext == "webp" { "image/webp" } else { "image/jpeg" }, body),
+            Err(_) => reply(404, "text/plain", vec![]),
+        };
+    }
+    let Some((id, kind)) = path.rsplit_once('/') else { return reply(400, "text/plain", vec![]) };
+    let kind = decode(kind);
+    let tid = decode(id);
+    if kind.strip_prefix("shot:").map_or(false, |n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
+        return reply(400, "text/plain", vec![]);
+    }
+    let own = query("own");
+    let (file, art) = if kind == "cover-thumb" && own.is_none() {
+        let stub = stub_game(&tid);
+        if !cfg.servers.is_empty() && steam_fan_core::remote::art_stale(&stub) {
+            let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
+        }
+        (artwork::thumb(&stub), Some(Art::Cover))
+    } else {
+        original_picture(cfg, &tid, &kind, own.as_deref())
+    };
+    match file.and_then(|p| picture_reply(&shown(p, art))) {
+        Some((body, mime)) => reply(200, mime, body),
+        None => reply(404, "text/plain", vec![]),
+    }
+}
+
+/// A game known only by its id: enough to find its pictures on this PC.
+fn stub_game(id: &str) -> Game {
+    Game {
+        id: id.to_string(),
         kind: Kind::Fan,
         rel: String::new(),
         system: String::new(),
@@ -1585,7 +1966,39 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
         installdir: String::new(),
         size: 0,
         built: 0,
+    }
+}
+
+/// The full picture behind an `art://` address: a game's (`own` None) or a version's own
+/// (`own`: its folder) cover, banner, logo, icon or screenshot (`shot:<name>`). With a server,
+/// one this PC doesn't have yet is fetched from it first.
+fn original_picture(cfg: &Config, tid: &str, kind: &str, own: Option<&str>) -> (Option<PathBuf>, Option<Art>) {
+    let version = |folder: &str| -> Option<Game> {
+        let vid = format!("{tid}/{folder}");
+        db().and_then(|d| d.games().map_err(err)).ok()?.into_iter().find(|g| g.id == vid)
     };
+    if let Some(folder) = own {
+        if let Some(name) = kind.strip_prefix("shot:") {
+            let cached = steam_fan_core::own::cache_for(tid, folder).join("screenshots").join(name);
+            if !cached.is_file() && !cfg.servers.is_empty() {
+                if let Some(v) = version(folder) {
+                    let _ = steam_fan_core::remote::shot(cfg, artwork::Shots::Version(&v), name);
+                }
+            }
+            return (cached.is_file().then_some(cached), None);
+        }
+        let a = Art::parse(kind.trim_end_matches("-thumb"));
+        let look = || a.and_then(|a| artwork::pick_in(&steam_fan_core::own::cache_for(tid, folder), a));
+        let mut file = look();
+        if file.is_none() && cfg.server_mode() {
+            if let Some(v) = version(folder) {
+                let _ = steam_fan_core::own::fetch(cfg, &v);
+                file = look();
+            }
+        }
+        return (file, a);
+    }
+    let stub = stub_game(tid);
     // With servers set up, the server is asked only for what this PC doesn't have yet
     // (no "is the server there?" check for a picture that's cached).
     let with_server = !cfg.servers.is_empty();
@@ -1594,25 +2007,50 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
         if with_server && !cached.is_file() && artwork::screenshots(&stub).iter().any(|p| p == &cached) {
             let _ = steam_fan_core::remote::screenshot(cfg, &stub, name);
         }
-    } else if with_server && steam_fan_core::remote::art_stale(&stub) {
+        return (artwork::screenshots(&stub).into_iter().find(|p| p.file_name().map_or(false, |f| f.to_string_lossy() == name)), None);
+    }
+    if with_server && steam_fan_core::remote::art_stale(&stub) {
         let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
     }
-    let (file, art) = if kind == "cover-thumb" {
-        (artwork::thumb(&stub), Some(Art::Cover))
-    } else if let Some(name) = kind.strip_prefix("shot:") {
-        (artwork::screenshots(&stub).into_iter().find(|p| p.file_name().map_or(false, |f| f.to_string_lossy() == name)), None)
+    let a = Art::parse(kind);
+    (a.and_then(|a| artwork::local(&stub, a)), a)
+}
+
+/// The bytes of a picture to use: an `art://` address (a picture already on this PC: a
+/// screenshot, another version's cover, one kept from a web page, a file) or a web address
+/// (fetched, unless it was kept from a web page). `crop`: only the part chosen.
+fn picture_bytes(cfg: &Config, url: &str, crop: Option<artwork::Crop>) -> Res<Vec<u8>> {
+    let bytes = if let Some(rest) = url.strip_prefix(ART).and_then(|r| r.strip_prefix('/')) {
+        let (path, q) = rest.split_once('?').unwrap_or((rest, ""));
+        let query = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(decode);
+        let file = match path {
+            "page-picture" => artwork::page_picture(&query("url").unwrap_or_default()).map_err(err)?,
+            "local-file" => PathBuf::from(query("path").unwrap_or_default()),
+            _ => {
+                let (id, kind) = path.rsplit_once('/').ok_or("not a picture address")?;
+                original_picture(cfg, &decode(id), &decode(kind), query("own").as_deref()).0.ok_or("that picture isn't on this PC any more")?
+            }
+        };
+        std::fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?
     } else {
-        let a = Art::parse(&kind);
-        (a.and_then(|a| artwork::local(&stub, a)), a)
+        artwork::download(url).map_err(err)?
     };
-    match file.and_then(|p| picture_reply(&shown(p, art))) {
-        Some((body, mime)) => reply(200, mime, body),
-        None => reply(404, "text/plain", vec![]),
+    match crop {
+        Some(c) => artwork::crop(&bytes, c).map_err(err),
+        None => Ok(bytes),
     }
 }
 
 fn main() {
+    // already running (in the tray): that one comes forward
+    if tray::one::already_running() {
+        return;
+    }
     let cfg = Config::load().unwrap_or_default();
+    // changes made while the shelf is away are kept here and sent when it's back
+    steam_fan_core::pending::enable();
+    // whether the shelf is there: remembered, asked again now and then in the background
+    steam_fan_core::reach::enable();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("art", |ctx, req, responder| {
@@ -1622,16 +2060,40 @@ fn main() {
         })
         .manage(App { cfg: Mutex::new(cfg), jobs: Jobs::default() })
         .invoke_handler(tauri::generate_handler![
-            library, status, details, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
+            library, status, shelf_check, details, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, theme_load, theme_save, emulators_info, emulator_get, emulator_add, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, set_version, set_newest, set_separate, sync_steam_restart, verify, redownload, check_update, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            emulator_system,
+            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
         ])
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title("Steam-Fan");
             }
+            tray::start(app.handle());
+            tray::one::listen(app.handle().clone());
+            watch_shelf(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("cannot start the Steam-Fan window");
+        // closing the window keeps Steam-Fan in the tray, as Steam does (Quit is in the tray's menu).
+        // Without a tray icon there'd be no way back: then it quits
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                if w.label() == "main" && tray::present(w.app_handle()) {
+                    api.prevent_close();
+                    tray::hidden(w.app_handle());
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("cannot start the Steam-Fan window")
+        .run(|app, e| match e {
+            tauri::RunEvent::Exit => tray::one::forget(),
+            // macOS: the Dock icon clicked while the window is hidden
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => tray::show(app),
+            _ => {
+                let _ = app;
+            }
+        });
 }

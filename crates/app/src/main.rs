@@ -92,6 +92,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ArchiveCmd,
     },
+    /// The emulators on the shelf, which system each one plays, and whether there's a newer one.
+    Emulators {
+        /// look up newer releases now (otherwise at most once a day)
+        #[arg(long)]
+        check: bool,
+        /// download the newest of this emulator (dolphin, cemu, ryujinx…) onto the shelf
+        #[arg(long, value_name = "EMULATOR")]
+        update: Option<String>,
+    },
     /// Use a Steam-Fan-Server instead of the shelf folder.
     Server {
         #[command(subcommand)]
@@ -111,6 +120,8 @@ enum ServerCmd {
     Status,
     /// Look for Steam-Fan-Servers on the home network.
     Find,
+    /// Put this PC's server program on the server (it starts it in place of its own).
+    Update,
 }
 
 #[derive(Subcommand)]
@@ -123,8 +134,22 @@ enum ArchiveCmd {
     Upload { appid: u32 },
 }
 
+/// Steam entries made before ran `steam-fan "<steam-fan>" launch …` (Steam puts the launch
+/// options after the program, and they named the program again): skip that repeat.
+fn without_repeated_self(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let name = |a: &std::ffi::OsString| std::path::Path::new(a).file_name().map(|n| n.to_owned());
+    if args.len() > 2 && name(&args[1]).is_some() && name(&args[1]) == name(&args[0]) && std::path::Path::new(&args[1]).is_absolute() {
+        args.remove(1);
+    }
+    args
+}
+
 fn main() {
-    let args = Args::parse();
+    let args = Args::parse_from(without_repeated_self(std::env::args_os().collect()));
+    // changes made while the shelf is away are kept here and sent when it's back
+    steam_fan_core::pending::enable();
+    // whether the shelf is there: remembered, asked again now and then in the background
+    steam_fan_core::reach::enable();
     let code = match args.cmd {
         None => cli::open_window(),
         Some(Cmd::Launch { id, command }) => launch_window::launch(&id, &command),
@@ -152,6 +177,13 @@ fn main() {
             ArchiveCmd::Restore { appid } => cli::archive_restore(appid),
             ArchiveCmd::Upload { appid } => cli::archive_upload(appid),
         },
+        Some(Cmd::Emulators { check, update }) => match emulators(check, update) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        },
         Some(Cmd::Server { cmd }) => match server(cmd) {
             Ok(()) => 0,
             Err(e) => {
@@ -161,6 +193,47 @@ fn main() {
         },
     };
     std::process::exit(code);
+}
+
+fn emulators(check: bool, update: Option<String>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use steam_fan_core::{config::Config, emulators as emu, remote, transfer::Cancel};
+    let cfg = Config::load()?;
+    let on = || -> anyhow::Result<Vec<emu::OnShelf>> {
+        Ok(if cfg.server_mode() { remote::emulators_on_server(&cfg)? } else if cfg.shelf_online() { emu::on_shelf(&cfg) } else { anyhow::bail!("the shelf isn't reachable") })
+    };
+    let os = emu::this_os();
+    if let Some(id) = update {
+        let d = emu::def(&id).with_context(|| format!("no emulator called {id}"))?;
+        // the same line as the shelf's (a canary build stays canary)
+        let line = on()?.into_iter().find(|s| s.id == d.id && s.os == os).and_then(|s| emu::channel_of(&s.version));
+        let done = if cfg.server_mode() {
+            remote::emulator_get(&cfg, d.id, os, line, &Cancel::default(), &mut |s| println!("{s}…"), &mut |_| {})?
+        } else {
+            emu::get(&cfg, d, os, line, &Cancel::default(), &mut |s| println!("{s}…"), &mut |_| {})?
+        };
+        println!("{done}");
+        return Ok(());
+    }
+    let on = on()?;
+    let newest = emu::newest(&on, check);
+    for e in &cfg.emulators {
+        let d = emu::def(&e.uses);
+        let name = d.map_or_else(|| format!("its own command ({})", e.command.first().map_or("none", |c| c.as_str())), |d| d.name.to_string());
+        let shelf = d.and_then(|d| on.iter().find(|s| s.id == d.id && s.os == os));
+        let state = match (d, shelf) {
+            (None, _) => String::new(),
+            (Some(_), None) => "not on the shelf: Settings > Emulators > Get (or file…)".into(),
+            (Some(d), Some(s)) => match newest.iter().find(|n| n.id == d.id && n.os == os) {
+                Some(n) if n.newer == Some(true) => format!("{} on the shelf, newer: {} (steam-fan emulators --update {})", s.version, n.newest, d.id),
+                Some(n) if n.newer == Some(false) => format!("{} on the shelf, the newest", s.version),
+                Some(n) if !n.error.is_empty() => format!("{} on the shelf (couldn't look for newer: {})", s.version, n.error),
+                _ => format!("{} on the shelf", s.version),
+            },
+        };
+        println!("{:<10} {:<10} {state}", e.system, name);
+    }
+    Ok(())
 }
 
 fn server(cmd: ServerCmd) -> anyhow::Result<()> {
@@ -205,8 +278,70 @@ fn server(cmd: ServerCmd) -> anyhow::Result<()> {
             if !cfg.servers.is_empty() {
                 println!("Addresses: {}", cfg.servers.join(", "));
                 println!("The shelf is reached through: {}", cfg.shelf_via());
+                let b = remote::builds(&cfg);
+                let day = |b: &Option<remote::Build>| match b {
+                    None => "?".to_string(),
+                    // from before servers said which code they run
+                    Some(b) if b.stamp.is_empty() => format!("{}, older than self-update", b.version),
+                    Some(b) => format!("code {}, built {}", b.stamp, built_at(b.built)),
+                };
+                println!("Server program: {} · this PC's: {}", day(&b.server), day(&b.here));
+                println!(
+                    "{}",
+                    match b.state.as_str() {
+                        "same" => "Both run the same code.".to_string(),
+                        "older" => "The server runs older code: steam-fan server update".to_string(),
+                        "newer" => "The server runs newer code than this PC: update Steam-Fan here.".to_string(),
+                        "once" => format!("The server can't update itself yet. Once, from the Steam-Fan project folder: {}", b.command),
+                        "no-program" => "This PC has no standalone server program to send: ./install.sh builds one.".to_string(),
+                        _ => "The server doesn't answer.".to_string(),
+                    }
+                );
+            }
+        }
+        ServerCmd::Update => {
+            let b = remote::builds(&cfg);
+            match b.state.as_str() {
+                "same" => println!("The server already runs this PC's code."),
+                "once" => anyhow::bail!("this server can't update itself yet. Update it once from this PC: {}", b.command),
+                _ => {
+                    let done = remote::update_server(&cfg, &mut |s| println!("{s}…"))?;
+                    println!("Updated: the server runs code {} now.", done.stamp);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// A time (seconds since 1970) as the date and time here, the way `date` shows it.
+fn built_at(secs: u64) -> String {
+    std::process::Command::new("date")
+        .arg("-d")
+        .arg(format!("@{secs}"))
+        .arg("+%Y-%m-%d %H:%M")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| secs.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steams_old_entries_still_start_the_game() {
+        let v = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let bin = "/home/zain/.local/bin/steam-fan";
+        // what Steam ran for an emulator game
+        let got = without_repeated_self(v(&[bin, bin, "launch", "rom:Switch/Super Mario 3D World + Bowsers Fury"]));
+        assert_eq!(got, v(&[bin, "launch", "rom:Switch/Super Mario 3D World + Bowsers Fury"]));
+        let a = Args::parse_from(got);
+        assert!(matches!(a.cmd, Some(Cmd::Launch { ref id, .. }) if id == "rom:Switch/Super Mario 3D World + Bowsers Fury"));
+        // nothing else is touched
+        assert_eq!(without_repeated_self(v(&[bin, "launch", "fan:a", "/games/a/steam-fan"])).len(), 4);
+        assert_eq!(without_repeated_self(v(&["steam-fan", "list"])), v(&["steam-fan", "list"]));
+    }
 }

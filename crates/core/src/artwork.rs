@@ -214,7 +214,11 @@ fn clear_cached(g: &Game, art: Art) {
 }
 
 /// Bring the shelf's pictures for one game to this PC. Returns true if anything changed.
+/// Not while a change made here waits for the shelf (it would be undone).
 pub fn mirror(cfg: &Config, g: &Game) -> bool {
+    if crate::pending::waiting(&g.title_id()) {
+        return false;
+    }
     if cfg.server_mode() {
         return crate::remote::fetch_art(cfg, g).unwrap_or(false);
     }
@@ -255,11 +259,11 @@ pub fn mirrored(g: &Game) -> bool {
     cache_dir(g).is_dir()
 }
 
-/// Save a picture for a game: on the shelf (so every PC gets it) and on this PC.
-/// Pictures that Steam can't read (webp, ico, ...) are turned into PNG.
-pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> {
+/// A picture as Steam-Fan keeps it: PNG or JPEG as they are, anything else (webp, ico, ...)
+/// turned into PNG, which Steam can read.
+pub(crate) fn steam_picture(bytes: &[u8]) -> Result<(Vec<u8>, &'static str)> {
     let fmt = image::guess_format(bytes).context("that file isn't a picture")?;
-    let (data, ext): (Vec<u8>, &str) = match fmt {
+    Ok(match fmt {
         image::ImageFormat::Png => (bytes.to_vec(), "png"),
         image::ImageFormat::Jpeg => (bytes.to_vec(), "jpg"),
         _ => {
@@ -268,8 +272,17 @@ pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
             img.write_to(&mut out, image::ImageFormat::Png)?;
             (out.into_inner(), "png")
         }
-    };
-    if cfg.server_mode() {
+    })
+}
+
+/// Save a picture for a game: on the shelf (so every PC gets it) and on this PC. When the
+/// shelf can't be reached: on this PC, and on the shelf once it's back.
+pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> {
+    let (data, ext) = steam_picture(bytes)?;
+    let later = crate::pending::later(cfg);
+    if later {
+        // kept here for now
+    } else if cfg.server_mode() {
         crate::remote::require(cfg)?.put_bytes(&format!("/art?id={}&kind={}", crate::remote::q(&g.title_id()), art.name()), &data)?;
     } else if cfg.shelf_online() {
         let dir = shelf_dir(cfg, g);
@@ -285,7 +298,9 @@ pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
     fs::create_dir_all(cache_dir(g))?;
     let p = cache_dir(g).join(format!("{}.{ext}", art.name()));
     fs::write(&p, &data)?;
-    if cfg.server_mode() {
+    if later {
+        crate::pending::add(crate::pending::Change::Art { id: g.title_id(), own: false, art })?;
+    } else if cfg.server_mode() {
         crate::remote::update_entry(cfg, g)?;
     }
     Ok(p)
@@ -293,6 +308,10 @@ pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
 
 /// Remove a picture set in the app (pictures inside the game folder stay).
 pub fn remove(cfg: &Config, g: &Game, art: Art) -> Result<()> {
+    if crate::pending::later(cfg) {
+        clear_cached(g, art);
+        return crate::pending::add(crate::pending::Change::Art { id: g.title_id(), own: false, art });
+    }
     if cfg.server_mode() {
         crate::remote::require(cfg)?.delete(&format!("/art?id={}&kind={}", crate::remote::q(&g.title_id()), art.name()))?;
         clear_cached(g, art);
@@ -444,6 +463,11 @@ pub fn sgdb_images(game_id: u64, art: Art) -> Result<Vec<SgdbImage>> {
 
 /// Download a picture (at most 40 MB).
 pub fn download(url: &str) -> Result<Vec<u8>> {
+    // shown from a web page before: on this PC already
+    let seen = seen_file(url);
+    if seen.is_file() {
+        return Ok(fs::read(seen)?);
+    }
     let get = || ureq::get(url).set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Steam-Fan/0.1").timeout(std::time::Duration::from_secs(60)).call();
     let r = match get() {
         // a busy or briefly broken server (Cloudflare 52x): one more try
@@ -830,8 +854,15 @@ pub fn info(g: &Game) -> Info {
     fs::read_to_string(cache_dir(g).join("info.toml")).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Save a game's info on the shelf and on this PC. When the shelf can't be reached: on this
+/// PC, and on the shelf once it's back.
 pub fn save_info(cfg: &Config, g: &Game, info: &Info) -> Result<()> {
     let text = toml::to_string_pretty(info)?;
+    if crate::pending::later(cfg) {
+        fs::create_dir_all(cache_dir(g))?;
+        fs::write(cache_dir(g).join("info.toml"), &text)?;
+        return crate::pending::add(crate::pending::Change::Info { id: g.title_id() });
+    }
     if cfg.server_mode() {
         crate::remote::require(cfg)?.send_json::<serde_json::Value>("PUT", &format!("/info?id={}", crate::remote::q(&g.title_id())), serde_json::to_value(info)?)?;
         fs::create_dir_all(cache_dir(g))?;
@@ -849,58 +880,176 @@ pub fn save_info(cfg: &Config, g: &Game, info: &Info) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- screenshots
+
+/// Whose screenshots: a game's (a game without versions; for one with versions, those from
+/// before it was kept in versions), or one version's own (`<version>/own/screenshots` on the shelf).
+#[derive(Clone, Copy)]
+pub enum Shots<'a> {
+    Game(&'a Game),
+    Version(&'a Game),
+}
+
+impl<'a> Shots<'a> {
+    /// A version's own when `own` (and it is a version), else the game's.
+    pub fn of(g: &'a Game, own: bool) -> Shots<'a> {
+        if own && !g.version.is_empty() { Shots::Version(g) } else { Shots::Game(g) }
+    }
+    pub fn game(&self) -> &'a Game {
+        match self {
+            Shots::Game(g) | Shots::Version(g) => g,
+        }
+    }
+    /// The folder on the shelf.
+    pub fn shelf(&self, cfg: &Config) -> PathBuf {
+        match self {
+            Shots::Game(g) => shelf_dir(cfg, g).join("screenshots"),
+            Shots::Version(v) => crate::own::dir(cfg, v).join("screenshots"),
+        }
+    }
+    /// The folder on this PC.
+    pub fn cache(&self) -> PathBuf {
+        match self {
+            Shots::Game(g) => cache_dir(g).join("screenshots"),
+            Shots::Version(v) => crate::own::cache(v).join("screenshots"),
+        }
+    }
+    /// With a server: the list of the ones it has.
+    pub fn remote_list(&self) -> PathBuf {
+        self.cache().with_file_name("server-screenshots.json")
+    }
+    /// How the server is asked about them: `id=...`, and `&own=1` for a version's.
+    pub fn query(&self) -> String {
+        match self {
+            Shots::Game(g) => format!("id={}", crate::remote::q(&g.title_id())),
+            Shots::Version(v) => format!("id={}&own=1", crate::remote::q(&v.id)),
+        }
+    }
+    /// Whose they are, for changes kept until the shelf is back: (id, a version's own).
+    fn owner(&self) -> (String, bool) {
+        match self {
+            Shots::Game(g) => (g.title_id(), false),
+            Shots::Version(v) => (v.id.clone(), true),
+        }
+    }
+    /// With a server: change its list on this PC (until the server sends it again).
+    fn relist(&self, f: impl FnOnce(&mut Vec<String>)) {
+        let p = self.remote_list();
+        if let Some(mut names) = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) {
+            f(&mut names);
+            let _ = fs::write(&p, serde_json::to_string(&names).unwrap_or_default());
+        }
+    }
+    /// What the server knows about them changed: hear it again.
+    fn reread(&self, cfg: &Config) -> Result<()> {
+        match self {
+            Shots::Game(g) => crate::remote::update_entry(cfg, g),
+            Shots::Version(v) => crate::remote::update_own(cfg, v),
+        }
+    }
+}
+
 /// Screenshots on this PC (copied from the shelf), sorted by name.
 pub fn screenshots(g: &Game) -> Vec<PathBuf> {
-    // with a server: the ones it has (fetched when shown)
-    if cache_dir(g).join("server-screenshots.json").is_file() {
-        return crate::remote::screenshot_names(g).into_iter().map(|n| cache_dir(g).join("screenshots").join(n)).collect();
+    shots_in(Shots::Game(g))
+}
+
+/// Screenshots on this PC, sorted by name. With a server: the ones it has (fetched when shown).
+pub fn shots_in(s: Shots) -> Vec<PathBuf> {
+    let cache = s.cache();
+    if let Ok(t) = fs::read_to_string(s.remote_list()) {
+        let names: Vec<String> = serde_json::from_str(&t).unwrap_or_default();
+        return names.into_iter().map(|n| cache.join(n)).collect();
     }
-    let mut v: Vec<PathBuf> = pictures_in(&cache_dir(g).join("screenshots")).into_iter().map(|(_, p)| p).collect();
+    let mut v: Vec<PathBuf> = pictures_in(&cache).into_iter().map(|(_, p)| p).collect();
     v.sort();
     v
 }
 
+/// Their file names (what the server tells a PC).
+pub fn shot_names(s: Shots) -> Vec<String> {
+    shots_in(s).into_iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
+}
+
+/// A name for a new screenshot: numbered, so they keep the order they were added in, and
+/// never one used before (a picture shown under an old name would be the old picture).
+/// `also`: names the server has that may not be on this PC yet.
+fn new_shot_name(dir: &Path, ext: &str, also: &[String]) -> String {
+    let stems = pictures_in(dir).into_iter().map(|(stem, _)| stem).chain(also.iter().cloned());
+    let top = stems.filter_map(|stem| stem.split('-').next()?.split('.').next()?.parse::<u32>().ok()).max().unwrap_or(0);
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+    let stamp = (micros + COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) & 0xffff_ffff;
+    let mut k = top + 1;
+    loop {
+        let name = format!("{k:03}-{stamp:x}.{ext}");
+        if !dir.join(&name).exists() {
+            return name;
+        }
+        k += 1;
+    }
+}
+
 /// Add pictures as screenshots: on the shelf and on this PC. Returns how many were added.
 pub fn add_screenshots(cfg: &Config, g: &Game, files: &[PathBuf]) -> Result<usize> {
+    add_shots(cfg, Shots::Game(g), files)
+}
+
+/// Add pictures as screenshots. One that's there already isn't added twice.
+/// When the shelf can't be reached: on this PC, and on the shelf once it's back.
+pub fn add_shots(cfg: &Config, s: Shots, files: &[PathBuf]) -> Result<usize> {
+    if crate::pending::later(cfg) {
+        let cache = s.cache();
+        fs::create_dir_all(&cache)?;
+        let mut have: std::collections::HashSet<Vec<u8>> = shots_in(s).into_iter().filter_map(|p| fs::read(p).ok()).map(|b| digest(&b)).collect();
+        let (id, own) = s.owner();
+        let mut n = 0;
+        for f in files {
+            let bytes = fs::read(f).with_context(|| format!("cannot read {}", f.display()))?;
+            if !have.insert(digest(&bytes)) {
+                continue;
+            }
+            let (data, ext) = steam_picture(&bytes).with_context(|| format!("{} isn't a picture", f.display()))?;
+            let name = new_shot_name(&cache, ext, &shot_names(s));
+            fs::write(cache.join(&name), &data)?;
+            s.relist(|l| l.push(name.clone()));
+            crate::pending::add(crate::pending::Change::ShotAdd { id: id.clone(), own, name })?;
+            n += 1;
+        }
+        return Ok(n);
+    }
     if cfg.server_mode() {
-        let s = crate::remote::require(cfg)?;
+        let srv = crate::remote::require(cfg)?;
+        if matches!(s, Shots::Version(_)) {
+            crate::remote::require_own_shots(cfg)?;
+        }
+        let mut n = 0;
         for f in files {
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "screenshot.png".into());
             let bytes = fs::read(f).with_context(|| format!("cannot read {}", f.display()))?;
-            let url = format!("/screenshot?id={}&name={}", crate::remote::q(&g.title_id()), crate::remote::q(&name));
-            s.post_bytes(&url, &bytes)?;
+            let url = format!("/screenshot?{}&name={}", s.query(), crate::remote::q(&name));
+            srv.post_bytes(&url, &bytes)?;
+            n += 1;
         }
-        crate::remote::update_entry(cfg, g)?;
-        return Ok(files.len());
+        s.reread(cfg)?;
+        return Ok(n);
     }
     if !cfg.shelf_online() {
         bail!("the shelf isn't reachable");
     }
-    let dir = shelf_dir(cfg, g).join("screenshots");
-    let cache = cache_dir(g).join("screenshots");
+    let dir = s.shelf(cfg);
+    let cache = s.cache();
     fs::create_dir_all(&dir)?;
     fs::create_dir_all(&cache)?;
+    let mut have: std::collections::HashSet<Vec<u8>> = pictures_in(&dir).into_iter().filter_map(|(_, p)| fs::read(p).ok()).map(|b| digest(&b)).collect();
     let mut n = 0;
     for f in files {
         let bytes = fs::read(f).with_context(|| format!("cannot read {}", f.display()))?;
-        let fmt = image::guess_format(&bytes).with_context(|| format!("{} isn't a picture", f.display()))?;
-        let (data, ext) = match fmt {
-            image::ImageFormat::Png => (bytes, "png"),
-            image::ImageFormat::Jpeg => (bytes, "jpg"),
-            _ => {
-                let mut out = std::io::Cursor::new(Vec::new());
-                image::load_from_memory(&bytes)?.write_to(&mut out, image::ImageFormat::Png)?;
-                (out.into_inner(), "png")
-            }
-        };
-        // numbered names keep the order they were added in
-        let next = pictures_in(&dir).len() + 1;
-        let mut name = format!("{next:03}.{ext}");
-        let mut k = next;
-        while dir.join(&name).exists() {
-            k += 1;
-            name = format!("{k:03}.{ext}");
+        if !have.insert(digest(&bytes)) {
+            continue;
         }
+        let (data, ext) = steam_picture(&bytes).with_context(|| format!("{} isn't a picture", f.display()))?;
+        let name = new_shot_name(&dir, ext, &[]);
         fs::write(dir.join(&name), &data)?;
         fs::write(cache.join(&name), &data)?;
         n += 1;
@@ -909,19 +1058,66 @@ pub fn add_screenshots(cfg: &Config, g: &Game, files: &[PathBuf]) -> Result<usiz
 }
 
 pub fn remove_screenshot(cfg: &Config, g: &Game, name: &str) -> Result<()> {
-    if name.contains('/') || name.contains("..") {
+    remove_shot(cfg, Shots::Game(g), name)
+}
+
+pub fn remove_shot(cfg: &Config, s: Shots, name: &str) -> Result<()> {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
         bail!("bad name");
     }
-    if cfg.server_mode() {
-        crate::remote::require(cfg)?.delete(&format!("/screenshot?id={}&name={}", crate::remote::q(&g.title_id()), crate::remote::q(name)))?;
-        let _ = fs::remove_file(cache_dir(g).join("screenshots").join(name));
-        crate::remote::update_entry(cfg, g)?;
-        return Ok(());
+    let cache = s.cache();
+    let forget = || {
+        let _ = fs::remove_file(cache.join(name));
+        forget_views(&cache, name.rsplit_once('.').map_or(name, |(s, _)| s));
+    };
+    if crate::pending::later(cfg) {
+        forget();
+        s.relist(|l| l.retain(|n| n != name));
+        let (id, own) = s.owner();
+        return crate::pending::add(crate::pending::Change::ShotRemove { id, own, name: name.to_string() });
     }
-    let _ = fs::remove_file(shelf_dir(cfg, g).join("screenshots").join(name));
-    let _ = fs::remove_file(cache_dir(g).join("screenshots").join(name));
-    forget_views(&cache_dir(g).join("screenshots"), name.rsplit_once('.').map_or(name, |(s, _)| s));
+    if cfg.server_mode() {
+        if matches!(s, Shots::Version(_)) {
+            crate::remote::require_own_shots(cfg)?;
+        }
+        crate::remote::require(cfg)?.delete(&format!("/screenshot?{}&name={}", s.query(), crate::remote::q(name)))?;
+        forget();
+        return s.reread(cfg);
+    }
+    let _ = fs::remove_file(s.shelf(cfg).join(name));
+    forget();
     Ok(())
+}
+
+/// Bring screenshots from a folder on the shelf into the one on this PC (and take away the
+/// ones removed there). True if anything changed.
+pub(crate) fn mirror_shots(src: &Path, cache: &Path) -> bool {
+    let mut changed = false;
+    let shots = pictures_in(src);
+    let have: Vec<String> = pictures_in(cache).into_iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    if !shots.is_empty() {
+        let _ = fs::create_dir_all(cache);
+    }
+    let names: Vec<String> = shots.iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    for (_, p) in &shots {
+        let dst = cache.join(p.file_name().unwrap());
+        if !same_file(p, &dst) {
+            forget_views(cache, &p.file_stem().unwrap().to_string_lossy());
+            if fs::copy(p, &dst).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    // removed on the shelf (from another PC): remove here too
+    let listed = listing(src).is_ok();
+    for h in have {
+        if listed && !names.contains(&h) {
+            let _ = fs::remove_file(cache.join(&h));
+            forget_views(cache, h.rsplit_once('.').map_or(&h[..], |(s, _)| s));
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Copy screenshots and info from the shelf. True if anything changed.
@@ -933,31 +1129,119 @@ fn mirror_extras(cfg: &Config, g: &Game) -> bool {
     if info_src.is_file() && !same_file(&info_src, &info_dst) && fs::copy(&info_src, &info_dst).is_ok() {
         changed = true;
     }
-    let shots = pictures_in(&sdir.join("screenshots"));
-    let cache = cache_dir(g).join("screenshots");
-    let have: Vec<String> = pictures_in(&cache).into_iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-    if !shots.is_empty() {
-        let _ = fs::create_dir_all(&cache);
-    }
-    let names: Vec<String> = shots.iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-    for (_, p) in &shots {
-        let dst = cache.join(p.file_name().unwrap());
-        if !same_file(p, &dst) && fs::copy(p, &dst).is_ok() {
-            changed = true;
-        }
-    }
-    // removed on the shelf (from another PC): remove here too
-    let listed = listing(&sdir.join("screenshots")).is_ok();
-    for h in have {
-        if listed && !names.contains(&h) {
-            let _ = fs::remove_file(cache.join(&h));
-            changed = true;
-        }
-    }
+    changed |= mirror_shots(&sdir.join("screenshots"), &cache_dir(g).join("screenshots"));
     changed
 }
 
 // ---------------------------------------------------------------- pictures on a web page
+
+/// Pictures shown from web pages are kept on this PC for a while, so using one later (as a cover,
+/// a banner, a screenshot) doesn't fetch it again. Older than this: gone.
+const SEEN_DAYS: u64 = 30;
+
+fn seen_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/page-pictures")
+}
+
+fn seen_file(url: &str) -> PathBuf {
+    let d = digest(url.as_bytes());
+    seen_dir().join(d[..12].iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A picture from a web page as a file on this PC: the one kept from before, or fetched now and kept.
+pub fn page_picture(url: &str) -> Result<PathBuf> {
+    let p = seen_file(url);
+    if p.is_file() {
+        return Ok(p);
+    }
+    let bytes = download(url)?;
+    fs::create_dir_all(seen_dir())?;
+    let part = p.with_extension("part");
+    fs::write(&part, &bytes)?;
+    fs::rename(&part, &p)?;
+    Ok(p)
+}
+
+/// A page whose pictures were looked at, and those pictures.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SeenPage {
+    pub page: String,
+    /// When, seconds since 1970.
+    pub at: u64,
+    pub pictures: Vec<String>,
+}
+
+fn seen_index() -> PathBuf {
+    seen_dir().join("pages.json")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Note the pictures a page has (when its pictures are listed), and forget what's old.
+pub fn remember_page(page: &str, pictures: &[String]) {
+    let mut pages: Vec<SeenPage> = fs::read(seen_index()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let now = now_secs();
+    let old = now.saturating_sub(SEEN_DAYS * 86400);
+    pages.retain(|p| p.page != page && p.at >= old);
+    pages.insert(0, SeenPage { page: page.to_string(), at: now, pictures: pictures.to_vec() });
+    pages.truncate(40);
+    let _ = fs::create_dir_all(seen_dir());
+    let _ = fs::write(seen_index(), serde_json::to_vec(&pages).unwrap_or_default());
+    // pictures fetched more than SEEN_DAYS ago
+    if let Ok(rd) = fs::read_dir(seen_dir()) {
+        for e in rd.flatten() {
+            let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(false, |d| d.as_secs() < old);
+            if stale && e.file_name() != "pages.json" {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Pages looked at lately, newest first, with the pictures from them that are on this PC.
+pub fn seen_pages() -> Vec<SeenPage> {
+    let pages: Vec<SeenPage> = fs::read(seen_index()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    pages
+        .into_iter()
+        .map(|mut p| {
+            p.pictures.retain(|u| seen_file(u).is_file());
+            p
+        })
+        .filter(|p| !p.pictures.is_empty())
+        .collect()
+}
+
+/// A part of a picture, as fractions of its width and height (what the frame in the window covered).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Cut a picture down to the part chosen. One with see-through parts stays PNG; others become JPEG.
+pub fn crop(bytes: &[u8], c: Crop) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).context("cannot read that picture")?;
+    let (w, h) = (img.width(), img.height());
+    let at = |f: f64, of: u32| ((f.clamp(0.0, 1.0) * of as f64).round() as u32).min(of.saturating_sub(1));
+    let (x, y) = (at(c.x, w), at(c.y, h));
+    let cw = ((c.w.clamp(0.0, 1.0) * w as f64).round() as u32).clamp(1, w - x);
+    let ch = ((c.h.clamp(0.0, 1.0) * h as f64).round() as u32).clamp(1, h - y);
+    if (x, y, cw, ch) == (0, 0, w, h) {
+        return Ok(bytes.to_vec());
+    }
+    let part = img.crop_imm(x, y, cw, ch);
+    let mut out = std::io::Cursor::new(Vec::new());
+    if part.color().has_alpha() {
+        part.write_to(&mut out, image::ImageFormat::Png)?;
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92).encode_image(&part.to_rgb8())?;
+    }
+    Ok(out.into_inner())
+}
 
 /// Every picture on a web page (a game's SFGHQ showcase, its itch.io page...): the page's
 /// own preview picture first, then the images in it and links to images. Avatars and icons are left out.
@@ -1052,15 +1336,16 @@ fn digest(bytes: &[u8]) -> Vec<u8> {
     <sha2::Sha256 as sha2::Digest>::digest(bytes).to_vec()
 }
 
-/// Fingerprints of the pictures a game has on the shelf: its cover, banner... and screenshots.
-fn known_pictures(cfg: &Config, g: &Game) -> std::collections::HashSet<Vec<u8>> {
-    let dir = shelf_dir(cfg, g);
-    pictures_in(&dir)
-        .into_iter()
-        .chain(pictures_in(&dir.join("screenshots")))
-        .filter_map(|(_, p)| fs::read(p).ok())
-        .map(|b| digest(&b))
-        .collect()
+/// Fingerprints of the pictures a game (or a version) has on the shelf: its cover, banner...
+/// and screenshots.
+/// When the shelf can't be reached: the ones on this PC.
+fn known_pictures(cfg: &Config, s: Shots) -> std::collections::HashSet<Vec<u8>> {
+    let here = crate::pending::later(cfg);
+    let shots = if here { s.cache() } else { s.shelf(cfg) };
+    let dir = shots.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut all: Vec<PathBuf> = pictures_in(&dir).into_iter().map(|(_, p)| p).collect();
+    all.extend(if here { shots_in(s) } else { pictures_in(&shots).into_iter().map(|(_, p)| p).collect() });
+    all.into_iter().filter_map(|p| fs::read(p).ok()).map(|b| digest(&b)).collect()
 }
 
 /// Is a downloaded picture worth adding as a screenshot? Not an icon, and readable.
@@ -1074,8 +1359,17 @@ fn shot_worth_adding(bytes: &[u8]) -> bool {
 
 /// Download pictures and add them as screenshots (onto the shelf). One that fails doesn't stop the others.
 pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Result<Added> {
-    if cfg.server_mode() {
-        return crate::remote::screenshots_from_urls(cfg, g, urls);
+    add_shots_from_urls(cfg, Shots::Game(g), urls)
+}
+
+/// The same, as a game's screenshots or a version's own.
+pub fn add_shots_from_urls(cfg: &Config, s: Shots, urls: &[String]) -> Result<Added> {
+    // without the server: downloaded here, kept here until the shelf is back
+    if cfg.server_mode() && !crate::pending::later(cfg) {
+        if matches!(s, Shots::Version(_)) {
+            crate::remote::require_own_shots(cfg)?;
+        }
+        return crate::remote::screenshots_from_urls(cfg, s, urls);
     }
     let dir = dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/shots");
     let _ = fs::remove_dir_all(&dir);
@@ -1083,7 +1377,7 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
     let mut files = vec![];
     let mut out = Added::default();
     // the same picture under two addresses, or one the game has already
-    let mut seen = known_pictures(cfg, g);
+    let mut seen = known_pictures(cfg, s);
     for (i, u) in urls.iter().enumerate() {
         match download(u) {
             Ok(bytes) => {
@@ -1098,7 +1392,7 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
             Err(e) => out.failed.push(format!("{e:#}")),
         }
     }
-    let n = if files.is_empty() { Ok(0) } else { add_screenshots(cfg, g, &files) };
+    let n = if files.is_empty() { Ok(0) } else { add_shots(cfg, s, &files) };
     let _ = fs::remove_dir_all(&dir);
     out.added = n?;
     if out.added == 0 && out.skipped == 0 && !out.failed.is_empty() {
@@ -1110,6 +1404,46 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn crop_takes_the_part_in_the_frame() {
+        let mut img = image::RgbImage::new(200, 100);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            *p = if x < 100 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) };
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        // the right half, as a square
+        let out = crop(&png, Crop { x: 0.5, y: 0.0, w: 0.5, h: 1.0 }).unwrap();
+        let got = image::load_from_memory(&out).unwrap().to_rgb8();
+        assert_eq!((got.width(), got.height()), (100, 100));
+        let px = got.get_pixel(50, 50);
+        assert!(px[2] > 200 && px[0] < 60, "blue half: {px:?}");
+        // the whole picture: left as it was
+        assert_eq!(crop(&png, Crop { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }).unwrap(), png);
+        // a frame past the edge is held inside the picture
+        let out = crop(&png, Crop { x: 0.9, y: 0.5, w: 0.5, h: 0.9 }).unwrap();
+        let got = image::load_from_memory(&out).unwrap();
+        assert_eq!((got.width(), got.height()), (20, 50));
+    }
+
+    #[test]
+    fn pages_seen_keep_their_pictures() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path());
+        let u = "https://example.com/shot.png";
+        fs::create_dir_all(seen_dir()).unwrap();
+        fs::write(seen_file(u), b"png").unwrap();
+        remember_page("https://example.com/game", &[u.to_string(), "https://example.com/never-shown.png".into()]);
+        remember_page("https://example.com/empty", &["https://example.com/x.png".into()]);
+        let pages = seen_pages();
+        assert_eq!(pages.len(), 1, "a page none of whose pictures were shown isn't listed");
+        assert_eq!(pages[0].pictures, [u]);
+        assert_eq!(download(u).unwrap(), b"png", "kept: not fetched again");
+        std::env::remove_var("XDG_CACHE_HOME");
+    }
     #[test]
     fn images_from_a_showcase_page() {
         let html = r#"<html><head><meta property="og:image" content="https://sonicfangameshq.com/data/showcase/742.jpg?1700"></head>

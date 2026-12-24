@@ -50,11 +50,25 @@
       loaded = true;
     }
   }
-  async function poll() {
+  // what the sidebar shows; cheap (the shelf isn't asked, what was found out last is used).
+  // Not while the window is hidden, and never two at once.
+  let polling = false;
+  async function poll(always = false) {
+    if (polling || (!always && document.hidden)) return;
+    polling = true;
     try {
       status = await api.status();
+    } catch {
+    } finally {
+      polling = false;
+    }
+  }
+  async function checkShelf() {
+    try {
+      status = await api.shelfCheck();
     } catch {}
   }
+  const shown = () => !document.hidden && poll(true);
 
   const busy = $derived(jobs.some((j) => !j.done));
   const game = $derived(lib.games.find((g) => g.id === selected) ?? null);
@@ -69,7 +83,8 @@
     if (game) {
       const c = [{ label: titles[game.kind], to: () => goList(game.kind) }];
       if (game.group) c.push({ label: game.group, to: () => goList(game.kind, { group: game.group }) });
-      c.push({ label: game.version ? `${game.name} (${game.version})` : game.name });
+      // a game kept in versions: its page's Version menu says which one is shown
+      c.push({ label: game.version && !game.versions?.length ? `${game.name} (${game.version})` : game.name });
       return c;
     }
     const c = [{ label: titles[view], to: () => goList(view) }];
@@ -112,12 +127,15 @@
 
   onMount(() => {
     load();
-    poll();
+    poll(true);
     api.jobs().then((j) => (jobs = j ?? []));
     const t = setInterval(poll, 4000);
+    document.addEventListener("visibilitychange", shown);
     const un = [
       listen("jobs", (j) => (jobs = j)),
       listen("library-changed", load),
+      // the shelf went away or came back
+      listen("shelf", () => poll(true)),
       onDrop(
         (paths) => {
           dragging = false;
@@ -130,12 +148,13 @@
     ];
     // first start with a reachable shelf: look for changes
     setTimeout(async () => {
-      await poll();
+      await poll(true);
       if (status.shelf_online && lib.configured) api.refresh(false);
       if (!lib.configured) go({ page: "settings", selected: null });
     }, 300);
     return () => {
       clearInterval(t);
+      document.removeEventListener("visibilitychange", shown);
       un.forEach((p) => p.then((f) => f && f()));
     };
   });
@@ -153,6 +172,7 @@
     onview={(v) => goList(v)}
     onsettings={() => go({ page: "settings", selected: null })}
     onadd={() => (adding = "")}
+    oncheck={checkShelf}
   />
   <main>
     <div class="topnav">

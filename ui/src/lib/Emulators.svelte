@@ -25,13 +25,101 @@
   const shelfOf = (id, os) => info?.on_shelf.find((s) => s.id === id && s.os === os);
   const defOf = (id) => info?.catalog.find((d) => d.id === id);
 
-  async function getEmu(id, os) {
+  // newer releases: looked up at most once a day (the answer is kept), or now with Check
+  let newest = $state([]);
+  let checking = $state(false);
+  let checked = $state("");
+  const newestOf = (id, os) => newest.find((n) => n.id === id && n.os === os);
+  async function loadNewest(again = false) {
+    checking = again;
     try {
-      await api.emulatorGet(id, os);
+      newest = await api.emulatorNewest(again);
+      if (again) {
+        const limited = newest.find((n) => n.limited);
+        checked = newest.some((n) => n.newer)
+          ? ""
+          : limited
+            ? `${limited.error.split(":")[0]} is used up: Steam-Fan checks again at ${clock(limited.retry_at)}.`
+            : newest.some((n) => n.error)
+              ? "Some couldn't be checked: point at “couldn't check” to see why."
+              : "Every emulator on the shelf is the newest.";
+      }
+    } catch (e) {
+      if (again) onerror(String(e));
+    } finally {
+      checking = false;
+    }
+  }
+  // what the shelf has changed (an update finished): compare again
+  let seen = "";
+  $effect(() => {
+    const now = JSON.stringify(info?.on_shelf ?? null);
+    if (info && now !== seen) {
+      seen = now;
+      loadNewest(false);
+    }
+  });
+  const updates = $derived(newest.filter((n) => n.newer));
+  const clock = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // a version's line of test builds ("canary 1.4.14" → canary); null: the releases
+  const lineOf = (v) => ["canary", "nightly", "preview"].find((c) => v?.startsWith(c + " ")) ?? null;
+  const previewOf = (d, os) => d.preview?.find(([o]) => o === os)?.[1] ?? null;
+
+  // "id:os" → the job getting it: its buttons wait until that's done (no second download by a double click)
+  let busy = $state({});
+  const isBusy = (id, os) => busy[`${id}:${os}`] != null;
+  async function getEmu(id, os, channel = null) {
+    if (isBusy(id, os)) return;
+    try {
+      busy[`${id}:${os}`] = await api.emulatorGet(id, os, channel);
     } catch (e) {
       onerror(String(e));
     }
   }
+  // jobs end: their buttons come back
+  $effect(() => {
+    const t = setInterval(async () => {
+      if (!Object.keys(busy).length) return;
+      const running = new Set(((await api.jobs()) ?? []).filter((j) => !j.done).map((j) => j.id));
+      let sysDone = false;
+      for (const [k, job] of Object.entries(busy)) {
+        if (!running.has(job)) {
+          delete busy[k];
+          sysDone ||= k.startsWith("sys:");
+        }
+      }
+      if (sysDone) loadSys();
+    }, 1500);
+    return () => clearInterval(t);
+  });
+
+  // keys, firmware and BIOS files: what the shelf has, and adding them from a file you pick
+  let sys = $state([]);
+  let sysError = $state("");
+  async function loadSys() {
+    try {
+      sys = (await api.emulatorSystem()) ?? [];
+      sysError = "";
+    } catch (e) {
+      sysError = String(e);
+    }
+  }
+  $effect(() => {
+    if (info) loadSys();
+  });
+  async function addSys(h, folder) {
+    const k = `sys:${h.emulator}:${h.kind}`;
+    if (busy[k] != null) return;
+    const p = await pickFile(folder ? { folder: true } : {});
+    if (!p) return;
+    try {
+      busy[k] = await api.emulatorSystemAdd(h.emulator, h.kind, p);
+    } catch (e) {
+      onerror(String(e));
+    }
+  }
+  // the ones games need first
+  const sysShown = $derived([...sys].sort((a, b) => Number(b.needed) - Number(a.needed)));
   async function addFile(id, os, folder) {
     const p = await pickFile(folder ? { folder: true } : {});
     if (!p) return;
@@ -70,12 +158,35 @@
           {@const s = shelfOf(d.id, os)}
           <div class="cell">
             {#if s}
-              <span class="ok" title="{human(s.size)} on the shelf">✓ {s.version}</span>
-              {#if d.github.includes(os)}<button class="link" onclick={() => getEmu(d.id, os)} title="Download the newest release">update</button>{/if}
+              {@const n = newestOf(d.id, os)}
+              {@const line = lineOf(s.version)}
+              {@const test = previewOf(d, os)}
+              {@const shown = s.version === "by hand" && n?.have && n.have !== s.version ? n.have : s.version}
+              <span class="ok" title="{human(s.size)} on the shelf{shown !== s.version ? `; added by hand, the same file as the ${shown} release` : ''}">✓ {shown}</span>
+              {#if n?.newer}
+                <button class="btn small primary" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os, line)} title="Download {d.name} {n.newest} onto the shelf in place of {s.version}. Each PC takes it the next time it plays, with its settings and saves.">{isBusy(d.id, os) ? "Updating…" : `Update to ${n.newest.replace(line ? line + " " : "", "")}`}</button>
+              {:else if n && n.newer === false}
+                <span class="faint small" title="Looked up {n.newest ? 'the newest: ' + n.newest : ''}">newest</span>
+              {:else if n?.newest}
+                <button class="link" onclick={() => getEmu(d.id, os, line)} title="The shelf's has no version in its name. Download {n.newest} in its place">get {n.newest}</button>
+              {:else if d.github.includes(os)}
+                <button class="link" onclick={() => getEmu(d.id, os, line)} title="Download the newest release">update</button>
+              {/if}
+              {#if n?.limited}<span class="faint small" title={n.error}>checks at {clock(n.retry_at)}</span>{:else if n?.error}<span class="bad small" title={n.error}>couldn't check</span>{/if}
+              {#if test}
+                {#if line === test}
+                  <button class="link" onclick={() => getEmu(d.id, os)} title="Use {d.name}'s releases instead of its {test} test builds">use releases</button>
+                {:else}
+                  <button class="link" onclick={() => getEmu(d.id, os, test)} title="{d.name}'s {test} builds: every change as soon as it's made, newer and less tested than its releases">use {test}</button>
+                {/if}
+              {/if}
               <button class="link" onclick={() => addFile(d.id, os, false)} title="Replace it with a file you downloaded">replace</button>
             {:else if d.builds.includes(os)}
               {#if d.github.includes(os)}
-                <button class="btn small" onclick={() => getEmu(d.id, os)} title="Download the newest release from GitHub onto the shelf">Get</button>
+                <button class="btn small" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os)} title="Download the newest release onto the shelf">{isBusy(d.id, os) ? "Getting…" : "Get"}</button>
+                {#if previewOf(d, os)}
+                  <button class="link" onclick={() => getEmu(d.id, os, previewOf(d, os))} title="{d.name}'s {previewOf(d, os)} builds: every change as soon as it's made, newer and less tested than its releases">{previewOf(d, os)}</button>
+                {/if}
               {/if}
               <button class="link" onclick={() => addFile(d.id, os, false)} title="An AppImage, zip or 7z you downloaded from {d.page}">file…</button>
               <button class="link" onclick={() => addFile(d.id, os, true)} title="A folder with the emulator in it">folder…</button>
@@ -86,10 +197,45 @@
         {/each}
       {/each}
     </div>
+    <div class="row updates">
+      {#if updates.length}
+        <span class="newer">{updates.length === 1 ? `${defOf(updates[0].id)?.name} has a newer version.` : `${updates.length} emulators have newer versions.`}</span>
+      {:else if checked}
+        <span class="faint small">{checked}</span>
+      {/if}
+      <button class="btn small ghost" disabled={checking} onclick={() => loadNewest(true)}>{checking ? "Checking…" : "Check for updates"}</button>
+    </div>
     <p class="faint small">
-      <b>Get</b> downloads the newest release onto the shelf{info.server ? " (the server does it)" : ""}. Emulators without downloads on GitHub (Dolphin, Ryujinx, PPSSPP): download from their page and use <b>file…</b>.
+      <b>Get</b> downloads the newest release onto the shelf{info.server ? " (the server does it)" : ""}; Steam-Fan looks for newer ones once a day. An update reaches each PC the next time it plays, with its settings, saves and keys.
+      Dolphin for Windows has no download Steam-Fan knows: download it from its page and use <b>file…</b>.
       On Linux an emulator installed as a package is used when the shelf has none{#if info.os === "linux"}; Dolphin then keeps its data in Steam-Fan's folder too{/if}.
     </p>
+
+    <h4>System files</h4>
+    <p class="faint small">
+      Some emulators need files from your own console before games start. Pick the file, a zip or a folder: Steam-Fan takes out what's needed, checks it, and puts it where the emulator looks, in its folder on the shelf.
+      Every PC gets it the next time it plays.
+    </p>
+    {#if sysError}<p class="bad small">{sysError}</p>{/if}
+    <div class="sys">
+      {#each sysShown as h (h.emulator + h.kind)}
+        {@const d = defOf(h.emulator)}
+        {@const k = `sys:${h.emulator}:${h.kind}`}
+        <div class="sysname"><b>{d?.name ?? h.emulator}</b> <span class="faint small">{h.label}{h.needed ? "" : " · optional"}</span></div>
+        <div class="small sysstate">
+          {#if h.count}<span class="ok">✓ {h.files.length ? h.files.join(", ") : h.addable ? `${h.count} parts` : "installed"}</span>
+          {:else if h.needed}<span class="bad">missing</span>
+          {:else}<span class="faint">none</span>{/if}
+          <div class="faint">{h.hint}</div>
+        </div>
+        <div class="sysbtns">
+          {#if h.addable}
+            <button class="btn small" disabled={busy[k] != null} onclick={() => addSys(h, false)} title="A file, or a zip with it">{busy[k] != null ? "Adding…" : h.count ? "Replace…" : "Add…"}</button>
+            <button class="link" disabled={busy[k] != null} onclick={() => addSys(h, true)} title="A folder with it">folder…</button>
+          {/if}
+        </div>
+      {/each}
+    </div>
 
     <h4>Systems</h4>
     <p class="faint small">One per system folder in <span class="mono">roms/</span>.</p>
@@ -148,5 +294,15 @@
   .grid4 { display: grid; grid-template-columns: 1fr 1.2fr 1fr 1.6fr; gap: 10px; }
   .row { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
   .sel { width: 260px; }
+  .updates { justify-content: flex-end; margin-top: 10px; }
+  .newer { color: var(--accent-text); font-weight: 600; font-size: 13px; margin-right: auto; }
+  .bad { color: var(--bad); }
+  .sys { display: grid; grid-template-columns: 170px 1fr auto; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; font-size: 13px; }
+  .sys > div { padding: 8px 10px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .sys > div:nth-child(-n + 3) { border-top: 0; }
+  .sysname, .sysstate { display: block !important; }
+  .sysstate .faint { margin-top: 2px; }
+  .sysbtns { justify-content: flex-end; white-space: nowrap; flex-wrap: nowrap !important; }
+  .btn.small.primary { padding: 3px 10px; }
   a { text-decoration: none; }
 </style>

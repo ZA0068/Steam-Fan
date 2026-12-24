@@ -44,7 +44,8 @@ pub fn log_dir(g: &Game) -> std::path::PathBuf {
     crate::config::data_dir().join("logs").join(format!("{:08x}", crc32fast::hash(g.id.as_bytes())))
 }
 
-/// Whether the next start writes Proton's full log (slow; for finding problems).
+/// Whether the next start writes Proton's full log (slow; for finding problems). It's for that
+/// one start: starting the game switches it off again.
 pub fn detailed_log(g: &Game) -> bool {
     log_dir(g).join("detailed").exists()
 }
@@ -179,8 +180,14 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         command.env("PROTON_LOG", "1").env("PROTON_LOG_DIR", &logdir);
         // Proton's full log (every debug message a game prints) slows 3D games down until they
         // look frozen. Errors and crashes are enough to say what went wrong; the full log only
-        // when asked for (the game's page: "Full Proton log", which puts a `detailed` file in the log folder).
-        if std::env::var_os("WINEDEBUG").is_none() && !logdir.join("detailed").exists() {
+        // when asked for (the game's page: "Full Proton log", which puts a `detailed` file in the
+        // log folder), and for one start only: left on, it grew to over 100 GB.
+        let full = logdir.join("detailed").exists();
+        if full {
+            let _ = std::fs::remove_file(logdir.join("detailed"));
+            db.log(&g.id, "full Proton log for this start; the next start writes the normal log again");
+        }
+        if std::env::var_os("WINEDEBUG").is_none() && !full {
             command.env("WINEDEBUG", "-all,err+all,+seh");
         }
     }
@@ -213,8 +220,57 @@ pub fn rom_emulator(cfg: &Config, g: &Game) -> Option<&'static crate::emulators:
     cfg.emulator(&g.system).filter(|e| !e.uses.is_empty()).and_then(|e| crate::emulators::def(&e.uses))
 }
 
+/// Why an emulator game can't start at all: its folder has no file its emulator starts (it's
+/// often still packed: a .rar, a .7z). None: it has one.
+pub fn rom_unstartable(cfg: &Config, g: &Game) -> Option<String> {
+    if g.kind != Kind::Rom || !g.program.is_empty() {
+        return None;
+    }
+    let types = cfg.emulator(&g.system).map(|e| e.extensions.iter().map(|x| format!(".{x}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let dir = [g.shelf_path(cfg), g.local_path(cfg)].into_iter().find(|p| p.is_dir());
+    let mut packed: Vec<String> = dir
+        .iter()
+        .flat_map(|d| walkdir::WalkDir::new(d).max_depth(2).into_iter().flatten())
+        .filter(|e| crate::import::is_archive(e.path()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    packed.sort();
+    Some(match (packed.is_empty(), &dir) {
+        (false, Some(d)) => format!(
+            "{} is still packed, so there's nothing the emulator can start yet:\n\n{}\n\nUnpack it in its folder on the shelf ({}): the game file ({types}) has to be there. Then Read shelf in Steam-Fan.",
+            g.name,
+            packed.join("\n"),
+            d.display()
+        ),
+        _ => format!("{} has no file the emulator starts ({types}).", g.name),
+    })
+}
+
+/// The command line as it will be, for showing: without copying the emulator from the shelf
+/// first (that waits until Play).
+pub fn rom_command_shown(cfg: &Config, g: &Game) -> String {
+    if let Some(why) = rom_unstartable(cfg, g) {
+        return why;
+    }
+    if let Some(d) = rom_emulator(cfg, g) {
+        use crate::emulators as emu;
+        let local = g.local_path(cfg);
+        let rom = if local.is_dir() { local.join(&g.program) } else { local.clone() };
+        let program = d
+            .build(emu::this_os())
+            .and_then(|b| emu::find_program(&emu::local_dir(cfg, d.id), b))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("<{} from the shelf>", d.name));
+        return emu::command(d, &emu::Ready { command: vec![program], data: vec![] }, &rom).join(" ");
+    }
+    rom_command(cfg, g).map(|c| c.join(" ")).unwrap_or_else(|e| format!("{e:#}"))
+}
+
 /// The command line for an emulator game.
 pub fn rom_command(cfg: &Config, g: &Game) -> Result<Vec<String>> {
+    if let Some(why) = rom_unstartable(cfg, g) {
+        bail!("{why}");
+    }
     if let Some(d) = rom_emulator(cfg, g) {
         let local = g.local_path(cfg);
         let rom = if local.is_dir() { local.join(&g.program) } else { local.clone() };
@@ -241,6 +297,9 @@ pub fn rom_command(cfg: &Config, g: &Game) -> Result<Vec<String>> {
 pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     if g.kind != Kind::Rom {
         bail!("not an emulator game");
+    }
+    if let Some(why) = rom_unstartable(cfg, g) {
+        bail!("{why}");
     }
     // an emulator Steam-Fan keeps: from the shelf, set up, its saves and settings synced
     let kept = match rom_emulator(cfg, g) {
@@ -292,4 +351,76 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
         Err(e) => db.log(&g.id, &format!("saves not backed up: {e:#}")),
     }
     Ok(rc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shelf::{Kind, Platform};
+
+    /// A game still packed says what to unpack instead of being copied to the PC for nothing.
+    #[test]
+    fn a_packed_emulator_game_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = Config { shelf: t.path().to_string_lossy().into(), rom_local: t.path().join("pc").to_string_lossy().into(), ..Default::default() };
+        let game = t.path().join("roms/Switch/Games/Super Smash Bros Ultimate");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Smash [01006A800016E000].xci.rar"), b"Rar!").unwrap();
+        let scan = crate::shelf::read_rom_system(t.path(), "Switch", cfg.emulator("switch").unwrap()).unwrap();
+        let g = &scan.games[0];
+        assert!(g.program.is_empty());
+        let why = rom_unstartable(&cfg, g).unwrap();
+        assert!(why.contains("still packed") && why.contains("Smash [01006A800016E000].xci.rar") && why.contains(".xci"), "{why}");
+        assert!(rom_command(&cfg, g).is_err());
+        // unpacked: it starts
+        let mut g = g.clone();
+        g.program = "Smash.xci".into();
+        assert!(rom_unstartable(&cfg, &g).is_none());
+    }
+
+    /// The full Proton log is for one start: left on, it grew to over 100 GB.
+    #[test]
+    fn full_log_is_for_one_start_only() {
+        if !crate::platform::LINUX {
+            return;
+        }
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_DATA_HOME", t.path().join("data"));
+        std::env::remove_var("PROTON_LOG");
+        std::env::remove_var("WINEDEBUG");
+        std::env::remove_var("STEAM_COMPAT_DATA_PATH");
+        let shelf = t.path().join("shelf");
+        std::fs::create_dir_all(shelf.join("fangames")).unwrap();
+        let cfg = Config { shelf: shelf.to_string_lossy().into(), fan_local: t.path().join("games").to_string_lossy().into(), ..Default::default() };
+        let g = Game {
+            id: Game::make_id(Kind::Fan, "", "Sonic/Sonic Boll Deluxe"),
+            kind: Kind::Fan,
+            rel: "Sonic/Sonic Boll Deluxe".into(),
+            system: String::new(),
+            name: "Sonic Boll Deluxe".into(),
+            version: String::new(),
+            group: "Sonic".into(),
+            program: "boll.exe".into(),
+            platform: Platform::Windows,
+            appid: 0,
+            buildid: String::new(),
+            installdir: String::new(),
+            size: 0,
+            built: 0,
+        };
+        std::fs::create_dir_all(g.local_path(&cfg)).unwrap();
+        let db = Db::open(&t.path().join("library.db")).unwrap();
+        // stands in for Proton: notes what WINEDEBUG it was given
+        let seen = t.path().join("winedebug");
+        let cmd = vec!["sh".to_string(), "-c".into(), format!("printf '%s' \"$WINEDEBUG\" > '{}'", seen.display())];
+        set_detailed_log(&g, true).unwrap();
+        assert!(detailed_log(&g));
+        run_program(&cfg, &db, &g, &cmd).unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "", "this start: Proton's own full log");
+        assert!(!detailed_log(&g), "switched off by the start");
+        run_program(&cfg, &db, &g, &cmd).unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "-all,err+all,+seh", "the next start: the normal log");
+        std::env::remove_var("XDG_DATA_HOME");
+    }
 }

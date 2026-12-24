@@ -80,7 +80,7 @@ fn list_files(src: &Path, exclude: Filter) -> Result<Vec<Item>> {
 }
 
 /// Modification time in whole seconds (network shares often keep nothing finer).
-fn secs(m: &fs::Metadata) -> i64 {
+pub(crate) fn secs(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

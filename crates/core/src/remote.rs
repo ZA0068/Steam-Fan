@@ -55,26 +55,44 @@ pub fn q(s: &str) -> String {
     out
 }
 
-static ACTIVE: Mutex<Option<(Instant, Vec<String>, Option<String>)>> = Mutex::new(None);
-
-/// The first server address that answers. Remembered for 30 seconds (an unreachable
-/// server for 10), so the many "is it there?" checks don't each wait for the network.
+/// The first server address that answers (in the order of the settings). Remembered, and asked
+/// again in the background now and then (see `reach`), so the many "is it there?" checks don't
+/// each wait for the network.
 pub fn active(cfg: &Config) -> Option<Server> {
     if cfg.servers.is_empty() {
         return None;
     }
-    let mut cache = ACTIVE.lock().unwrap();
-    if let Some((at, list, found)) = cache.as_ref() {
-        let ttl = if found.is_some() { 30 } else { 10 };
-        if *list == cfg.servers && at.elapsed().as_secs() < ttl {
-            return found.clone().map(|base| Server { base, token: secrets::get(TOKEN) });
-        }
+    let list = cfg.servers.clone();
+    let found = crate::reach::ask(&servers_key(cfg), Duration::from_secs(3), move || first_answering(&list))?;
+    Some(Server { base: found, token: secrets::get(TOKEN) })
+}
+
+/// Ask the servers now (Update library, "Check now"); a few seconds at most.
+pub fn recheck(cfg: &Config) {
+    if cfg.servers.is_empty() {
+        return;
     }
-    let found = cfg.servers.iter().map(|s| clean(s)).find(|b| {
-        agent(4).get(&format!("{b}/api/health")).call().map_or(false, |r| r.into_string().map_or(false, |t| t.contains("Steam-Fan-Server")))
+    let list = cfg.servers.clone();
+    crate::reach::recheck(&servers_key(cfg), Duration::from_secs(5), move || first_answering(&list));
+}
+
+fn servers_key(cfg: &Config) -> String {
+    format!("servers:{}", cfg.servers.join(" "))
+}
+
+/// Does Steam-Fan-Server answer at this address, asked now?
+pub fn answers(base: &str) -> bool {
+    agent(4).get(&format!("{}/api/health", clean(base))).call().map_or(false, |r| r.into_string().map_or(false, |t| t.contains("Steam-Fan-Server")))
+}
+
+/// All addresses asked at once; the first in the settings' order that answers.
+fn first_answering(list: &[String]) -> Option<String> {
+    let bases: Vec<String> = list.iter().map(|s| clean(s)).collect();
+    let ok: Vec<bool> = std::thread::scope(|sc| {
+        let asks: Vec<_> = bases.iter().map(|b| sc.spawn(move || answers(b))).collect();
+        asks.into_iter().map(|a| a.join().unwrap_or(false)).collect()
     });
-    *cache = Some((Instant::now(), cfg.servers.clone(), found.clone()));
-    found.map(|base| Server { base, token: secrets::get(TOKEN) })
+    bases.into_iter().zip(ok).find(|(_, ok)| *ok).map(|(b, _)| b)
 }
 
 /// Look for Steam-Fan-Servers on this PC's home network: every address next to this PC's
@@ -119,9 +137,174 @@ pub fn discover() -> Vec<String> {
     v.into_iter().map(|(_, b)| b).collect()
 }
 
+/// Can the server do this (a name from its health answer's `features`)? An older server doesn't
+/// say; asked at most once a minute.
+/// What the server said it can do, and when (asked again after a minute).
+static KNOWN: Mutex<Option<(Instant, String, Vec<String>)>> = Mutex::new(None);
+
+pub fn server_knows(cfg: &Config, feature: &str) -> bool {
+    let Some(s) = active(cfg) else { return false };
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, base, list)) = known.as_ref() {
+        if *base == s.base && at.elapsed().as_secs() < 60 {
+            return list.iter().any(|f| f == feature);
+        }
+    }
+    #[derive(Deserialize)]
+    struct Health {
+        #[serde(default)]
+        features: Vec<String>,
+    }
+    let list = s.get_json::<Health>("/health").map(|h| h.features).unwrap_or_default();
+    let yes = list.iter().any(|f| f == feature);
+    *known = Some((Instant::now(), s.base.clone(), list));
+    yes
+}
+
+/// A version's own screenshots need a server that keeps them apart from the game's: an older
+/// one would put them on the whole game.
+pub(crate) fn require_own_shots(cfg: &Config) -> Result<()> {
+    // no server answering: say that, not "too old"
+    let s = require(cfg)?;
+    if !server_knows(cfg, "own-shots") {
+        bail!("{}", too_old(&format!("can't keep {}", "a version's own screenshots"), &s.base));
+    }
+    Ok(())
+}
+
+/// What to do about a server older than Steam-Fan on this PC. Its image is built from Steam-Fan's
+/// code on this PC, never downloaded, so `docker compose pull` can't update it: the deploy script can.
+fn too_old(what: &str, base: &str) -> String {
+    format!(
+        "Steam-Fan-Server on the NAS is older than Steam-Fan on this PC, so it {what} yet. \
+         Update it once from this PC: in the Steam-Fan project folder, run \
+         {} \
+         (it asks for the NAS password, builds the new server from this code and restarts only its container). \
+         From then on, Settings > Steam-Fan-Server > Update server does it in seconds. \
+         docker compose pull can't: the server is built from Steam-Fan's code, not downloaded.",
+        deploy_command(base)
+    )
+}
+
+/// The command that puts this code's server on the NAS by SSH (once; after that the server
+/// takes newer programs from the app itself).
+pub fn deploy_command(base: &str) -> String {
+    let host = base.split_once("://").map_or(base, |(_, h)| h);
+    let host = host.split(['/', ':']).next().filter(|h| !h.is_empty()).unwrap_or("<NAS address>");
+    format!("bash docker/deploy-nas.sh <NAS user>@{host}:<SSH port>")
+}
+
+// ---------------------------------------------------------------- updating the server
+
+/// What a server program is: from `steam-fan-server build-info`, or the server's health answer.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, Default)]
+pub struct Build {
+    #[serde(default)]
+    pub version: String,
+    /// A checksum of the code it's built from: the same code, the same stamp.
+    #[serde(default)]
+    pub stamp: String,
+    /// When that code was built, seconds since 1970.
+    #[serde(default)]
+    pub built: u64,
+    #[serde(default)]
+    pub arch: String,
+    /// "musl": a standalone program, runs in any container.
+    #[serde(default)]
+    pub libc: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+/// The server program this PC can send: `steam-fan-server` next to Steam-Fan's own programs, the
+/// standalone build (scripts/build-server.sh; install.sh puts it there).
+pub fn program_here() -> Option<(PathBuf, Build)> {
+    if !crate::platform::LINUX {
+        return None;
+    }
+    let p = std::env::current_exe().ok()?.parent()?.join("steam-fan-server");
+    let out = std::process::Command::new(&p).arg("build-info").output().ok()?;
+    let b: Build = serde_json::from_slice(&out.stdout).ok().filter(|_| out.status.success())?;
+    (!b.stamp.is_empty()).then_some((p, b))
+}
+
+/// The server's program and this PC's, side by side, and what that means.
+#[derive(serde::Serialize, Clone, Debug, Default)]
+pub struct Builds {
+    pub server: Option<Build>,
+    pub here: Option<Build>,
+    /// away: no server answers · once: it can't update itself yet (`command` does it the first
+    /// time) · no-program: this PC has no standalone server program to send · same · older (the
+    /// server's code) · newer (another PC updated it)
+    pub state: String,
+    pub command: String,
+}
+
+fn health_of(base: &str) -> Result<Build> {
+    agent(6).get(&format!("{base}/api/health")).call().map_err(api_error)?.into_json().context("the server's answer isn't JSON")
+}
+
+pub fn builds(cfg: &Config) -> Builds {
+    let mut b = Builds::default();
+    let Some(s) = active(cfg) else {
+        b.state = "away".into();
+        return b;
+    };
+    b.server = health_of(&s.base).ok();
+    b.here = program_here().map(|(_, h)| h);
+    b.state = match (&b.server, &b.here) {
+        (None, _) => "away",
+        (Some(srv), _) if !srv.features.iter().any(|f| f == "self-update") => {
+            b.command = deploy_command(&s.base);
+            "once"
+        }
+        (Some(_), None) => "no-program",
+        (Some(srv), Some(here)) if srv.stamp == here.stamp => "same",
+        (Some(_), Some(here)) if here.libc != "musl" => "no-program",
+        (Some(srv), Some(here)) if srv.built < here.built => "older",
+        _ => "newer",
+    }
+    .into();
+    b
+}
+
+/// Send this PC's server program to the server, which starts it in place of its own, and wait
+/// until it answers with it. Returns what the server runs then.
+pub fn update_server(cfg: &Config, status: &mut dyn FnMut(&str)) -> Result<Build> {
+    let s = require(cfg)?;
+    let (program, here) = program_here().context("this PC has no server program to send: install.sh builds one (or scripts/build-server.sh)")?;
+    let before = health_of(&s.base)?;
+    if !before.features.iter().any(|f| f == "self-update") {
+        bail!("{}", too_old("can't take a new program from the app", &s.base));
+    }
+    if before.stamp == here.stamp {
+        return Ok(before);
+    }
+    status("Sending the new server program");
+    s.upload::<Build>("/server-update", &program, &Cancel::default(), &mut |_| {})?;
+    status("Waiting for the server to start again");
+    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    loop {
+        if let Ok(h) = health_of(&s.base) {
+            if h.stamp == here.stamp {
+                *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(h);
+            }
+            if h.stamp == before.stamp && t0.elapsed() > Duration::from_secs(45) {
+                bail!("the server went back to its old program: the new one didn't stay up. Its log says why (Container Manager > steam-fan-server > Log)");
+            }
+        }
+        if t0.elapsed() > Duration::from_secs(90) {
+            bail!("the server didn't answer again within 90 seconds: look at the container in Container Manager (steam-fan-server)");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Forget which address answered (after the settings change).
 pub fn forget() {
-    *ACTIVE.lock().unwrap() = None;
+    crate::reach::forget("servers:");
 }
 
 /// The server, or why there's none.
@@ -140,7 +323,11 @@ fn api_error(e: ureq::Error) -> anyhow::Error {
                 .unwrap_or_else(|| format!("the server answered {code}"));
             anyhow::anyhow!(msg)
         }
-        e => crate::source::net_error("http://steam-fan-server", e),
+        e => {
+            // no answer at all: maybe it went away; asked again at the next look
+            crate::reach::doubt("servers:");
+            crate::source::net_error("http://steam-fan-server", e)
+        }
     }
 }
 
@@ -356,6 +543,9 @@ struct Snapshot {
     /// Each version's own info and pictures, by the version's id.
     #[serde(default)]
     own: HashMap<String, (Info, Vec<(Art, i64)>)>,
+    /// Each version's own screenshots (an older server doesn't send them).
+    #[serde(default)]
+    own_shots: HashMap<String, Vec<String>>,
 }
 
 const REMOTE_ART: &str = "server-art.json";
@@ -364,6 +554,10 @@ const REMOTE_SHOTS: &str = "server-screenshots.json";
 /// The library from the server: stored as if the shelf had been read here.
 pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshReport> {
     let s = require(cfg)?;
+    // changes made here while the server was away go first; any still waiting aren't undone
+    if let Err(e) = crate::pending::flush(cfg, db) {
+        eprintln!("changes kept on this PC weren't all sent: {e:#}");
+    }
     let snap: Snapshot = s.get_json("/snapshot")?;
     for g in &snap.games {
         db.set_program(&g.id, &g.program, g.platform)?;
@@ -380,17 +574,21 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
         let id = t.id();
         let dir = artwork::cache_dir(&t.game);
         fs::create_dir_all(&dir)?;
-        match snap.info.get(&id) {
-            Some(i) => fs::write(dir.join("info.toml"), toml::to_string_pretty(i)?)?,
-            None => {
-                let _ = fs::remove_file(dir.join("info.toml"));
+        if crate::pending::waiting(&id) {
+            // a change made here waits to be sent: what the server has would undo it
+        } else {
+            match snap.info.get(&id) {
+                Some(i) => fs::write(dir.join("info.toml"), toml::to_string_pretty(i)?)?,
+                None => {
+                    let _ = fs::remove_file(dir.join("info.toml"));
+                }
             }
+            fs::write(dir.join(REMOTE_ART), serde_json::to_string(snap.art.get(&id).unwrap_or(&vec![]))?)?;
+            fs::write(dir.join(REMOTE_SHOTS), serde_json::to_string(snap.screenshots.get(&id).unwrap_or(&vec![]))?)?;
         }
-        fs::write(dir.join(REMOTE_ART), serde_json::to_string(snap.art.get(&id).unwrap_or(&vec![]))?)?;
-        fs::write(dir.join(REMOTE_SHOTS), serde_json::to_string(snap.screenshots.get(&id).unwrap_or(&vec![]))?)?;
         for v in &t.versions {
             let (i, a) = snap.own.get(&v.id).cloned().unwrap_or_default();
-            crate::own::remember_remote(v, &i, &a)?;
+            crate::own::remember_remote(v, &i, &a, snap.own_shots.get(&v.id).map(|s| &s[..]).unwrap_or(&[]))?;
         }
     }
     Ok(crate::library::RefreshReport { complete: true, games: n, ..Default::default() })
@@ -408,6 +606,9 @@ pub fn art_kinds(g: &Game) -> Option<Vec<Art>> {
 /// Only then is the server asked (no network here). A cached picture is shown right away,
 /// even when the server is away.
 pub fn art_stale(g: &Game) -> bool {
+    if crate::pending::waiting(&g.title_id()) {
+        return false;
+    }
     let dir = artwork::cache_dir(g);
     let Some(want) = fs::read_to_string(dir.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str::<Vec<(Art, i64)>>(&t).ok()) else {
         return false;
@@ -423,7 +624,11 @@ pub fn art_stale(g: &Game) -> bool {
 
 /// Bring a game's pictures from the server into the artwork cache (only new or changed ones).
 /// Returns whether anything changed.
+/// Not while a change made here waits for the server (it would be undone).
 pub fn fetch_art(cfg: &Config, g: &Game) -> Result<bool> {
+    if crate::pending::waiting(&g.title_id()) {
+        return Ok(false);
+    }
     let dir = artwork::cache_dir(g);
     let want: Vec<(Art, i64)> = fs::read_to_string(dir.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut changed = false;
@@ -469,7 +674,11 @@ pub fn fetch_art(cfg: &Config, g: &Game) -> Result<bool> {
 }
 
 /// After a change: this entry's info, picture list and screenshots again from the server.
+/// Not while a change made here waits for the server (it would be undone).
 pub fn update_entry(cfg: &Config, g: &Game) -> Result<()> {
+    if crate::pending::waiting(&g.title_id()) {
+        return Ok(());
+    }
     #[derive(Deserialize)]
     struct Entry {
         info: Info,
@@ -492,26 +701,28 @@ pub fn update_own(cfg: &Config, v: &Game) -> Result<()> {
     struct Own {
         info: Info,
         art: Vec<(Art, i64)>,
+        #[serde(default)]
+        screenshots: Vec<String>,
     }
     let o: Own = require(cfg)?.get_json(&format!("/entry?id={}&own=1", q(&v.id)))?;
-    crate::own::remember_remote(v, &o.info, &o.art)?;
+    crate::own::remember_remote(v, &o.info, &o.art, &o.screenshots)?;
     crate::own::fetch(cfg, v)?;
     Ok(())
 }
 
-/// The screenshots the server has for a game.
-pub fn screenshot_names(g: &Game) -> Vec<String> {
-    fs::read_to_string(artwork::cache_dir(g).join(REMOTE_SHOTS)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
 /// One screenshot, from the cache or the server.
 pub fn screenshot(cfg: &Config, g: &Game, name: &str) -> Result<PathBuf> {
+    shot(cfg, artwork::Shots::Game(g), name)
+}
+
+/// One of a game's or a version's screenshots, from the cache or the server.
+pub fn shot(cfg: &Config, s: artwork::Shots, name: &str) -> Result<PathBuf> {
     if name.contains('/') || name.contains('\\') || name.starts_with('.') {
         bail!("bad name");
     }
-    let p = artwork::cache_dir(g).join("screenshots").join(name);
+    let p = s.cache().join(name);
     if !p.is_file() {
-        let bytes = require(cfg)?.get_bytes(&format!("/art?id={}&shot={}", q(&g.title_id()), q(name)))?;
+        let bytes = require(cfg)?.get_bytes(&format!("/art?{}&shot={}", s.query(), q(name)))?;
         fs::create_dir_all(p.parent().unwrap())?;
         fs::write(&p, bytes)?;
     }
@@ -697,7 +908,8 @@ pub fn emulator_present(cfg: &Config, id: &str) -> Result<bool> {
 }
 
 /// Download what changed of a folder the server has (an emulator) into `dst`.
-pub fn download_tree(cfg: &Config, id: &str, dst: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+/// Returns every file the server has there (relative paths).
+pub fn download_tree(cfg: &Config, id: &str, dst: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Vec<String>> {
     let s = require(cfg)?;
     let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(id)))?;
     let todo: Vec<&FileEntry> = m.files.iter().filter(|f| !same(&dst.join(&f.path), f)).collect();
@@ -713,21 +925,140 @@ pub fn download_tree(cfg: &Config, id: &str, dst: &Path, cancel: &Cancel, cb: &m
         p.done_files += 1;
         cb(&p);
     }
+    Ok(m.files.iter().map(|f| f.path.clone()).collect())
+}
+
+/// Which emulators the server has, for which systems. A server from before it read versions
+/// from file names says "by hand" for ones added from a file: their names are asked for then.
+pub fn emulators_on_server(cfg: &Config) -> Result<Vec<crate::emulators::OnShelf>> {
+    let s = require(cfg)?;
+    let mut list: Vec<crate::emulators::OnShelf> = s.get_json("/emulators")?;
+    // (emulator, system, size) → version: asked once per copy
+    static NAMED: Mutex<Option<HashMap<(String, String, u64), String>>> = Mutex::new(None);
+    for e in list.iter_mut().filter(|e| e.version == crate::emulators::BY_HAND) {
+        let key = (e.id.clone(), e.os.clone(), e.size);
+        if let Some(v) = NAMED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+            e.version = v.clone();
+            continue;
+        }
+        let Some(d) = crate::emulators::def(&e.id) else { continue };
+        let Ok(m) = s.get_json::<RemoteManifest>(&format!("/manifest?id={}", q(&crate::emulators::remote_id(&e.id, &e.os)))) else { continue };
+        let names: Vec<String> = m.files.into_iter().map(|f| f.path).collect();
+        let v = crate::emulators::version_in_files(d, &e.os, &names).unwrap_or_else(|| crate::emulators::BY_HAND.into());
+        NAMED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(key, v.clone());
+        e.version = v;
+    }
+    Ok(list)
+}
+
+/// Ask the server to download the newest release of an emulator for a system onto the shelf
+/// (`channel`: its test builds). A server too old to know where Dolphin's and Ryujinx's are:
+/// this PC downloads it and sends it.
+pub fn emulator_get(cfg: &Config, id: &str, os: &str, channel: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let d = crate::emulators::def(id).with_context(|| format!("no emulator called {id}"))?;
+    if server_knows(cfg, "emulator-sources") {
+        match require(cfg)?.run("/emulator-get", serde_json::json!({ "id": id, "os": os, "channel": channel }), cancel, status, cb) {
+            // the server's Steam-Fan is older and doesn't know this download yet: this PC does
+            Err(e) if crate::emulators::latest_known(d, os, channel) && (e.to_string().contains("build of") || e.to_string().contains("no emulator called") || e.to_string().contains(" has no ")) => {
+                status(&format!("the server doesn't know {} for {os} yet (Settings: Update server); downloading it on this PC", d.name));
+            }
+            r => return r,
+        }
+    }
+    let (file, version) = crate::emulators::download_latest(d, os, channel, cancel, status, cb)?;
+    let r = emulator_upload(cfg, id, os, &file, Some(&version), cancel, status, cb);
+    let _ = fs::remove_file(&file);
+    crate::source::downloads_dir_clean();
+    r.map(|_| format!("{} {version} for {os} is on the shelf", d.name))
+}
+
+/// The keys, firmware and BIOS files the server's shelf has.
+pub fn system_files_on_server(cfg: &Config) -> Result<Vec<crate::system_files::Have>> {
+    if !server_knows(cfg, "emulator-system") {
+        bail!("{}", OLD_FOR_SYSTEM_FILES);
+    }
+    require(cfg)?.get_json("/emulator-system")
+}
+
+// ---------------------------------------------------------------- the shelf's trash
+
+const OLD_FOR_TRASH: &str = "Steam-Fan-Server on the NAS is older than removing games from the shelf: press Update server (Settings > Steam-Fan-Server) first";
+
+/// Does the server have a trash? Asked before this PC's copy is removed.
+pub fn trash_ready(cfg: &Config) -> Result<()> {
+    require(cfg)?;
+    if !server_knows(cfg, "shelf-trash") {
+        bail!("{}", OLD_FOR_TRASH);
+    }
     Ok(())
 }
 
-/// Which emulators the server has, for which systems.
-pub fn emulators_on_server(cfg: &Config) -> Result<Vec<crate::emulators::OnShelf>> {
-    require(cfg)?.get_json("/emulators")
+/// Remove a game, or one of its versions, from the server's shelf into its trash.
+pub fn trash_remove(cfg: &Config, db: &mut Db, id: &str, version: Option<&str>) -> Result<crate::trash::Entry> {
+    trash_ready(cfg)?;
+    let e = require(cfg)?.post("/trash/remove", serde_json::json!({ "id": id, "version": version }))?;
+    refresh(cfg, db)?;
+    Ok(e)
 }
 
-/// Ask the server to download the newest release of an emulator for a system onto the shelf.
-pub fn emulator_get(cfg: &Config, id: &str, os: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
-    require(cfg)?.run("/emulator-get", serde_json::json!({ "id": id, "os": os }), cancel, status, cb)
+pub fn trash_list(cfg: &Config) -> Result<Vec<crate::trash::Entry>> {
+    trash_ready(cfg)?;
+    require(cfg)?.get_json("/trash")
 }
 
-/// Send an emulator (a file, or a folder zipped first) to the server for its shelf.
-pub fn emulator_upload(cfg: &Config, id: &str, os: &str, source: &Path, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+pub fn trash_restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
+    trash_ready(cfg)?;
+    let said = require(cfg)?.post("/trash/restore", serde_json::json!({ "key": key }))?;
+    refresh(cfg, db)?;
+    Ok(said)
+}
+
+/// Deleting gigabytes can take the server a while: it's a job there, followed from here.
+pub fn trash_delete(cfg: &Config, key: Option<&str>) -> Result<String> {
+    trash_ready(cfg)?;
+    #[derive(Deserialize)]
+    struct Started {
+        job: u64,
+    }
+    let s = require(cfg)?;
+    let r: Started = s.post("/trash/delete", serde_json::json!({ "key": key }))?;
+    s.wait(r.job, &Cancel::default(), &mut |_| {}, &mut |_| {})
+}
+
+const OLD_FOR_SYSTEM_FILES: &str = "Steam-Fan-Server on the NAS is older than System files: press Update server (Settings > Steam-Fan-Server) first";
+
+/// Send keys, a firmware or a BIOS (a file, an archive, or a folder zipped first) to the server,
+/// which puts what's needed in place on its shelf.
+pub fn system_file_upload(cfg: &Config, id: &str, kind: &str, source: &Path, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    if !server_knows(cfg, "emulator-system") {
+        bail!("{}", OLD_FOR_SYSTEM_FILES);
+    }
+    let s = require(cfg)?;
+    let (file, temp) = if source.is_dir() {
+        status("packing the folder");
+        let z = std::env::temp_dir().join(format!("steam-fan-system-{}.zip", std::process::id()));
+        zip_folder(source, &z)?;
+        (z.clone(), Some(z))
+    } else {
+        (source.to_path_buf(), None)
+    };
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    #[derive(Deserialize)]
+    struct Started {
+        job: u64,
+    }
+    status("sending it to the server");
+    let r: Result<Started> = s.upload(&format!("/emulator-system?id={}&kind={}&name={}", q(id), q(kind), q(&name)), &file, cancel, cb);
+    if let Some(t) = temp {
+        let _ = fs::remove_file(t);
+    }
+    s.wait(r?.job, cancel, status, cb)
+}
+
+/// Send an emulator (a file, or a folder zipped first) to the server for its shelf. `version`:
+/// the release it is, if known (else the file's name tells, or it's "by hand").
+#[allow(clippy::too_many_arguments)]
+pub fn emulator_upload(cfg: &Config, id: &str, os: &str, source: &Path, version: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
     let s = require(cfg)?;
     let (file, temp) = if source.is_dir() {
         status("packing the folder");
@@ -743,7 +1074,7 @@ pub fn emulator_upload(cfg: &Config, id: &str, os: &str, source: &Path, cancel: 
         job: u64,
     }
     status("sending it to the server");
-    let r: Result<Started> = s.upload(&format!("/emulator-file?id={}&os={}&name={}", q(id), q(os), q(&name)), &file, cancel, cb);
+    let r: Result<Started> = s.upload(&format!("/emulator-file?id={}&os={}&name={}&version={}", q(id), q(os), q(&name), q(version.unwrap_or(""))), &file, cancel, cb);
     if let Some(t) = temp {
         let _ = fs::remove_file(t);
     }
@@ -835,7 +1166,7 @@ pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind
     Ok(msg)
 }
 
-fn zip_folder(dir: &Path, out: &Path) -> Result<()> {
+pub(crate) fn zip_folder(dir: &Path, out: &Path) -> Result<()> {
     let f = fs::File::create(out)?;
     let mut z = zip::ZipWriter::new(f);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
@@ -872,7 +1203,7 @@ pub fn page_images(cfg: &Config, url: &str) -> Result<Vec<String>> {
 }
 
 /// The server downloads pictures from the web as screenshots.
-pub fn screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Result<artwork::Added> {
+pub fn screenshots_from_urls(cfg: &Config, s: artwork::Shots, urls: &[String]) -> Result<artwork::Added> {
     #[derive(Deserialize)]
     struct A {
         added: usize,
@@ -881,8 +1212,15 @@ pub fn screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Result<
         #[serde(default)]
         skipped: usize,
     }
-    let a: A = require(cfg)?.post("/screenshots-from-urls", serde_json::json!({ "id": g.title_id(), "urls": urls }))?;
-    update_entry(cfg, g)?;
+    let body = match s {
+        artwork::Shots::Game(g) => serde_json::json!({ "id": g.title_id(), "urls": urls }),
+        artwork::Shots::Version(v) => serde_json::json!({ "id": v.id, "urls": urls, "own": true }),
+    };
+    let a: A = require(cfg)?.post("/screenshots-from-urls", body)?;
+    match s {
+        artwork::Shots::Game(g) => update_entry(cfg, g)?,
+        artwork::Shots::Version(v) => update_own(cfg, v)?,
+    }
     Ok(artwork::Added { added: a.added, failed: a.failed, skipped: a.skipped })
 }
 
@@ -944,8 +1282,17 @@ pub fn verify(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&s
 mod tests {
     use super::*;
     #[test]
+    fn too_old_says_how_to_update() {
+        let m = too_old("can't keep a version's own screenshots", "http://192.168.1.41:8484");
+        assert!(m.contains("Update server"), "{m}");
+        assert!(m.contains("bash docker/deploy-nas.sh <NAS user>@192.168.1.41:<SSH port>"), "{m}");
+        assert!(!m.contains("compose pull,") && !m.contains("up -d"), "no advice that can't work: {m}");
+        assert!(too_old("x", "https://zainnas-1.snowy-rigel.ts.net:8485").contains("@zainnas-1.snowy-rigel.ts.net:<SSH port>"));
+    }
+
+    #[test]
     fn addresses_and_queries() {
-        assert_eq!(clean("10.0.0.36:8484/"), "http://10.0.0.36:8484");
+        assert_eq!(clean("192.168.1.41:8484/"), "http://192.168.1.41:8484");
         assert_eq!(clean("https://nas.example.ts.net:8443"), "https://nas.example.ts.net:8443");
         assert_eq!(q("fan:Sonic The Hedgehog/Sonic World"), "fan%3ASonic%20The%20Hedgehog%2FSonic%20World");
         let cfg = Config::default();

@@ -137,9 +137,9 @@ impl SyncReport {
 
 /// Find the game id in an entry's launch options, also for entries made by the old scripts.
 pub fn id_from_launch(opts: &str) -> Option<String> {
-    if opts.contains(" launch ") {
-        // "<steam-fan>" launch "<kind>:<path>" ...
-        if let Some(id) = first_quoted_after(opts, " launch") {
+    if opts.contains(" launch ") || opts.starts_with("launch ") {
+        // "<steam-fan>" launch "<kind>:<path>" ..., or launch "<kind>:<path>"
+        if let Some(id) = first_quoted_after(&format!(" {opts}"), " launch") {
             if ["fan:", "nonsteam:", "rom:"].iter().any(|k| id.starts_with(k)) {
                 return Some(id);
             }
@@ -174,13 +174,15 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\\\""))
 }
 
-/// Launch options that send Play through Steam-Fan.
+/// Launch options that send Play through Steam-Fan. `wraps_command`: the entry's program is the
+/// game, and Steam-Fan starts it (`%command%`). Otherwise the entry's program is Steam-Fan
+/// itself, and Steam puts these after it: only the arguments (with Steam-Fan's path again, Steam
+/// ran `steam-fan "steam-fan" launch …`, which did nothing).
 pub fn launch_options(bin: &Path, id: &str, wraps_command: bool) -> String {
-    let base = format!("{} launch {}", quote(&bin.to_string_lossy()), quote(id));
     if wraps_command {
-        format!("{base} %command%")
+        format!("{} launch {} %command%", quote(&bin.to_string_lossy()), quote(id))
     } else {
-        base
+        format!("launch {}", quote(id))
     }
 }
 
@@ -377,6 +379,13 @@ mod tests {
         let old = r#""/home/zain/.local/bin/fan-fetch" "Super Mario Bros/Super Mario 63" %command%"#;
         assert_eq!(id_from_launch(old).unwrap(), "fan:Super Mario Bros/Super Mario 63");
         assert_eq!(id_from_launch("-novid"), None);
+        // the program is Steam-Fan itself (emulator games): the arguments only
+        let o = launch_options(bin, "rom:Switch/Super Mario 3D World + Bowsers Fury", false);
+        assert_eq!(o, r#"launch "rom:Switch/Super Mario 3D World + Bowsers Fury""#);
+        assert_eq!(id_from_launch(&o).unwrap(), "rom:Switch/Super Mario 3D World + Bowsers Fury");
+        // made before: still recognized (and rewritten by the next sync)
+        let before = r#""/home/zain/.local/bin/steam-fan" launch "rom:wii/ssbb.iso""#;
+        assert_eq!(id_from_launch(before).unwrap(), "rom:wii/ssbb.iso");
     }
 
     #[test]

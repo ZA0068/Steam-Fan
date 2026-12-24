@@ -15,9 +15,13 @@ So you can play on one PC and continue on another, or on the same PC over Steam 
 Go to **Settings → Emulators**.
 
 **Emulators on the shelf** (the table):
-- **Get** downloads the newest release from GitHub onto the shelf (with Steam-Fan-Server, the server downloads it). This works for Cemu, PCSX2, DuckStation, RPCS3, mGBA, melonDS and Azahar.
-- **file…** / **folder…** add one you downloaded yourself. Use these for Dolphin, Ryujinx and PPSSPP, which don't publish builds on GitHub: get them from their page and add the AppImage, the zip/7z/tar, or the unpacked folder.
-- **update** gets the newest release again.
+- **Get** downloads the newest release onto the shelf (with Steam-Fan-Server, the server downloads it). This works for Dolphin (Linux), Cemu, Ryujinx, PCSX2, DuckStation, RPCS3, mGBA, melonDS and Azahar.
+  Ryujinx also has **canary**: its test builds, with every change as soon as it's made (newer, less tested).
+- **file…** / **folder…** add one you downloaded yourself: the AppImage, the zip/7z/tar, or the unpacked folder. Use these for Dolphin for Windows, which has no download Steam-Fan knows. The version is read from the file name (`ryujinx-canary-1.4.14-x64.appimage` is canary 1.4.14).
+- **Newer versions:** Steam-Fan looks once a day (or now, with **Check for updates**) and shows **Update to …** beside an emulator that has a newer one. An emulator on canary is compared with canary builds. **use canary** / **use releases** switches Ryujinx between them.
+- An update reaches each PC the next time it plays: the old program goes and its settings, saves and keys move to the new one.
+
+From a terminal: `steam-fan emulators` lists them (`--check` looks for newer ones now, `--update ryujinx` updates one).
 
 **Systems:** pick which emulator plays each `roms/` folder. **Add a system…** lists the ones Steam-Fan knows. **My own command…** keeps any emulator you set up yourself, with your own command line.
 
@@ -25,16 +29,32 @@ On Linux, if the shelf has no copy of an emulator, an installed package is used 
 
 | Emulator | Plays (`roms/…`) | Download |
 |---|---|---|
-| Dolphin | wii, gc | dolphin-emu.org (Linux: the `dolphin-emu` package) |
+| Dolphin | wii, gc | Get on Linux (an AppImage of each release, by pkgforge-dev); Windows: dolphin-emu.org, then file… |
 | Cemu | wiiu | Get |
-| Ryujinx | switch | ryujinx.app, then file… |
+| Ryujinx | switch | Get, or canary (from git.ryujinx.app) |
 | PCSX2 | ps2 | Get |
 | DuckStation | ps1, psx | Get |
-| PPSSPP | psp | ppsspp.org (Linux: package) |
+| PPSSPP | psp | Get (Linux AppImage, Windows zip) |
 | RPCS3 | ps3 | Get |
 | mGBA | gba, gb, gbc | Get |
 | melonDS | nds | Get |
 | Azahar | 3ds | Get |
+
+## System files (keys, firmware, BIOS)
+
+Some emulators need files from your own console before games start. In **Settings > Emulators > System files**, pick the file, a zip or a folder: Steam-Fan takes out what's needed, checks it, and puts it where the emulator looks, in its folder on the shelf, for Linux and Windows. Every PC gets it the next time it plays. Steam-Fan never downloads these: only the files you pick.
+
+| Emulator | Needs | Goes to (in `emulators/<id>/data-linux/`) |
+|---|---|---|
+| Ryujinx | `prod.keys`, `title.keys` | `Ryujinx/system/` |
+| Ryujinx | firmware (its zip, or the folder of `.nca` files); not newer than the keys | `Ryujinx/bis/system/Contents/registered/<name>.nca/00`, replacing the one before |
+| PCSX2 | a PS2 BIOS (`.bin`, 4 MB) | `.config/PCSX2/bios/` |
+| DuckStation | a PS1 BIOS (`.bin`, 512 KB) | `.local/share/duckstation/bios/` |
+| Cemu | `keys.txt`, only for `.wud`/`.wux` dumps | `.local/share/Cemu/` |
+| Azahar | `aes_keys.txt`, only for encrypted games | `.local/share/azahar-emu/sysdata/` |
+| RPCS3 | Sony's `PS3UPDAT.PUP`: install it in RPCS3 (File > Install Firmware) | carried with RPCS3's folder |
+
+A file that isn't what's asked for is refused with the reason: a PS2 BIOS picked for DuckStation, a `prod.keys` that isn't a keys file, a single `.nca` instead of a firmware.
 
 ## Where things are
 

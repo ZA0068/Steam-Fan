@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use std::sync::{Arc, Mutex};
-use steam_fan_core::{launch, library, transfer, Config, Db, Game, Kind};
+use steam_fan_core::{launch, library, transfer, Config, Db, Game, Kind, Platform};
 
 #[derive(Default)]
 struct State {
@@ -25,6 +25,22 @@ pub fn launch(id: &str, command: &[String]) -> i32 {
         Ok(g) => g,
         Err(e) => return show_error("Can't start this game", &format!("{e:#}")),
     };
+
+    // a Windows game gets Direct3D through Vulkan: with no graphics card that has a working
+    // Vulkan driver, say why and how to fix it, instead of the game's own puzzling error (or a
+    // game that seems to hang behind it)
+    if g.platform == Platform::Windows {
+        if let Some(why) = steam_fan_core::platform::graphics_problem(&cfg) {
+            if !ask_start(&g.full_name(), &why) {
+                return 1;
+            }
+        }
+    }
+
+    // nothing to start (a game still packed): say so before copying it
+    if let Some(why) = launch::rom_unstartable(&cfg, &g) {
+        return show_error(&format!("Can't start {}", g.name), &why);
+    }
 
     if !library::is_installed(&cfg, &g) {
         if !cfg.shelf_online() {
@@ -84,7 +100,7 @@ fn download(cfg: &Config, g: &Game) -> bool {
             }
         });
     }
-    let title = format!("Copying {} from the shelf", g.name);
+    let title = format!("Copying {} from the shelf", g.version_name());
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([460.0, 150.0])
@@ -97,7 +113,7 @@ fn download(cfg: &Config, g: &Game) -> bool {
     let shown = {
         let state = state.clone();
         let cancel = cancel.clone();
-        let name = g.name.clone();
+        let name = g.version_name();
         eframe::run_native(
             "Steam-Fan",
             opts,
@@ -106,7 +122,7 @@ fn download(cfg: &Config, g: &Game) -> bool {
     };
     if shown.is_err() {
         // no screen to draw on: wait quietly, with notifications
-        steam_fan_core::notify(&format!("Copying {}", g.name), "From the shelf. The game starts when it's done.");
+        steam_fan_core::notify(&format!("Copying {}", g.version_name()), "From the shelf. The game starts when it's done.");
         loop {
             {
                 let s = state.lock().unwrap();
@@ -130,7 +146,7 @@ fn download(cfg: &Config, g: &Game) -> bool {
         None => true,
         Some(e) => {
             if shown.is_err() {
-                steam_fan_core::notify(&format!("Copy of {} failed", g.name), e);
+                steam_fan_core::notify(&format!("Copy of {} failed", g.version_name()), e);
             }
             false
         }
@@ -195,6 +211,54 @@ pub fn show_error(title: &str, msg: &str) -> i32 {
         steam_fan_core::notify(title, msg);
     }
     1
+}
+
+/// "{name} may not start": the reason and the fix, with Start anyway and Cancel. True: start it.
+/// Without a screen to ask on: a notification, and it starts.
+fn ask_start(name: &str, why: &str) -> bool {
+    eprintln!("steam-fan: {name}: {why}");
+    let title = format!("{name} may not start");
+    let answer = Arc::new(Mutex::new(false));
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([700.0, 340.0]).with_app_id("steam-fan").with_icon(crate::util::icon()).with_title(&title),
+        ..Default::default()
+    };
+    let (t, w, a) = (title.clone(), why.to_string(), answer.clone());
+    let shown = eframe::run_native("Steam-Fan", opts, Box::new(move |_| Ok(Box::new(AskBox { title: t, text: w, answer: a }))));
+    if shown.is_err() {
+        steam_fan_core::notify(&title, why);
+        return true;
+    }
+    let yes = *answer.lock().unwrap();
+    yes
+}
+
+struct AskBox {
+    title: String,
+    text: String,
+    answer: Arc<Mutex<bool>>,
+}
+impl eframe::App for AskBox {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading(&self.title);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                let mut text = self.text.clone();
+                ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).interactive(true));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Start anyway").clicked() {
+                    *self.answer.lock().unwrap() = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
 }
 
 struct ErrorBox(String, String);

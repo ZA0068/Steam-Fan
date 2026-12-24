@@ -14,14 +14,18 @@ pub mod integrity;
 pub mod launch;
 pub mod library;
 pub mod own;
+pub mod pending;
 pub mod emulators;
 pub mod platform;
+pub mod reach;
 pub mod remote;
 pub mod saves;
 pub mod shelf;
 pub mod source;
 pub mod steam;
+pub mod system_files;
 pub mod transfer;
+pub mod trash;
 pub mod vdf;
 pub mod webapi;
 

@@ -13,6 +13,7 @@
 use crate::config::{expand, Config};
 use crate::transfer::{self, Cancel, Progress};
 use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +34,8 @@ pub enum Portable {
 #[derive(Debug, Clone)]
 pub struct Build {
     pub os: &'static str,
-    /// GitHub `owner/repo` with its releases (empty: from its web page by hand)
+    /// where its releases are: GitHub `owner/repo`, or a Forgejo/Gitea site `host/owner/repo`
+    /// (empty: from its web page by hand)
     pub repo: &'static str,
     /// words the file name has to have (lower case), and ones it mustn't
     pub want: &'static [&'static str],
@@ -43,6 +45,8 @@ pub struct Build {
     pub portable: Portable,
     /// with `File`/`Already`: the files and folders beside the program that are its data
     pub data: &'static [&'static str],
+    /// a second line of test builds, newer and less tested: (its name, where its releases are)
+    pub preview: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +68,8 @@ pub struct Def {
 }
 
 const NOARCH: &[&str] = &["arm", "aarch64", "debug", "symbols", "pdb", ".zsync", ".sig", ".sha256", "source"];
+/// The same, and builds for processors from before 2008 (slower on everything newer).
+const NOARCH_OLD_CPU: &[&str] = &["arm", "aarch64", "debug", "symbols", "pdb", ".zsync", ".sig", ".sha256", "source", "sse2"];
 
 pub const CATALOG: &[Def] = &[
     Def {
@@ -72,7 +78,11 @@ pub const CATALOG: &[Def] = &[
         systems: &["wii", "gc", "gamecube", "ngc"],
         extensions: &["iso", "wbfs", "rvz", "gcz", "ciso", "wad", "dol", "elf"],
         page: "https://dolphin-emu.org/download/",
-        builds: &[Build { os: "windows", repo: "", want: &[], avoid: &[], program: &["Dolphin.exe"], portable: Portable::File("portable.txt"), data: &["User"] }],
+        builds: &[
+            // Dolphin itself has no Linux download: an AppImage of each release, made by others
+            Build { os: "linux", repo: "pkgforge-dev/Dolphin-emu-AppImage", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
+            Build { os: "windows", repo: "", want: &[], avoid: &[], program: &["Dolphin.exe"], portable: Portable::File("portable.txt"), data: &["User"], preview: None },
+        ],
         installed: &["dolphin-emu"],
         data_arg: &["-u", "{data}"],
         args: &["-b", "-e", "{rom}"],
@@ -84,8 +94,8 @@ pub const CATALOG: &[Def] = &[
         extensions: &["rpx", "wud", "wux", "wua"],
         page: "https://cemu.info/",
         builds: &[
-            Build { os: "linux", repo: "cemu-project/Cemu", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
-            Build { os: "windows", repo: "cemu-project/Cemu", want: &["windows", ".zip"], avoid: NOARCH, program: &["Cemu.exe"], portable: Portable::Dir("portable"), data: &[] },
+            Build { os: "linux", repo: "cemu-project/Cemu", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
+            Build { os: "windows", repo: "cemu-project/Cemu", want: &["windows", ".zip"], avoid: NOARCH, program: &["Cemu.exe"], portable: Portable::Dir("portable"), data: &[], preview: None },
         ],
         installed: &["cemu", "Cemu"],
         data_arg: &[],
@@ -97,9 +107,28 @@ pub const CATALOG: &[Def] = &[
         systems: &["switch", "nsw"],
         extensions: &["nsp", "xci", "nca", "nro"],
         page: "https://ryujinx.app/",
+        // released on its own site; "canary": a test build of nearly every change
         builds: &[
-            Build { os: "linux", repo: "", want: &[], avoid: &[], program: &["Ryujinx", "Ryujinx.sh", "*.AppImage"], portable: Portable::Dir("portable"), data: &[] },
-            Build { os: "windows", repo: "", want: &[], avoid: &[], program: &["Ryujinx.exe"], portable: Portable::Dir("portable"), data: &[] },
+            Build {
+                os: "linux",
+                repo: "git.ryujinx.app/projects/Ryubing",
+                want: &["appimage"],
+                avoid: NOARCH,
+                program: &["Ryujinx", "Ryujinx.sh", "*.AppImage"],
+                portable: Portable::Dir("portable"),
+                data: &[],
+                preview: Some(("canary", "git.ryujinx.app/ryubing/canary")),
+            },
+            Build {
+                os: "windows",
+                repo: "git.ryujinx.app/projects/Ryubing",
+                want: &["win_x64", ".zip"],
+                avoid: NOARCH,
+                program: &["Ryujinx.exe"],
+                portable: Portable::Dir("portable"),
+                data: &[],
+                preview: Some(("canary", "git.ryujinx.app/ryubing/canary")),
+            },
         ],
         installed: &["ryujinx", "Ryujinx"],
         data_arg: &["-r", "{data}"],
@@ -112,7 +141,7 @@ pub const CATALOG: &[Def] = &[
         extensions: &["iso", "chd", "cso", "gz", "bin", "elf"],
         page: "https://pcsx2.net/downloads",
         builds: &[
-            Build { os: "linux", repo: "PCSX2/pcsx2", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
+            Build { os: "linux", repo: "PCSX2/pcsx2", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
             Build {
                 os: "windows",
                 repo: "PCSX2/pcsx2",
@@ -121,6 +150,7 @@ pub const CATALOG: &[Def] = &[
                 program: &["pcsx2-qt.exe"],
                 portable: Portable::File("portable.ini"),
                 data: &["bios", "memcards", "sstates", "inis", "gamesettings", "inputprofiles", "covers", "cheats", "patches"],
+                preview: None,
             },
         ],
         installed: &["pcsx2-qt", "pcsx2"],
@@ -134,15 +164,16 @@ pub const CATALOG: &[Def] = &[
         extensions: &["cue", "chd", "m3u", "pbp", "iso", "bin", "ecm", "mds"],
         page: "https://www.duckstation.org/",
         builds: &[
-            Build { os: "linux", repo: "stenzek/duckstation", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
+            Build { os: "linux", repo: "stenzek/duckstation", want: &["appimage"], avoid: NOARCH_OLD_CPU, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
             Build {
                 os: "windows",
                 repo: "stenzek/duckstation",
                 want: &["windows", "x64", ".zip"],
-                avoid: NOARCH,
+                avoid: NOARCH_OLD_CPU,
                 program: &["duckstation-qt-x64-ReleaseLTCG.exe", "duckstation-qt*.exe"],
                 portable: Portable::File("portable.txt"),
                 data: &["bios", "memcards", "savestates", "settings.ini", "gamesettings", "inputprofiles", "covers", "cheats"],
+                preview: None,
             },
         ],
         installed: &["duckstation-qt", "duckstation"],
@@ -155,7 +186,20 @@ pub const CATALOG: &[Def] = &[
         systems: &["psp"],
         extensions: &["iso", "cso", "pbp", "chd", "elf"],
         page: "https://www.ppsspp.org/download/",
-        builds: &[Build { os: "windows", repo: "", want: &[], avoid: &[], program: &["PPSSPPWindows64.exe"], portable: Portable::Already, data: &["memstick"] }],
+        builds: &[
+            // its own AppImage since 1.20 (anylinux: runs on any distribution)
+            Build { os: "linux", repo: "hrydgard/ppsspp", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
+            Build {
+                os: "windows",
+                repo: "hrydgard/ppsspp",
+                want: &["windows-x64", ".zip"],
+                avoid: NOARCH,
+                program: &["PPSSPPWindows64.exe"],
+                portable: Portable::Already,
+                data: &["memstick"],
+                preview: None,
+            },
+        ],
         installed: &["PPSSPPSDL", "ppsspp", "PPSSPPQt"],
         data_arg: &[],
         args: &["--fullscreen", "{rom}"],
@@ -167,7 +211,7 @@ pub const CATALOG: &[Def] = &[
         extensions: &["bin", "iso", "self", "elf"],
         page: "https://rpcs3.net/download",
         builds: &[
-            Build { os: "linux", repo: "RPCS3/rpcs3-binaries-linux", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
+            Build { os: "linux", repo: "RPCS3/rpcs3-binaries-linux", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
             Build {
                 os: "windows",
                 repo: "RPCS3/rpcs3-binaries-win",
@@ -176,6 +220,7 @@ pub const CATALOG: &[Def] = &[
                 program: &["rpcs3.exe"],
                 portable: Portable::Already,
                 data: &["dev_hdd0/home", "config", "input_configs"],
+                preview: None,
             },
         ],
         installed: &["rpcs3"],
@@ -189,7 +234,7 @@ pub const CATALOG: &[Def] = &[
         extensions: &["gba", "gb", "gbc", "sgb", "zip"],
         page: "https://mgba.io/downloads.html",
         builds: &[
-            Build { os: "linux", repo: "mgba-emu/mgba", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
+            Build { os: "linux", repo: "mgba-emu/mgba", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
             Build {
                 os: "windows",
                 repo: "mgba-emu/mgba",
@@ -198,6 +243,7 @@ pub const CATALOG: &[Def] = &[
                 program: &["mGBA.exe"],
                 portable: Portable::File("portable.ini"),
                 data: &["config.ini", "qt.ini", "nointro.dat", "cheats", "states"],
+                preview: None,
             },
         ],
         installed: &["mgba-qt", "mgba"],
@@ -211,7 +257,7 @@ pub const CATALOG: &[Def] = &[
         extensions: &["nds", "dsi", "srl"],
         page: "https://melonds.kuribo64.net/downloads.php",
         builds: &[
-            Build { os: "linux", repo: "melonDS-emu/melonDS", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
+            Build { os: "linux", repo: "melonDS-emu/melonDS", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
             Build {
                 os: "windows",
                 repo: "melonDS-emu/melonDS",
@@ -220,6 +266,7 @@ pub const CATALOG: &[Def] = &[
                 program: &["melonDS.exe"],
                 portable: Portable::Already,
                 data: &["melonDS.toml", "melonDS.ini"],
+                preview: None,
             },
         ],
         installed: &["melonDS", "melonds"],
@@ -233,8 +280,8 @@ pub const CATALOG: &[Def] = &[
         extensions: &["3ds", "cci", "cxi", "cia", "3dsx", "app"],
         page: "https://azahar-emu.org/",
         builds: &[
-            Build { os: "linux", repo: "azahar-emu/azahar", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] },
-            Build { os: "windows", repo: "azahar-emu/azahar", want: &["windows"], avoid: &["installer", "setup", "arm", "debug", "pdb"], program: &["azahar.exe", "azahar-qt.exe"], portable: Portable::Dir("user"), data: &[] },
+            Build { os: "linux", repo: "azahar-emu/azahar", want: &["appimage"], avoid: NOARCH, program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None },
+            Build { os: "windows", repo: "azahar-emu/azahar", want: &["windows"], avoid: &["installer", "setup", "arm", "debug", "pdb"], program: &["azahar.exe", "azahar-qt.exe"], portable: Portable::Dir("user"), data: &[], preview: None },
         ],
         installed: &["azahar", "azahar-qt"],
         data_arg: &[],
@@ -317,6 +364,26 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Every copy of the program in an emulator folder on this PC, top level and one folder down
+/// (an update with a new file name leaves the old one beside it until it's cleared away).
+fn programs_in(dir: &Path, b: &Build) -> Vec<PathBuf> {
+    let look = |d: &Path| -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(d) else { return vec![] };
+        rd.flatten().filter(|e| e.path().is_file()).map(|e| e.path()).filter(|p| p.file_name().map_or(false, |n| b.program.iter().any(|g| glob_match(g, &n.to_string_lossy())))).collect()
+    };
+    let mut v = look(dir);
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            // its data, never a program's folder
+            if e.path().is_dir() && !n.starts_with('.') && !n.ends_with(".home") && n != "data" {
+                v.extend(look(&e.path()));
+            }
+        }
+    }
+    v
+}
+
 /// The program in an emulator folder (also one folder down, as some downloads have it).
 pub fn find_program(dir: &Path, b: &Build) -> Option<PathBuf> {
     let look = |d: &Path| -> Option<PathBuf> {
@@ -326,10 +393,21 @@ pub fn find_program(dir: &Path, b: &Build) -> Option<PathBuf> {
     look(dir).or_else(|| fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_dir()).find_map(|e| look(&e.path())))
 }
 
+/// How an emulator keeps its things in its own folder. An AppImage can only be told one way: a
+/// `<file>.home` folder beside it becomes its home folder (a folder beside the AppImage file
+/// isn't beside the program inside it).
+fn portable_of(program: &Path, b: &Build) -> Portable {
+    if program.extension().map_or(false, |e| e.eq_ignore_ascii_case("appimage")) {
+        Portable::AppImageHome
+    } else {
+        b.portable
+    }
+}
+
 /// Where a portable emulator keeps its data, next to its program.
 fn data_dirs(program: &Path, b: &Build) -> Vec<(PathBuf, String)> {
     let dir = program.parent().unwrap_or(Path::new("."));
-    match b.portable {
+    match portable_of(program, b) {
         Portable::AppImageHome => vec![(PathBuf::from(format!("{}.home", program.display())), String::new())],
         Portable::Dir(d) => vec![(dir.join(d), String::new())],
         Portable::File(_) | Portable::Already => b.data.iter().map(|d| (dir.join(d), d.to_string())).collect(),
@@ -339,7 +417,7 @@ fn data_dirs(program: &Path, b: &Build) -> Vec<(PathBuf, String)> {
 /// Set an emulator up to keep everything in its own folder.
 pub fn make_portable(program: &Path, b: &Build) -> Result<()> {
     let dir = program.parent().unwrap_or(Path::new("."));
-    match b.portable {
+    match portable_of(program, b) {
         Portable::AppImageHome => {
             fs::create_dir_all(format!("{}.home", program.display()))?;
         }
@@ -363,6 +441,78 @@ pub fn make_portable(program: &Path, b: &Build) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- versions
+
+/// Lines of test builds a version can be from (`canary 1.4.14`).
+const CHANNELS: &[&str] = &["canary", "nightly", "preview"];
+
+/// The version in a download's file name: `Cemu-2.6-x86_64.AppImage` → 2.6,
+/// `ryujinx-canary-1.4.14-x64.appimage` → canary 1.4.14, `dolphin-2609b-x64.appimage` → 2609b.
+pub fn version_in_name(name: &str) -> Option<String> {
+    let low = name.to_lowercase();
+    let mut stem = low.as_str();
+    for ext in [".appimage", ".tar.gz", ".tar.xz", ".zip", ".7z", ".exe", ".dmg"] {
+        if let Some(s) = stem.strip_suffix(ext) {
+            stem = s;
+            break;
+        }
+    }
+    let tokens: Vec<&str> = stem.split(['-', '_', ' ']).collect();
+    let (i, v) = tokens.iter().enumerate().find_map(|(i, t)| {
+        let t = t.strip_prefix('v').filter(|r| r.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(t);
+        let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+        // 2.6, 1.4.14, 2609b; not the 64 of x86_64
+        (digits > 0 && (t.contains('.') || digits >= 3)).then(|| (i, t.to_string()))
+    })?;
+    // a build number after it: 0.0.18-12817
+    let v = match tokens.get(i + 1) {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("{v}-{n}"),
+        _ => v,
+    };
+    Some(match CHANNELS.iter().find(|c| low.contains(*c)) {
+        Some(c) => format!("{c} {v}"),
+        None => v,
+    })
+}
+
+/// A release's tag as a version: `v2.6` → 2.6; `2609b@2026-12-02_1796196889` → 2609b (the same
+/// release packed again).
+fn clean_tag(tag: &str) -> String {
+    let t = tag.split('@').next().unwrap_or(tag).trim();
+    t.strip_prefix('v').filter(|r| r.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(t).to_string()
+}
+
+/// The line of test builds a version is from (`canary 1.4.14` → canary). None: the releases.
+pub fn channel_of(version: &str) -> Option<&'static str> {
+    let first = version.split(' ').next()?;
+    CHANNELS.iter().copied().find(|c| *c == first)
+}
+
+/// Whether `newest` is newer than `have` (versions as Steam-Fan writes them). None: `have`
+/// has no version to compare (an emulator added by hand from a file without one in its name).
+pub fn is_newer(newest: &str, have: &str) -> Option<bool> {
+    let bare = |v: &str| clean_tag(v.rsplit(' ').next().unwrap_or(v));
+    let (n, h) = (bare(newest), bare(have));
+    let nums = |v: &str| -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect() };
+    let (nn, hn) = (nums(&n), nums(&h));
+    if nn.is_empty() || hn.is_empty() {
+        return None;
+    }
+    // 2609b after 2609
+    Some(nn > hn || (nn == hn && n > h))
+}
+
+/// The version of the emulator in a folder, from its program's file name.
+fn version_in_dir(dir: &Path, b: &Build) -> Option<String> {
+    find_program(dir, b).and_then(|p| version_in_name(&p.file_name()?.to_string_lossy()))
+}
+
+/// The same, from the names of its files (what a server lists).
+pub fn version_in_files(d: &Def, os: &str, files: &[String]) -> Option<String> {
+    let b = d.build(os)?;
+    files.iter().filter_map(|f| f.rsplit('/').next()).find(|n| b.program.iter().any(|g| glob_match(g, n))).and_then(version_in_name)
+}
+
 // ---------------------------------------------------------------- on the shelf
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -375,6 +525,8 @@ pub struct OnShelf {
 }
 
 const VERSION_FILE: &str = ".steam-fan-emulator";
+/// The version of an emulator added from a file without one in its name.
+pub const BY_HAND: &str = "by hand";
 
 /// Which emulators the shelf has, for which systems.
 pub fn on_shelf(cfg: &Config) -> Vec<OnShelf> {
@@ -386,7 +538,12 @@ pub fn on_shelf(cfg: &Config) -> Vec<OnShelf> {
                 out.push(OnShelf {
                     id: d.id.into(),
                     os: os.into(),
-                    version: fs::read_to_string(dir.join(VERSION_FILE)).map(|s| s.trim().to_string()).unwrap_or_else(|_| "by hand".into()),
+                    version: fs::read_to_string(dir.join(VERSION_FILE))
+                        .map(|s| s.trim().to_string())
+                        .ok()
+                        .filter(|v| !v.is_empty() && v != BY_HAND)
+                        .or_else(|| d.build(os).and_then(|b| version_in_dir(&dir, b)))
+                        .unwrap_or_else(|| BY_HAND.into()),
                     size: transfer::dir_size(&dir),
                 });
             }
@@ -395,28 +552,58 @@ pub fn on_shelf(cfg: &Config) -> Vec<OnShelf> {
     out
 }
 
-/// The download of the newest release for one system, from GitHub.
-pub fn latest(d: &Def, os: &str) -> Result<(String, String, u64, String)> {
-    let b = d.build(os).with_context(|| format!("there's no {} build of {} to download", os, d.name))?;
-    if b.repo.is_empty() {
-        bail!("{} for {os} isn't on GitHub: download it from {} and use Add from file", d.name, d.page);
+/// A release to download: its file, where it is, and its version as Steam-Fan writes it.
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub file: String,
+    pub url: String,
+    pub size: u64,
+    pub version: String,
+}
+
+/// Where a list of releases is: GitHub (`owner/repo`) or a Forgejo/Gitea site
+/// (`host/owner/repo`), which answers the same way.
+fn releases_url(repo: &str) -> String {
+    match repo.split_once('/') {
+        Some((host, rest)) if host.contains('.') => format!("https://{host}/api/v1/repos/{rest}/releases?limit=10"),
+        _ => format!("https://api.github.com/repos/{repo}/releases?per_page=10"),
     }
-    let (owner, repo) = b.repo.split_once('/').unwrap();
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=10");
-    let rel: serde_json::Value = ureq::get(&url)
-        .set("User-Agent", "steam-fan")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(20))
-        .call()
-        .map_err(|e| crate::source::net_error(&url, e))?
-        .into_json()?;
-    let pick = |rel: &serde_json::Value| -> Option<(String, String, u64, String)> {
-        let tag = rel.get("tag_name")?.as_str()?.to_string();
+}
+
+/// The newest release of an emulator for one system. `channel`: its line of test builds
+/// (Ryujinx's "canary") instead of its releases.
+pub fn latest(d: &Def, os: &str, channel: Option<&str>) -> Result<Release> {
+    let b = d.build(os).with_context(|| format!("there's no {} build of {} to download", os, d.name))?;
+    let (repo, label) = match channel {
+        None => (b.repo, None),
+        Some(c) => match b.preview {
+            Some((name, repo)) if name == c => (repo, Some(name)),
+            _ => bail!("{} has no {c} builds", d.name),
+        },
+    };
+    if repo.is_empty() {
+        bail!("{} for {os} has no download Steam-Fan knows: download it from {} and use file…", d.name, d.page);
+    }
+    let rel = release_list(&releases_url(repo))?;
+    let pick = |rel: &serde_json::Value| -> Option<Release> {
+        let tag = rel.get("tag_name")?.as_str()?;
+        // a rolling release ("latest"): its date is its version
+        let date = rel.get("published_at").and_then(|d| d.as_str()).map(|d| d.chars().take(10).collect::<String>()).unwrap_or_default();
         rel.get("assets")?.as_array()?.iter().find_map(|a| {
             let name = a.get("name")?.as_str()?;
             let low = name.to_lowercase();
             if b.want.iter().all(|w| low.contains(w)) && !b.avoid.iter().any(|w| low.contains(w)) {
-                Some((name.to_string(), a.get("browser_download_url")?.as_str()?.to_string(), a.get("size")?.as_u64().unwrap_or(0), tag.clone()))
+                // a tag that isn't a version (a code hash, "latest"): the one in the file's name, or the date
+                let v = Some(clean_tag(tag))
+                    .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                    .or_else(|| version_in_name(name).map(|n| n.rsplit(' ').next().unwrap_or(&n).to_string()))
+                    .unwrap_or_else(|| date.clone());
+                Some(Release {
+                    file: name.to_string(),
+                    url: a.get("browser_download_url")?.as_str()?.to_string(),
+                    size: a.get("size")?.as_u64().unwrap_or(0),
+                    version: label.map_or(v.clone(), |l| format!("{l} {v}")),
+                })
             } else {
                 None
             }
@@ -428,12 +615,158 @@ pub fn latest(d: &Def, os: &str) -> Result<(String, String, u64, String)> {
         .filter(|r| !r.get("prerelease").and_then(|p| p.as_bool()).unwrap_or(false) && !r.get("draft").and_then(|p| p.as_bool()).unwrap_or(false))
         .chain(all.iter())
         .find_map(pick)
-        .with_context(|| format!("no {os} download of {} found on GitHub ({}); download it from {} and use Add from file", d.name, b.repo, d.page))
+        .with_context(|| format!("no {os} download of {} found ({repo}); download it from {} and use file…", d.name, d.page))
+}
+
+/// Does this Steam-Fan know where to download it (an emulator, for a system, of a line)?
+pub fn latest_known(d: &Def, os: &str, channel: Option<&str>) -> bool {
+    d.build(os).is_some_and(|b| match channel {
+        None => !b.repo.is_empty(),
+        Some(c) => b.preview.is_some_and(|(n, r)| n == c && !r.is_empty()),
+    })
+}
+
+/// The site's lookups from this internet connection are used up for now (GitHub: 60 an hour
+/// without a login).
+#[derive(Debug)]
+pub struct Limited {
+    pub host: String,
+    /// when it lets Steam-Fan ask again (seconds since 1970)
+    pub until: u64,
+}
+
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mins = self.until.saturating_sub(now()).div_ceil(60).max(1);
+        let what = if self.host == "api.github.com" { "GitHub's limit of 60 lookups an hour" } else { "the site's limit of lookups" };
+        write!(f, "{what} from this internet connection is used up: it lets Steam-Fan ask again in {mins} minute{}", if mins == 1 { "" } else { "s" })
+    }
+}
+
+impl std::error::Error for Limited {}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn lists_cache() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/release-lists.json")
+}
+
+/// One read-and-write of the kept lists at a time (lookups run side by side).
+static LISTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A project's releases (newest first), with only what Steam-Fan uses. The last answer is kept:
+/// when the site's limit of lookups is used up (GitHub: 60 an hour without a login), an answer
+/// from the last day stands in, so Get still works (the downloads themselves aren't limited).
+fn release_list(url: &str) -> Result<serde_json::Value> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Kept {
+        etag: String,
+        list: serde_json::Value,
+        #[serde(default)]
+        at: u64,
+    }
+    let path = lists_cache();
+    let read = || -> HashMap<String, Kept> { fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+    let kept = {
+        let _one = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        read().remove(url)
+    };
+    let mut req = ureq::get(url).set("User-Agent", "steam-fan").set("Accept", "application/vnd.github+json").timeout(std::time::Duration::from_secs(20));
+    if let Some(k) = kept.as_ref().filter(|k| !k.etag.is_empty()) {
+        req = req.set("If-None-Match", &k.etag);
+    }
+    let r = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(403 | 429, r)) if r.header("x-ratelimit-remaining") == Some("0") || r.header("retry-after").is_some() => {
+            let until = r
+                .header("x-ratelimit-reset")
+                .and_then(|v| v.parse().ok())
+                .or_else(|| r.header("retry-after").and_then(|v| v.parse::<u64>().ok()).map(|s| now() + s))
+                .unwrap_or(now() + 3600);
+            if let Some(k) = kept.filter(|k| now().saturating_sub(k.at) < CHECK_EVERY) {
+                return Ok(k.list);
+            }
+            let host = url.split("//").nth(1).unwrap_or(url).split('/').next().unwrap_or("").to_string();
+            return Err(Limited { host, until }.into());
+        }
+        Err(e) => return Err(crate::source::net_error(url, e)),
+    };
+    // unchanged since the kept answer (saves the download; GitHub still counts it)
+    if r.status() == 304 {
+        if let Some(k) = kept {
+            let list = k.list.clone();
+            keep_list(&path, url, Kept { at: now(), ..k });
+            return Ok(list);
+        }
+    }
+    let etag = r.header("ETag").unwrap_or("").to_string();
+    let full: serde_json::Value = r.into_json()?;
+    let pick = |v: &serde_json::Value, keys: &[&str]| serde_json::Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), v.get(*k)?.clone()))).collect());
+    let list = serde_json::Value::Array(
+        full.as_array()
+            .map(|rs| {
+                rs.iter()
+                    .map(|r| {
+                        let mut o = pick(r, &["tag_name", "published_at", "prerelease", "draft"]);
+                        let assets = r.get("assets").and_then(|a| a.as_array()).map(|a| a.iter().map(|a| pick(a, &["name", "browser_download_url", "size"])).collect()).unwrap_or_default();
+                        o["assets"] = serde_json::Value::Array(assets);
+                        o
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    keep_list(&path, url, Kept { etag, list: list.clone(), at: now() });
+    Ok(list)
+}
+
+fn keep_list(path: &Path, url: &str, k: impl serde::Serialize) {
+    let _one = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: HashMap<String, serde_json::Value> = fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    all.insert(url.to_string(), serde_json::to_value(k).unwrap_or_default());
+    let _ = fs::create_dir_all(path.parent().unwrap());
+    // whole or not at all: another Steam-Fan may be reading it
+    let tmp = path.with_extension(format!("json.{}", std::process::id()));
+    if fs::write(&tmp, serde_json::to_vec(&all).unwrap_or_default()).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+/// Download the newest release (or test build) to this PC. Returns the file and its version.
+pub fn download_latest(d: &Def, os: &str, channel: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<(PathBuf, String)> {
+    status(&format!("looking for the newest {} for {os}", d.name));
+    let r = latest(d, os, channel)?;
+    status(&format!("downloading {} {}", d.name, r.version));
+    // under the file's real name: the type decides how it's put on the shelf
+    let file = crate::source::fetch_program(&r.url, &r.file, d.page, cancel, cb)?;
+    Ok((file, r.version))
 }
 
 /// Put an emulator on the shelf from a downloaded file (an AppImage, or an archive) or a folder.
+/// Another emulator's file or folder, by its name (`pcsx2-v2.8.2….appimage` picked for PPSSPP).
+/// None: it's this emulator's, or the name doesn't say.
+pub fn someone_elses(d: &Def, name: &str) -> Option<&'static Def> {
+    let squash = |s: &str| s.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let n = squash(name);
+    let names = |e: &Def| n.contains(e.id) || n.contains(&squash(e.name));
+    if names(d) {
+        return None;
+    }
+    CATALOG.iter().find(|e| e.id != d.id && names(e))
+}
+
+fn not_someone_elses(d: &Def, name: &str) -> Result<()> {
+    match someone_elses(d, name) {
+        Some(e) => bail!("{name} is {}, not {}: pick {}'s file (from {})", e.name, d.name, d.name, d.page.replace("https://", "")),
+        None => Ok(()),
+    }
+}
+
 pub fn place(cfg: &Config, d: &Def, os: &str, source: &Path, version: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
-    let b = d.build(os).cloned().unwrap_or(Build { os: "linux", repo: "", want: &[], avoid: &[], program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[] });
+    not_someone_elses(d, &source.file_name().unwrap_or_default().to_string_lossy())?;
+    let b = d.build(os).cloned().unwrap_or(Build { os: "linux", repo: "", want: &[], avoid: &[], program: &["*.AppImage"], portable: Portable::AppImageHome, data: &[], preview: None });
     let dst = shelf_dir(cfg, d.id, os);
     let tmp = dst.with_file_name(format!(".{os}.new"));
     let _ = fs::remove_dir_all(&tmp);
@@ -455,8 +788,19 @@ pub fn place(cfg: &Config, d: &Def, os: &str, source: &Path, version: &str, canc
         let _ = fs::remove_dir_all(&tmp);
         bail!("{} isn't in it (looked for {})", d.name, b.program.join(", "));
     };
+    // a folder or archive with a name that doesn't say: the program inside does
+    if let Err(e) = not_someone_elses(d, &program.file_name().unwrap_or_default().to_string_lossy()) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
     make_portable(&program, &b)?;
-    fs::write(tmp.join(VERSION_FILE), version)?;
+    let version = match version {
+        BY_HAND => version_in_name(&program.file_name().unwrap_or_default().to_string_lossy())
+            .or_else(|| version_in_name(&source.file_name().unwrap_or_default().to_string_lossy()))
+            .unwrap_or_else(|| BY_HAND.into()),
+        v => v.to_string(),
+    };
+    fs::write(tmp.join(VERSION_FILE), &version)?;
     // swap: the old one goes only when the new one is complete
     let old = dst.with_file_name(format!(".{os}.old"));
     let _ = fs::remove_dir_all(&old);
@@ -468,21 +812,144 @@ pub fn place(cfg: &Config, d: &Def, os: &str, source: &Path, version: &str, canc
     Ok(dst)
 }
 
-/// Download the newest release of an emulator for a system onto the shelf.
-pub fn get(cfg: &Config, d: &Def, os: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
-    status(&format!("looking for the newest {} for {os}", d.name));
-    let (name, url, _size, tag) = latest(d, os)?;
-    status(&format!("downloading {name}"));
-    let file = crate::source::fetch(&url, cancel, cb)?;
-    // keep the file's real name: the type decides how it's put on the shelf
-    let named = file.with_file_name(&name);
-    fs::rename(&file, &named)?;
+/// Download the newest release of an emulator for a system onto the shelf (`channel`: its test builds).
+pub fn get(cfg: &Config, d: &Def, os: &str, channel: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let (named, version) = download_latest(d, os, channel, cancel, status, cb)?;
     status(&format!("putting {} on the shelf", d.name));
-    let r = place(cfg, d, os, &named, &tag, cancel, cb);
+    let r = place(cfg, d, os, &named, &version, cancel, cb);
     let _ = fs::remove_file(&named);
     crate::source::downloads_dir_clean();
     r?;
-    Ok(format!("{} {tag} for {os} is on the shelf", d.name))
+    Ok(format!("{} {version} for {os} is on the shelf", d.name))
+}
+
+// ---------------------------------------------------------------- newer releases
+
+/// What's newest for an emulator on the shelf.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Newest {
+    pub id: String,
+    pub os: String,
+    /// the version on the shelf
+    pub have: String,
+    /// the newest of the same line (releases, or the test builds the shelf has); empty: unknown
+    pub newest: String,
+    /// None: can't tell (the shelf's has no version)
+    pub newer: Option<bool>,
+    /// why it couldn't be looked up (only when nothing is known)
+    pub error: String,
+    /// the site's limit of lookups is used up: it's asked again at this time (seconds since 1970)
+    #[serde(default)]
+    pub retry_at: u64,
+    #[serde(default)]
+    pub limited: bool,
+}
+
+/// Looked up at most this often: releases come every few weeks.
+const CHECK_EVERY: u64 = 86400;
+
+fn newest_cache() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| crate::config::home().join(".cache")).join("steam-fan/emulator-releases.json")
+}
+
+/// The newest release of each emulator on the shelf, of the same line as the shelf's (a canary
+/// build is compared with canary builds). Asked at most once a day, `again`: now.
+pub fn newest(on: &[OnShelf], again: bool) -> Vec<Newest> {
+    #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+    struct Seen {
+        at: u64,
+        version: String,
+        error: String,
+        /// the newest release's file size
+        #[serde(default)]
+        size: u64,
+        /// not before this: the site's limit is used up
+        #[serde(default)]
+        retry: u64,
+        #[serde(default)]
+        limited: bool,
+    }
+    let path = newest_cache();
+    let mut cache: HashMap<String, Seen> = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let now = now();
+    // (key, emulator, system, line) of the ones that have somewhere to look
+    let wanted: Vec<(String, &'static Def, String, Option<&'static str>)> = on
+        .iter()
+        .filter_map(|s| {
+            let d = def(&s.id)?;
+            let b = d.build(&s.os)?;
+            let channel = channel_of(&s.version);
+            let repo = match channel {
+                None => b.repo,
+                Some(c) => b.preview.filter(|(n, _)| *n == c).map_or("", |(_, r)| r),
+            };
+            (!repo.is_empty()).then(|| (format!("{}:{}:{}", s.id, s.os, channel.unwrap_or("")), d, s.os.clone(), channel))
+        })
+        .collect();
+    let stale = |k: &str| match cache.get(k) {
+        // the site said when it answers again: asking sooner only gets a no
+        Some(c) if now < c.retry => false,
+        _ if again => true,
+        None => true,
+        // a lookup that failed is tried again within the hour
+        Some(c) => now.saturating_sub(c.at) >= if c.error.is_empty() { CHECK_EVERY } else { 3600 },
+    };
+    let todo: Vec<_> = wanted.iter().filter(|(k, ..)| stale(k)).collect();
+    // each site at the same time: a site that doesn't answer doesn't hold up the others
+    let found: Vec<(String, Seen)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = todo
+            .iter()
+            .map(|(k, d, os, ch)| {
+                let before = cache.get(k.as_str()).cloned().unwrap_or_default();
+                sc.spawn(move || {
+                    let seen = match latest(d, os, *ch) {
+                        Ok(r) => Seen { at: now, version: r.version, size: r.size, ..Default::default() },
+                        // what was found before still counts
+                        Err(e) => {
+                            let lim = e.downcast_ref::<Limited>();
+                            Seen { at: now, error: format!("{e:#}"), retry: lim.map_or(0, |l| l.until), limited: lim.is_some(), ..before }
+                        }
+                    };
+                    (k.clone(), seen)
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let changed = !found.is_empty();
+    cache.extend(found);
+    if changed {
+        let _ = fs::create_dir_all(path.parent().unwrap());
+        let _ = fs::write(&path, serde_json::to_vec(&cache).unwrap_or_default());
+    }
+    on.iter()
+        .filter_map(|s| {
+            let channel = channel_of(&s.version);
+            let c = cache.get(&format!("{}:{}:{}", s.id, s.os, channel.unwrap_or("")))?;
+            if !wanted.iter().any(|(k, ..)| k == &format!("{}:{}:{}", s.id, s.os, channel.unwrap_or(""))) {
+                return None;
+            }
+            // added without a version in its name, but the very file of the newest release
+            let same_file = s.version == BY_HAND && c.size > 0 && s.size >= c.size && s.size - c.size < 1 << 20;
+            let known = !c.version.is_empty();
+            Some(Newest {
+                id: s.id.clone(),
+                os: s.os.clone(),
+                have: if same_file { c.version.clone() } else { s.version.clone() },
+                newest: c.version.clone(),
+                newer: if !known {
+                    None
+                } else if same_file {
+                    Some(false)
+                } else {
+                    is_newer(&c.version, &s.version)
+                },
+                error: if known { String::new() } else { c.error.clone() },
+                retry_at: c.retry,
+                limited: !known && c.limited,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- playing
@@ -502,17 +969,24 @@ pub fn prepare(cfg: &Config, d: &Def, cancel: &Cancel, status: &mut dyn FnMut(&s
     if let Some(b) = d.build(os) {
         // from the shelf (or the server)
         if cfg.shelf_online() {
+            // what the shelf has at the top of the emulator's folder
+            let mut shelf_top: Option<HashSet<String>> = None;
             if cfg.server_mode() {
                 if crate::remote::emulator_present(cfg, &remote_id(d.id, os)).unwrap_or(false) {
                     status(&format!("getting {} from the server", d.name));
-                    crate::remote::download_tree(cfg, &remote_id(d.id, os), &local, cancel, cb)?;
+                    let files = crate::remote::download_tree(cfg, &remote_id(d.id, os), &local, cancel, cb)?;
+                    shelf_top = Some(files.iter().filter_map(|f| f.split('/').next()).map(str::to_string).collect());
                 }
             } else {
                 let src = shelf_dir(cfg, d.id, os);
                 if src.is_dir() {
                     status(&format!("getting {} from the shelf", d.name));
                     transfer::copy_newer(&src, &local, &|_| false)?;
+                    shelf_top = Some(fs::read_dir(&src)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect());
                 }
+            }
+            if let Some(top) = shelf_top {
+                drop_replaced(&local, b, &top)?;
             }
         }
         if let Some(program) = find_program(&local, b) {
@@ -534,6 +1008,44 @@ pub fn prepare(cfg: &Config, d: &Def, cancel: &Cancel, status: &mut dyn FnMut(&s
         return Ok(Ready { command, data });
     }
     bail!("{} isn't on the shelf or on this PC: Settings → Emulators → Get {} (or install it)", d.name, d.name)
+}
+
+/// After an update came from the shelf: a program the shelf doesn't have any more (the new one
+/// came with a new file name) goes from this PC, and its data (settings, saves, keys) moves to
+/// the new one's, the newer file winning where both have one.
+fn drop_replaced(local: &Path, b: &Build, shelf_top: &HashSet<String>) -> Result<()> {
+    let top_of = |p: &Path| p.strip_prefix(local).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let (old, current): (Vec<PathBuf>, Vec<PathBuf>) = programs_in(local, b).into_iter().partition(|p| top_of(p).map_or(false, |t| !shelf_top.contains(&t)));
+    // nothing from the shelf: leave everything as it is
+    let Some(new) = current.first() else { return Ok(()) };
+    for p in &old {
+        for ((from, _), (to, _)) in data_dirs(p, b).into_iter().zip(data_dirs(new, b)) {
+            if from == to || !from.exists() {
+                continue;
+            }
+            if !to.exists() {
+                fs::rename(&from, &to)?;
+            } else if from.is_dir() {
+                transfer::copy_newer(&from, &to, &|_| false)?;
+                fs::remove_dir_all(&from)?;
+            } else {
+                if transfer::secs(&fs::metadata(&from)?) > transfer::secs(&fs::metadata(&to)?) {
+                    fs::copy(&from, &to)?;
+                }
+                fs::remove_file(&from)?;
+            }
+        }
+        // the old program, or the folder it came in
+        if let Some(t) = top_of(p) {
+            let t = local.join(t);
+            if t.is_dir() {
+                fs::remove_dir_all(&t)?;
+            } else {
+                let _ = fs::remove_file(&t);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn which(cmd: &str) -> bool {
@@ -607,6 +1119,7 @@ mod tests {
             }
         }
         assert_eq!(for_system("WiiU").unwrap().id, "cemu");
+        assert!(def("dolphin").unwrap().build("linux").is_some(), "a Dolphin AppImage can be kept on the shelf");
         assert_eq!(parse_remote_id("emu:cemu:linux"), Some(("cemu", "linux")));
         assert_eq!(parse_remote_id("emu:nope:linux"), None);
         assert_eq!(parse_remote_id("emu:cemu:../x"), None);
@@ -641,5 +1154,211 @@ mod tests {
             let cmd = command(d, &ready, Path::new("/games/x.wua"));
             assert_eq!(&cmd[1..], &["-f", "-g", "/games/x.wua"]);
         }
+    }
+
+    /// Where each download is now (run with `cargo test -- --ignored`: it asks the sites).
+    #[test]
+    #[ignore]
+    fn the_downloads_are_where_steam_fan_looks() {
+        for (id, os, ch) in [("cemu", "linux", None), ("dolphin", "linux", None), ("ryujinx", "linux", None), ("ryujinx", "linux", Some("canary")), ("ryujinx", "windows", None), ("duckstation", "linux", None), ("duckstation", "windows", None), ("pcsx2", "linux", None), ("rpcs3", "linux", None), ("ppsspp", "linux", None), ("ppsspp", "windows", None), ("mgba", "linux", None), ("melonds", "linux", None), ("azahar", "linux", None)] {
+            let r = latest(def(id).unwrap(), os, ch).unwrap_or_else(|e| panic!("{id} {os} {ch:?}: {e:#}"));
+            println!("{id} {os} {ch:?}: {} {} ({} MB)", r.version, r.file, r.size >> 20);
+            assert!(r.size > 1 << 20 && r.url.starts_with("https://"), "{r:?}");
+            assert!(!r.file.contains("arm") && !r.file.contains("zsync") && !r.file.to_lowercase().contains("sse2"), "{r:?}");
+            assert!(r.version.chars().any(|c| c.is_ascii_digit()), "a version to compare: {r:?}");
+            assert!(someone_elses(def(id).unwrap(), &r.file).is_none(), "its own emulator's: {r:?}");
+        }
+    }
+
+    /// Several at once, as when Get is pressed for one emulator after another, and Ryujinx's site,
+    /// which shows browsers a "not a bot" page (run with `cargo test -- --ignored`: it downloads).
+    #[test]
+    #[ignore]
+    fn downloads_at_the_same_time_each_arrive() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path());
+        let got: Vec<(PathBuf, String)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = [("ryujinx", Some("canary")), ("duckstation", None), ("mgba", None)]
+                .into_iter()
+                .map(|(id, ch)| sc.spawn(move || {
+                    let r = download_latest(def(id).unwrap(), "linux", ch, &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap_or_else(|e| panic!("{id}: {e:#}"));
+                    // still there when all are done: nobody emptied another's folder
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    assert!(r.0.is_file(), "{id}: {} is gone", r.0.display());
+                    let head = fs::read(&r.0).unwrap()[..4].to_vec();
+                    assert_eq!(head, b"\x7fELF", "{id}: an AppImage, not a web page");
+                    crate::source::downloads_dir_clean();
+                    assert!(!r.0.exists(), "{id}: its own download is cleared");
+                    r
+                }))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (f, v) in &got {
+            println!("{v}: {}", f.file_name().unwrap().to_string_lossy());
+        }
+        std::env::remove_var("XDG_CACHE_HOME");
+    }
+
+    /// GitHub's limit used up: the answer from the last day stands in; an older one doesn't.
+    #[test]
+    fn a_used_up_limit_falls_back_to_the_last_answer() {
+        use std::io::{BufRead, BufReader, Write};
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/repos/a/b/releases", l.local_addr().unwrap());
+        let reset = now() + 600;
+        std::thread::spawn(move || {
+            let list = r#"[{"tag_name":"v2.6","prerelease":false,"draft":false,"body":"long notes","assets":[{"name":"Cemu-2.6-x86_64.AppImage","browser_download_url":"https://x/c","size":5,"uploader":{}}]}]"#;
+            for (i, s) in l.incoming().enumerate() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let answer = if i == 0 {
+                    format!("HTTP/1.1 200 OK\r\nETag: \"e1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list}", list.len())
+                } else {
+                    format!("HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset}\r\nContent-Length: 2\r\n\r\n{{}}")
+                };
+                s.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let first = release_list(&url).unwrap();
+        assert_eq!(first[0]["tag_name"], "v2.6");
+        assert!(first[0].get("body").is_none() && first[0]["assets"][0].get("uploader").is_none(), "only what's used is kept");
+        assert_eq!(release_list(&url).unwrap(), first, "used up: today's answer stands in");
+        // a day later
+        let path = lists_cache();
+        let mut kept: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        kept[&url]["at"] = serde_json::json!(now() - CHECK_EVERY - 1);
+        fs::write(&path, kept.to_string()).unwrap();
+        let e = release_list(&url).unwrap_err();
+        let lim = e.downcast_ref::<Limited>().expect("says the limit is used up");
+        assert_eq!(lim.until, reset);
+        assert!(e.to_string().contains("in 10 minutes"), "{e}");
+        std::env::remove_var("XDG_CACHE_HOME");
+    }
+
+    #[test]
+    fn another_emulators_file_is_refused() {
+        let ppsspp = def("ppsspp").unwrap();
+        assert_eq!(someone_elses(ppsspp, "pcsx2-v2.8.2-linux-appimage-x64-Qt.appimage").map(|e| e.id), Some("pcsx2"));
+        assert!(someone_elses(ppsspp, "PPSSPP-v2.0.1-anylinux-x86_64.AppImage").is_none());
+        assert!(someone_elses(ppsspp, "psp-emulator.AppImage").is_none(), "a name that doesn't say");
+        assert!(someone_elses(def("melonds").unwrap(), "melonDS-1.1-appimage-x86_64.zip").is_none());
+        assert!(someone_elses(def("dolphin").unwrap(), "Dolphin_Emulator-2609b-anylinux-x86_64.AppImage").is_none());
+        assert!(someone_elses(def("duckstation").unwrap(), "DuckStation-x64.AppImage").is_none());
+        // the downloads Steam-Fan gets, and the programs in them, are their own emulator's
+        for (id, f) in [
+            ("cemu", "Cemu-2.6-x86_64.AppImage"),
+            ("cemu", "Cemu.exe"),
+            ("dolphin", "Dolphin_Emulator-2609b-anylinux-x86_64.AppImage"),
+            ("ryujinx", "ryujinx-canary-1.4.17-x64.AppImage"),
+            ("ryujinx", "ryujinx-1.4.0-win_x64.zip"),
+            ("duckstation", "duckstation-windows-x64-release.zip"),
+            ("duckstation", "duckstation-qt-x64-ReleaseLTCG.exe"),
+            ("pcsx2", "pcsx2-v2.9.248-linux-appimage-x64-Qt.AppImage"),
+            ("rpcs3", "rpcs3-v0.0.18-12817-fff0c96b_linux64.AppImage"),
+            ("mgba", "mGBA-0.10.5-appimage-x64.appimage"),
+            ("melonds", "melonDS-1.1-appimage-x86_64.zip"),
+            ("azahar", "azahar.AppImage"),
+            ("ppsspp", "PPSSPP-v2.0.1-Windows-x64.zip"),
+            ("ppsspp", "PPSSPPWindows64.exe"),
+        ] {
+            assert!(someone_elses(def(id).unwrap(), f).is_none(), "{id}: {f}");
+        }
+        let cfg = Config::default();
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("pcsx2-v2.8.2-linux-appimage-x64-Qt.appimage");
+        fs::write(&f, "x").unwrap();
+        let e = place(&cfg, ppsspp, "linux", &f, BY_HAND, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("is PCSX2, not PPSSPP"), "{e}");
+    }
+
+    #[test]
+    fn versions_from_names_and_tags() {
+        assert_eq!(version_in_name("Cemu-2.6-x86_64.AppImage").as_deref(), Some("2.6"));
+        assert_eq!(version_in_name("ryujinx-canary-1.4.14-x64.appimage").as_deref(), Some("canary 1.4.14"));
+        assert_eq!(version_in_name("dolphin-2609b-x64.appimage").as_deref(), Some("2609b"));
+        assert_eq!(version_in_name("Dolphin_Emulator-2609b-anylinux-x86_64.AppImage").as_deref(), Some("2609b"));
+        assert_eq!(version_in_name("ryujinx-1.4.0-win_x64.zip").as_deref(), Some("1.4.0"));
+        assert_eq!(version_in_name("pcsx2-v2.2.0-linux-appimage-x64-Qt.AppImage").as_deref(), Some("2.2.0"));
+        assert_eq!(version_in_name("Ryujinx.AppImage"), None);
+        assert_eq!(version_in_name("rpcs3-v0.0.18-12817-fff0c96b_linux64.AppImage").as_deref(), Some("0.0.18-12817"), "with its build number");
+        assert_eq!(is_newer("0.0.18-12900", "0.0.18-12817"), Some(true));
+        assert_eq!(is_newer("2026-12-18", "2026-12-18"), Some(false), "a rolling release by its date");
+        assert_eq!(clean_tag("v2.6"), "2.6");
+        assert_eq!(clean_tag("2609b@2026-12-02_1796196889"), "2609b", "the same release packed again");
+        assert_eq!(channel_of("canary 1.4.14"), Some("canary"));
+        assert_eq!(channel_of("1.4.0"), None);
+        assert_eq!(channel_of(BY_HAND), None);
+        assert_eq!(is_newer("canary 1.4.17", "canary 1.4.14"), Some(true));
+        assert_eq!(is_newer("2.6", "v2.6"), Some(false));
+        assert_eq!(is_newer("2609b", "2609b"), Some(false));
+        assert_eq!(is_newer("2609b", "2609"), Some(true));
+        assert_eq!(is_newer("2612", "2609b"), Some(true));
+        assert_eq!(is_newer("1.4.0", "1.3.3"), Some(true));
+        assert_eq!(is_newer("1.3.3", "1.4.0"), Some(false));
+        assert_eq!(is_newer("2.6.1", "2.6"), Some(true));
+        assert_eq!(is_newer("2.6", BY_HAND), None, "no version to compare");
+        assert_eq!(releases_url("cemu-project/Cemu"), "https://api.github.com/repos/cemu-project/Cemu/releases?per_page=10");
+        assert_eq!(releases_url("git.ryujinx.app/ryubing/canary"), "https://git.ryujinx.app/api/v1/repos/ryubing/canary/releases?limit=10");
+    }
+
+    #[test]
+    fn an_update_replaces_the_old_program_and_keeps_its_data() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let cfg = Config { shelf: t.path().join("shelf").to_string_lossy().into(), rom_local: t.path().join("pc").to_string_lossy().into(), ..Default::default() };
+        fs::create_dir_all(cfg.shelf().join("roms")).unwrap();
+        let d = def("ryujinx").unwrap();
+        // added by hand: the version comes from the name
+        let dl = t.path().join("dl");
+        fs::create_dir_all(&dl).unwrap();
+        let old = dl.join("ryujinx-canary-1.4.14-x64.appimage");
+        fs::write(&old, b"#!/bin/sh\n").unwrap();
+        place(&cfg, d, "linux", &old, BY_HAND, &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(on_shelf(&cfg)[0].version, "canary 1.4.14");
+        if this_os() != "linux" {
+            return;
+        }
+        // played once: its keys and settings in its home folder on this PC
+        let ready = prepare(&cfg, d, &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
+        let home = &ready.data[0].0;
+        fs::create_dir_all(home.join(".config/Ryujinx/system")).unwrap();
+        fs::write(home.join(".config/Ryujinx/system/prod.keys"), b"keys").unwrap();
+        // an update with another file name replaces it on the shelf
+        let new = dl.join("ryujinx-canary-1.4.17-x64.AppImage");
+        fs::write(&new, b"#!/bin/sh\n").unwrap();
+        place(&cfg, d, "linux", &new, "canary 1.4.17", &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(on_shelf(&cfg)[0].version, "canary 1.4.17");
+        let ready = prepare(&cfg, d, &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(ready.command[0].ends_with("ryujinx-canary-1.4.17-x64.AppImage"), "{:?}", ready.command);
+        let local = local_dir(&cfg, "ryujinx");
+        assert!(!local.join("ryujinx-canary-1.4.14-x64.appimage").exists(), "the old one is gone");
+        assert!(!local.join("ryujinx-canary-1.4.14-x64.appimage.home").exists());
+        assert_eq!(fs::read(ready.data[0].0.join(".config/Ryujinx/system/prod.keys")).unwrap(), b"keys", "its keys moved along");
+    }
+
+    #[test]
+    fn an_appimage_keeps_its_things_in_its_home_folder() {
+        let t = tempfile::tempdir().unwrap();
+        // Ryujinx's builds say "a portable folder", which an AppImage never sees
+        let b = def("ryujinx").unwrap().build("linux").unwrap();
+        let app = t.path().join("ryujinx-canary-1.4.14-x64.appimage");
+        fs::write(&app, b"").unwrap();
+        make_portable(&app, b).unwrap();
+        let home = t.path().join("ryujinx-canary-1.4.14-x64.appimage.home");
+        assert!(home.is_dir());
+        assert_eq!(data_dirs(&app, b), vec![(home, String::new())]);
+        // the program unpacked from an archive: its portable folder
+        let exe = t.path().join("Ryujinx");
+        fs::write(&exe, b"").unwrap();
+        assert_eq!(data_dirs(&exe, b), vec![(t.path().join("portable"), String::new())]);
     }
 }

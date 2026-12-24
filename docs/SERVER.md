@@ -27,7 +27,7 @@ mounted share until step 2 switches it to the server. Both can run at the same t
 **One command, on the PC:**
 
 ```sh
-cd ~/Projects/Steam-Fan && docker/deploy-nas.sh zain@10.0.0.36
+cd ~/Projects/Steam-Fan && docker/deploy-nas.sh zain@192.168.1.41
 ```
 
 It asks for your NAS password (SSH, then sudo) and:
@@ -45,6 +45,21 @@ Run it again to update the server. **Or, faster:** GitHub Actions builds the ima
 ```sh
 sudo sh /volume1/docker/steam-fan-src/docker/nas-up.sh pull
 ```
+
+### Updating it from the app
+
+Once the server runs a version that can update itself (from Dec 2026 on), **Settings >
+Steam-Fan-Server > Update server** (or `steam-fan server update`) updates it in seconds, with
+no SSH and no image build. The PC sends its own server program (`~/.local/bin/steam-fan-server`,
+a static build that `./install.sh` makes with zig, or `scripts/build-server.sh`). The server then:
+
+- waits until no PC is copying files and no download or scan is running, or says why it can't yet;
+- checks that the program runs here and says what it is (`steam-fan-server build-info`);
+- keeps it in `<data>/bin/` and starts it in place of its own (same container, same address);
+- goes back to the old one by itself if the new one doesn't stay up for 30 seconds.
+
+A newer image (from `deploy-nas.sh` or `nas-up.sh pull`) wins over an older program sent earlier.
+Settings shows whether the server runs the same code as the PC, older or newer.
 
 Before the first run:
 
@@ -67,9 +82,9 @@ Every request needs a token; each PC gets its own.
 sudo docker exec steam-fan-server steam-fan-server pair      # prints a 6-digit code, valid 10 minutes
 ```
 
-In the app: **Settings → Steam-Fan-Server**, type the address (`http://10.0.0.36:8484`) and the code, press **Pair**.
+In the app: **Settings → Steam-Fan-Server**, type the address (`http://192.168.1.41:8484`) and the code, press **Pair**.
 Add the Tailscale address too (**Add without pairing**: the same token works). Addresses are tried in order.
-From the command line: `steam-fan server pair http://10.0.0.36:8484 123456`. By hand:
+From the command line: `steam-fan server pair http://192.168.1.41:8484 123456`. By hand:
 
 ```sh
 curl -X POST http://zainnas-1.snowy-rigel.ts.net:8484/api/pair \
@@ -85,8 +100,8 @@ When nothing is paired yet, the log shows a code at start (`sudo docker logs ste
 | From | Address |
 |---|---|
 | anywhere (Tailscale) | `http://zainnas-1.snowy-rigel.ts.net:8484`: Tailscale already encrypts it |
-| home network (fallback) | `http://10.0.0.36:8484` |
-| HTTPS (optional) | `sudo tailscale serve --bg --https=8443 http://127.0.0.1:8484` on the NAS, then `https://zainnas-1.snowy-rigel.ts.net:8443` (needs HTTPS certificates turned on for your tailnet) |
+| home network (fallback) | `http://192.168.1.41:8484` |
+| HTTPS (optional) | `sudo tailscale serve --bg --https=8485 http://127.0.0.1:8484` on the NAS, then `https://zainnas-1.snowy-rigel.ts.net:8485` (needs HTTPS certificates turned on for your tailnet; not 8443, Vaultwarden uses that) |
 
 Nothing is opened on the router. The NAS firewall can limit port 8484 to the home
 network and Tailscale (100.64.0.0/10).
@@ -116,8 +131,9 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 
 | | | |
 |---|---|---|
-| `GET` | `/health` | no token: name, version, shelf found, number of games |
+| `GET` | `/health` | no token: name, version, shelf found, number of games, what it can do (`features`), which code it runs (`stamp`, `built`) |
 | `POST` | `/pair` | no token: `{code, device}` → `{token}` |
+| `POST` | `/server-update` | body: a `steam-fan-server` program → starts it in place of the running one (409 while a PC copies files or work runs) |
 | `GET` | `/library` | one entry per game, with its pictures, link and update state; a game kept in several versions lists them (`versions`, newest first) and is shown as the one Play uses |
 | `POST` | `/set-version` | `{id, version}`: the version Play uses, for every PC (`""`: the newest) |
 | `POST` | `/set-newest` | `{id, version}`: mark a version as the newest (`""`: worked out from names and dates) |

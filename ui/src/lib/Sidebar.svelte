@@ -1,6 +1,16 @@
 <script>
   import Icon from "./Icon.svelte";
-  let { games, view, page, status, shelf, onview, onsettings, onadd } = $props();
+  let { games, view, page, status, shelf, onview, onsettings, onadd, oncheck } = $props();
+  // "Check now": the shelf is asked right away instead of at its next time
+  let checking = $state(false);
+  async function check() {
+    checking = true;
+    try {
+      await oncheck();
+    } finally {
+      checking = false;
+    }
+  }
 
   const count = (f) => games.filter(f).length;
   const items = $derived([
@@ -41,10 +51,17 @@
   </nav>
 
   <div class="foot">
-    <div class="state" title="Shelf {status.shelf_online ? 'online' : 'offline'}: {status.via ?? shelf}">
+    <div class="state" title="Shelf {status.shelf_online ? 'online' : 'offline'}: {status.via ?? shelf}.{status.shelf_online ? '' : ' Steam-Fan looks again now and then (less often the longer it is away); changes made meanwhile are kept on this PC and sent when it is back.'}">
       <span class="dot" class:good={status.shelf_online} class:bad={!status.shelf_online}></span>
       <span>Shelf {status.shelf_online ? "online" : "offline"}</span>
+      {#if !status.shelf_online}<button class="check" disabled={checking} onclick={check} title="Look for the shelf now">{checking ? "Looking…" : "Check now"}</button>{/if}
     </div>
+    {#if status.pending}
+      <div class="state" title="Changed on this PC while the shelf was away (text, pictures, screenshots, the version Play uses). They go to the shelf when it's back.">
+        <span class="dot warn"></span>
+        <span>{status.pending} change{status.pending === 1 ? "" : "s"} wait for the shelf</span>
+      </div>
+    {/if}
     <div class="state" title="Steam {status.steam_running ? 'running' : 'closed'}">
       <span class="dot" class:blue={status.steam_running}></span>
       <span>Steam {status.steam_running ? "running" : "closed"}</span>
@@ -73,10 +90,14 @@
   .sep { height: 1px; background: var(--line); margin: 8px 6px; }
   .foot { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 12px; }
   .state { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); padding: 2px 10px; }
+  .check { margin-left: auto; padding: 1px 8px; border: 1px solid var(--line); border-radius: 99px; background: transparent; color: var(--muted); font-size: 11.5px; cursor: pointer; }
+  .check:hover:not(:disabled) { color: var(--text); background: var(--panel); }
+  .check:disabled { opacity: .7; cursor: default; }
   :global(html.side-right) aside { border-right: 0; border-left: 1px solid var(--line); }
   :global(html.side-right) .item.on { box-shadow: inset -2px 0 0 var(--accent); }
   /* icons only */
   :global(html.side-icons) aside { padding: 18px 8px 14px; align-items: stretch; }
+  :global(html.side-icons) .check { display: none; }
   :global(html.side-icons) .brand > div, :global(html.side-icons) .label, :global(html.side-icons) .n, :global(html.side-icons) .state span:not(.dot) { display: none; }
   :global(html.side-icons) .brand { justify-content: center; padding: 2px 0 6px; }
   :global(html.side-icons) .brand img { width: 34px; height: 34px; }

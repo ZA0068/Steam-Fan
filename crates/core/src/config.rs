@@ -153,9 +153,26 @@ impl Config {
     pub fn load() -> Result<Config> {
         let p = Self::path();
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("{} has a mistake", p.display())),
+            Ok(s) => {
+                let mut c: Config = toml::from_str(&s).with_context(|| format!("{} has a mistake", p.display()))?;
+                c.known_emulators();
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", p.display())),
+        }
+    }
+
+    /// Settings from before Steam-Fan knew emulators: a system still set to the command it was
+    /// given then (`dolphin-emu`, `cemu`, `ryujinx`) uses the emulator Steam-Fan knows instead,
+    /// kept on the shelf (that command is still used when the shelf has none and it's installed).
+    fn known_emulators(&mut self) {
+        let old = default_emulators();
+        for e in self.emulators.iter_mut().filter(|e| e.uses.is_empty()) {
+            let was_default = old.iter().any(|o| o.system.eq_ignore_ascii_case(&e.system) && o.command == e.command);
+            if let (true, Some(d)) = (was_default, crate::emulators::for_system(&e.system)) {
+                e.uses = d.id.to_string();
+            }
         }
     }
 
@@ -202,6 +219,17 @@ impl Config {
         crate::remote::active(self).is_some() || !shelf_online(&self.shelf())
     }
 
+    /// Ask now whether the shelf is there (Update library, "Check now"), instead of using what
+    /// was found out a while ago; waits a few seconds at most.
+    pub fn recheck_shelf(&self) -> bool {
+        if !self.servers.is_empty() {
+            crate::remote::recheck(self);
+        }
+        let shelf = self.shelf();
+        crate::reach::recheck(&folder_key(&shelf), std::time::Duration::from_secs(3), move || folder_answers(&shelf).then(String::new));
+        self.shelf_online()
+    }
+
     /// How the shelf is reached right now, in words.
     pub fn shelf_via(&self) -> String {
         if self.servers.is_empty() {
@@ -225,7 +253,19 @@ impl Config {
     }
 }
 
+/// Is the shelf folder there (mounted, with something in it)? Remembered for a while, and asked
+/// again in the background (see `reach`): a NAS that is off makes a look at its mount hang.
 pub fn shelf_online(shelf: &Path) -> bool {
+    let p = shelf.to_path_buf();
+    crate::reach::ask(&folder_key(shelf), std::time::Duration::from_secs(2), move || folder_answers(&p).then(String::new)).is_some()
+}
+
+fn folder_key(shelf: &Path) -> String {
+    format!("folder:{}", shelf.display())
+}
+
+/// Is there something in this folder, looked at now (a mount of a NAS that is off makes this wait).
+pub fn folder_answers(shelf: &Path) -> bool {
     std::fs::read_dir(shelf).map(|mut d| d.next().is_some()).unwrap_or(false)
 }
 
@@ -251,6 +291,30 @@ mod tests {
         assert!(c.shelf_via().contains("isn't answering"), "{}", c.shelf_via());
         crate::remote::forget();
     }
+    #[test]
+    fn old_emulator_settings_use_the_known_emulators() {
+        let mut c: Config = toml::from_str(
+            r#"
+[[emulators]]
+system = "wii"
+uses = ""
+command = ["dolphin-emu", "-b", "-e", "{rom}"]
+[[emulators]]
+system = "Switch"
+uses = ""
+command = ["ryujinx", "{rom}"]
+[[emulators]]
+system = "wiiu"
+uses = ""
+command = ["/opt/my-cemu", "-g", "{rom}"]
+"#,
+        )
+        .unwrap();
+        c.known_emulators();
+        let uses: Vec<&str> = c.emulators.iter().map(|e| e.uses.as_str()).collect();
+        assert_eq!(uses, ["dolphin", "ryujinx", ""], "a command of one's own stays");
+    }
+
     #[test]
     fn defaults_round_trip() {
         let c = Config::default();

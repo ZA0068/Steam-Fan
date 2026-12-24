@@ -10,12 +10,14 @@
 //! steam-fan-server pair       print a 6-digit code to pair a PC (valid 10 minutes)
 //! steam-fan-server devices    list paired PCs
 //! steam-fan-server revoke N   unpair the PC named N
+//! steam-fan-server build-info  what this program is (JSON: version, code stamp, build time)
 //! ```
 //!
 //! Settings come from environment variables (see `docker/compose.yaml`).
 
 mod auth;
 mod jobs;
+mod selfupdate;
 mod updates;
 
 use anyhow::{bail, Context, Result};
@@ -34,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steam_fan_core::artwork::{self, Art, Info};
-use steam_fan_core::{emulators, import, integrity, launch, library, source, Config, Db, Game, Kind};
+use steam_fan_core::{emulators, import, integrity, launch, library, source, trash, Config, Db, Game, Kind};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -201,14 +203,25 @@ struct Health {
     shelf_online: bool,
     games: usize,
     auto_update: bool,
+    /// What this server can do that an older one can't (PCs ask before relying on it).
+    features: &'static [&'static str],
+    /// The code it's built from, and when (PCs compare it with the server program they carry).
+    stamp: &'static str,
+    built: u64,
 }
+
+/// `own-shots`: a version's own screenshots (`own=1` on /screenshot and /art?shot=).
+/// `self-update`: takes a newer server program from a PC (`POST /api/server-update`).
+/// What this server can do, for PCs to ask before they ask for it. `emulator-sources`: it knows
+/// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds.
+const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash"];
 
 async fn health(State(app): State<App>) -> Res<Json<Health>> {
     let cfg = app.cfg.clone();
     let auto = std::env::var("SF_AUTO_UPDATE").map_or(false, |v| v.eq_ignore_ascii_case("replace"));
     blocking(move || {
         let games = Db::open_default().and_then(|db| db.games()).map(|g| library::titles(g).len()).unwrap_or(0);
-        Ok(Json(Health { name: "Steam-Fan-Server", version: VERSION, shelf: cfg.shelf.clone(), shelf_online: cfg.shelf_online(), games, auto_update: auto }))
+        Ok(Json(Health { name: "Steam-Fan-Server", version: VERSION, shelf: cfg.shelf.clone(), shelf_online: cfg.shelf_online(), games, auto_update: auto, features: FEATURES, stamp: selfupdate::STAMP, built: selfupdate::built() }))
     })
     .await
 }
@@ -477,6 +490,18 @@ async fn art_get(State(app): State<App>, Query(q): Query<ArtQ>, req: Request) ->
     let cfg = app.cfg.clone();
     let p = blocking(move || {
         let g = find(&cfg, &q.id)?;
+        if is_own(&q.own) && !q.shot.is_empty() {
+            if q.shot.contains('/') || q.shot.starts_with('.') {
+                bail!("bad screenshot name");
+            }
+            let s = artwork::Shots::Version(&g);
+            let find_shot = || artwork::shots_in(s).into_iter().find(|p| p.is_file() && p.file_name().map_or(false, |n| n.to_string_lossy() == q.shot));
+            if let Some(p) = find_shot() {
+                return Ok(p);
+            }
+            steam_fan_core::own::mirror(&cfg, &g);
+            return find_shot().context("no such screenshot");
+        }
         if is_own(&q.own) {
             let a = parse_art(&q.kind)?;
             if steam_fan_core::own::local(&g, a).is_none() {
@@ -541,6 +566,9 @@ async fn art_delete(State(app): State<App>, Query(q): Query<ArtQ>) -> Res<Json<&
 struct ShotQ {
     id: String,
     name: String,
+    /// `own=1`: a version's own screenshot, not its game's
+    #[serde(default)]
+    own: Option<String>,
 }
 
 async fn screenshot_add(State(app): State<App>, Query(q): Query<ShotQ>, body: Bytes) -> Res<Json<usize>> {
@@ -551,7 +579,7 @@ async fn screenshot_add(State(app): State<App>, Query(q): Query<ShotQ>, body: By
         std::fs::create_dir_all(&dir)?;
         let p = dir.join(safe_name(&q.name, "screenshot.png"));
         std::fs::write(&p, &body)?;
-        let n = artwork::add_screenshots(&cfg, &g, &[p]);
+        let n = artwork::add_shots(&cfg, artwork::Shots::of(&g, is_own(&q.own)), &[p]);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(Json(n?))
     })
@@ -561,7 +589,8 @@ async fn screenshot_add(State(app): State<App>, Query(q): Query<ShotQ>, body: By
 async fn screenshot_delete(State(app): State<App>, Query(q): Query<ShotQ>) -> Res<Json<&'static str>> {
     let cfg = app.cfg.clone();
     blocking(move || {
-        artwork::remove_screenshot(&cfg, &find(&cfg, &q.id)?, &q.name)?;
+        let g = find(&cfg, &q.id)?;
+        artwork::remove_shot(&cfg, artwork::Shots::of(&g, is_own(&q.own)), &q.name)?;
         Ok(Json("removed"))
     })
     .await
@@ -581,6 +610,9 @@ async fn page_images(Query(q): Query<UrlQ>) -> Res<Json<Vec<String>>> {
 struct ShotsReq {
     id: String,
     urls: Vec<String>,
+    /// a version's own screenshots
+    #[serde(default)]
+    own: bool,
 }
 
 /// The server downloads the pictures and puts them on the shelf; ones that fail are listed.
@@ -588,7 +620,7 @@ async fn screenshots_from_urls(State(app): State<App>, Json(r): Json<ShotsReq>) 
     let cfg = app.cfg.clone();
     blocking(move || {
         let g = find(&cfg, &r.id)?;
-        let a = artwork::add_screenshots_from_urls(&cfg, &g, &r.urls)?;
+        let a = artwork::add_shots_from_urls(&cfg, artwork::Shots::of(&g, r.own), &r.urls)?;
         Db::open_default()?.log(&g.id, &format!("{} screenshots added from a web page", a.added));
         Ok(Json(a))
     })
@@ -1022,6 +1054,8 @@ struct Snapshot {
     screenshots: std::collections::BTreeMap<String, Vec<String>>,
     /// Each version's own info and pictures, by the version's id (only versions that have some).
     own: std::collections::BTreeMap<String, (Info, Vec<(Art, i64)>)>,
+    /// Each version's own screenshots, by the version's id (only versions that have some).
+    own_shots: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// One entry's info, pictures (with dates) and screenshots.
@@ -1041,13 +1075,17 @@ async fn snapshot() -> Res<Json<Snapshot>> {
         let games = Db::open_default()?.games()?;
         let mut info: std::collections::BTreeMap<String, Info> = Default::default();
         let (mut art, mut screenshots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
-        let mut own = std::collections::BTreeMap::new();
+        let (mut own, mut own_shots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
         for t in library::titles(games.clone()) {
             let id = t.id();
             for v in &t.versions {
                 let (i, pics) = steam_fan_core::own::parts(v);
                 if i != Info::default() || !pics.is_empty() {
                     own.insert(v.id.clone(), (i, pics));
+                }
+                let shots = artwork::shot_names(artwork::Shots::Version(v));
+                if !shots.is_empty() {
+                    own_shots.insert(v.id.clone(), shots);
                 }
             }
             let (i, pics, shots) = entry_parts(&t.game);
@@ -1061,7 +1099,7 @@ async fn snapshot() -> Res<Json<Snapshot>> {
                 screenshots.insert(id, shots);
             }
         }
-        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own }))
+        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own, own_shots }))
     })
     .await
 }
@@ -1079,7 +1117,7 @@ async fn entry(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Entry>>
         let g = find(&app.cfg, &q.id)?;
         if is_own(&q.own) {
             let (info, art) = steam_fan_core::own::parts(&g);
-            return Ok(Json(Entry { info, art, screenshots: vec![] }));
+            return Ok(Json(Entry { info, art, screenshots: artwork::shot_names(artwork::Shots::Version(&g)) }));
         }
         let (info, art, screenshots) = entry_parts(&g);
         Ok(Json(Entry { info, art, screenshots }))
@@ -1104,10 +1142,46 @@ async fn emulators_list(State(app): State<App>) -> Res<Json<Vec<emulators::OnShe
     blocking(move || Ok(Json(emulators::on_shelf(&app.cfg)))).await
 }
 
+/// Keys, firmware and BIOS files the emulators on the shelf have.
+async fn system_files_list(State(app): State<App>) -> Res<Json<Vec<steam_fan_core::system_files::Have>>> {
+    blocking(move || Ok(Json(steam_fan_core::system_files::state(&app.cfg)))).await
+}
+
+#[derive(Deserialize)]
+struct SysFileQ {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// A keys, firmware or BIOS file (or a zip with them) sent by a PC: its files put in place.
+async fn system_file_add(State(app): State<App>, Query(q): Query<SysFileQ>, body: Body) -> Res<Json<Started>> {
+    let (Some(d), Some(n)) = (emulators::def(&q.id), steam_fan_core::system_files::need(&q.id, &q.kind)) else {
+        drain(body.into_data_stream()).await;
+        return Err(anyhow::anyhow!("{} needs no {}", q.id, q.kind).into());
+    };
+    let f = save_upload(&app.data, &q.name, body).await?;
+    let cfg = app.cfg.clone();
+    let file = f.clone();
+    let r = app.jobs.spawn(&format!("Adding {}'s {} to the shelf", d.name, n.in_text()), None, move |ctx| {
+        let res = steam_fan_core::system_files::add(&cfg, d.id, n.kind, &file, &ctx.cancel);
+        remove_upload(&file);
+        res
+    });
+    if r.is_err() {
+        remove_upload(&f);
+    }
+    started(r)
+}
+
 #[derive(Deserialize)]
 struct EmuReq {
     id: String,
     os: String,
+    /// its line of test builds (Ryujinx's "canary") instead of its releases
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 fn emu_def(id: &str, os: &str) -> Result<&'static emulators::Def> {
@@ -1124,7 +1198,7 @@ async fn emulator_get(State(app): State<App>, Json(r): Json<EmuReq>) -> Res<Json
     let cfg = app.cfg.clone();
     let os = r.os.clone();
     started(app.jobs.spawn(&format!("Getting {} for {os}", d.name), None, move |ctx| {
-        emulators::get(&cfg, d, &os, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+        emulators::get(&cfg, d, &os, r.channel.as_deref(), &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
     }))
 }
 
@@ -1134,6 +1208,9 @@ struct EmuFileQ {
     os: String,
     #[serde(default)]
     name: String,
+    /// the release it is, when the PC downloaded it
+    #[serde(default)]
+    version: String,
 }
 
 /// An emulator a PC sends (an AppImage, an archive), for the shelf.
@@ -1149,8 +1226,9 @@ async fn emulator_file(State(app): State<App>, Query(q): Query<EmuFileQ>, body: 
     let cfg = app.cfg.clone();
     let os = q.os.clone();
     let file = f.clone();
+    let version = Some(q.version.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| emulators::BY_HAND.to_string());
     let r = app.jobs.spawn(&format!("Putting {} for {os} on the shelf", d.name), None, move |ctx| {
-        let res = emulators::place(&cfg, d, &os, &file, "by hand", &ctx.cancel, &mut |p| ctx.progress(p));
+        let res = emulators::place(&cfg, d, &os, &file, &version, &ctx.cancel, &mut |p| ctx.progress(p));
         remove_upload(&file);
         res.map(|_| format!("{} for {os} is on the shelf", d.name))
     });
@@ -1237,6 +1315,53 @@ async fn relocate(State(app): State<App>, Json(r): Json<RelocateReq>) -> Res<Jso
     .await
 }
 
+// ---------------------------------------------------------------- the shelf's trash
+
+async fn trash_list(State(app): State<App>) -> Res<Json<Vec<trash::Entry>>> {
+    let cfg = app.cfg.clone();
+    blocking(move || Ok(Json(trash::list(&cfg)?))).await
+}
+
+#[derive(Deserialize)]
+struct TrashRemoveReq {
+    id: String,
+    /// One version's id; none: the game with all its versions.
+    #[serde(default)]
+    version: Option<String>,
+}
+
+async fn trash_remove(State(app): State<App>, Json(r): Json<TrashRemoveReq>) -> Res<Json<trash::Entry>> {
+    let cfg = app.cfg.clone();
+    blocking(move || {
+        let mut db = Db::open_default()?;
+        Ok(Json(trash::put_away(&cfg, &mut db, &find_title(&r.id)?, r.version.as_deref())?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TrashKeyReq {
+    /// The entry; none (for delete): all of them.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn trash_restore(State(app): State<App>, Json(r): Json<TrashKeyReq>) -> Res<Json<String>> {
+    let cfg = app.cfg.clone();
+    blocking(move || {
+        let key = r.key.context("which one? (key)")?;
+        let mut db = Db::open_default()?;
+        Ok(Json(trash::restore(&cfg, &mut db, &key)?))
+    })
+    .await
+}
+
+async fn trash_delete(State(app): State<App>, Json(r): Json<TrashKeyReq>) -> Res<Json<Started>> {
+    let cfg = app.cfg.clone();
+    let title = if r.key.is_some() { "Deleting a game in the shelf's trash for good" } else { "Emptying the shelf's trash" };
+    started(app.jobs.spawn(title, None, move |_| trash::delete(&cfg, r.key.as_deref())))
+}
+
 #[derive(Deserialize)]
 struct SeparateReq {
     id: String,
@@ -1251,6 +1376,15 @@ async fn set_separate(State(app): State<App>, Json(r): Json<SeparateReq>) -> Res
         Ok(Json("saved"))
     })
     .await
+}
+
+/// A newer server program from a PC: checked, kept, and started in this one's place.
+async fn server_update(State(app): State<App>, program: Bytes) -> Res<Json<selfupdate::BuildInfo>> {
+    let jobs: Vec<String> = app.jobs.list().into_iter().filter(|j| !j.done).map(|j| j.title).collect();
+    match selfupdate::receive(&app.data, &jobs, program).await {
+        Ok(i) => Ok(Json(i)),
+        Err((busy, why)) => Err(ApiError(if busy { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST }, why)),
+    }
 }
 
 // ---------------------------------------------------------------- the server
@@ -1291,10 +1425,18 @@ fn router(app: App) -> Router {
         .route("/emulators", get(emulators_list))
         .route("/emulator-get", post(emulator_get))
         .route("/emulator-file", post(emulator_file))
-        .layer(middleware::from_fn_with_state(app.clone(), require_token));
+        .route("/emulator-system", get(system_files_list).post(system_file_add))
+        .route("/trash", get(trash_list))
+        .route("/trash/remove", post(trash_remove))
+        .route("/trash/restore", post(trash_restore))
+        .route("/trash/delete", post(trash_delete))
+        .layer(middleware::from_fn_with_state(app.clone(), require_token))
+        // an update waits for these (a PC copying a game isn't cut off)
+        .layer(middleware::from_fn(selfupdate::count));
+    let update = Router::new().route("/server-update", post(server_update)).layer(middleware::from_fn_with_state(app.clone(), require_token));
     let open = Router::new().route("/health", get(health)).route("/pair", post(pair));
     Router::new()
-        .nest("/api", private.merge(open))
+        .nest("/api", private.merge(open).merge(update))
         .route("/", get(|| async { "Steam-Fan-Server. The API is under /api; pair a PC with: steam-fan-server pair\n" }))
         // pictures and info; game uploads stream and aren't limited
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -1311,6 +1453,9 @@ async fn scheduler(app: App, s: Settings) {
         if scan_due {
             last_scan = now;
             let _ = start_refresh(&app, false);
+            // what waited its 30 days in the trash
+            let cfg = app.cfg.clone();
+            tokio::task::spawn_blocking(move || trash::purge(&cfg));
         }
         // the first update check 5 minutes after start, when the shelf has been read
         let first = last_check == start && now - start >= 300;
@@ -1323,6 +1468,19 @@ async fn scheduler(app: App, s: Settings) {
 }
 
 fn main() -> Result<()> {
+    // what this program is: answered before anything else is touched (the server asks a program
+    // a PC sent this way before it takes it)
+    match std::env::args().nth(1).as_deref() {
+        Some("build-info") => {
+            println!("{}", serde_json::to_string(&selfupdate::info())?);
+            return Ok(());
+        }
+        Some("--version") => {
+            println!("steam-fan-server {VERSION} (code {}, built {})", selfupdate::STAMP, selfupdate::built());
+            return Ok(());
+        }
+        _ => {}
+    }
     let (cfg, settings, data) = setup();
     let auth = auth::Auth::new(&data.join("server"));
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1344,14 +1502,12 @@ fn main() -> Result<()> {
             println!("{}", if auth.revoke(name)? { "unpaired" } else { "no device with that name" });
             return Ok(());
         }
-        Some("--version") => {
-            println!("steam-fan-server {VERSION}");
-            return Ok(());
-        }
         Some(other) => bail!("unknown command {other}: use serve, pair, devices or revoke"),
     }
 
-    eprintln!("Steam-Fan-Server {VERSION}");
+    // a newer program sent by a PC runs instead of this one (this call doesn't come back then)
+    selfupdate::pick(&data);
+    eprintln!("Steam-Fan-Server {VERSION} (code {}{})", selfupdate::STAMP, if std::env::var_os("SF_PICKED").is_some() { ", sent by a PC" } else { "" });
     eprintln!("  shelf: {} ({})", cfg.shelf, if cfg.shelf_online() { "found" } else { "EMPTY OR MISSING: check the volume" });
     eprintln!("  data:  {}", data.display());
     eprintln!(
@@ -1376,6 +1532,7 @@ fn main() -> Result<()> {
         tokio::spawn(scheduler(app.clone(), settings));
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("cannot listen on port {port}"))?;
         eprintln!("  listening on port {port}");
+        selfupdate::confirm_soon(&app.data);
         axum::serve(listener, router(app))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

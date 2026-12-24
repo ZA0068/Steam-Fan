@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Put Steam-Fan-Server on the Synology NAS and start it. Run it on the PC:
 #
-#   docker/deploy-nas.sh                 asks for the NAS login (e.g. zain@10.0.0.36)
-#   docker/deploy-nas.sh zain@10.0.0.36
-#   docker/deploy-nas.sh zain@10.0.0.36:12345      SSH on another port
-#   docker/deploy-nas.sh zain@10.0.0.36 --build-on-nas    compile on the NAS even if this PC has Docker
+#   docker/deploy-nas.sh                 asks for the NAS login (e.g. zain@192.168.1.41)
+#   docker/deploy-nas.sh zain@192.168.1.41
+#   docker/deploy-nas.sh zain@192.168.1.41:12345      SSH on another port
+#   docker/deploy-nas.sh zain@192.168.1.41 --build-on-nas    compile on the NAS even if this PC has Docker
 #
 # What it does:
 #   1. looks at the NAS: your user and group numbers, the share that holds fangames/, Docker
@@ -23,9 +23,9 @@ BUILD_ON_NAS=0
 [[ "${2:-}" == "--build-on-nas" || "${1:-}" == "--build-on-nas" ]] && BUILD_ON_NAS=1
 [[ "$NAS" == "--build-on-nas" ]] && NAS=""
 if [[ -z "$NAS" ]]; then
-    read -r -p "NAS login (user@address, e.g. zain@10.0.0.36): " NAS
+    read -r -p "NAS login (user@address, e.g. zain@192.168.1.41): " NAS
 fi
-[[ "$NAS" == *@* ]] || { echo "Give it as user@address, e.g. zain@10.0.0.36 (or zain@10.0.0.36:12345)"; exit 1; }
+[[ "$NAS" == *@* ]] || { echo "Give it as user@address, e.g. zain@192.168.1.41 (or zain@192.168.1.41:12345)"; exit 1; }
 # user@address:port: SSH on another port than 22
 PORT=22
 if [[ "${NAS##*@}" == *:* ]]; then

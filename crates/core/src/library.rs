@@ -31,6 +31,10 @@ pub fn refresh(cfg: &Config, db: &mut Db, full: bool, mut on_read: impl FnMut(&s
     let old = if full { HashMap::new() } else { db.groups()? };
     let shelf = cfg.shelf();
     let sources = shelf::sources(cfg).with_context(|| format!("cannot read the shelf at {}", shelf.display()))?;
+    // changes made here while the shelf was away go first; any still waiting aren't undone
+    if let Err(e) = crate::pending::flush(cfg, db) {
+        eprintln!("changes kept on this PC weren't all sent: {e:#}");
+    }
     let mut new: HashMap<String, GroupScan> = HashMap::new();
     let mut rep = RefreshReport { complete: true, ..Default::default() };
     for src in sources {
@@ -271,6 +275,33 @@ pub fn titles(games: Vec<Game>) -> Vec<Title> {
     out
 }
 
+/// The games played lately, newest first, each game once (a game kept in versions: the version
+/// Play uses). What the tray menu offers.
+pub fn recently_played(db: &Db, n: usize) -> Vec<Game> {
+    let ids = db.recently_started(50);
+    if ids.is_empty() {
+        return vec![];
+    }
+    db.games().map(|games| recent(&games, &ids, n)).unwrap_or_default()
+}
+
+fn recent(games: &[Game], ids: &[String], n: usize) -> Vec<Game> {
+    let mut out: Vec<Game> = Vec::new();
+    for id in ids {
+        let Some(tid) = resolve(games, id).map(|g| g.title_id()) else { continue }; // no longer in the library
+        if out.iter().any(|g| g.title_id() == tid) {
+            continue;
+        }
+        if let Some(g) = resolve(games, &tid) {
+            out.push(g);
+        }
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
 /// A game by id: a version's own id gives that version, an entry's id gives the version Play uses.
 pub fn resolve(games: &[Game], id: &str) -> Option<Game> {
     if let Some(g) = games.iter().find(|g| g.id == id) {
@@ -474,7 +505,7 @@ pub fn set_separate(cfg: &Config, db: &mut Db, g: &Game, separate: bool) -> Resu
 }
 
 /// Move a file or folder (nothing to move: fine). Into a folder inside itself works too.
-fn move_path(a: &Path, b: &Path) -> Result<()> {
+pub(crate) fn move_path(a: &Path, b: &Path) -> Result<()> {
     if !a.exists() {
         return Ok(());
     }
@@ -946,6 +977,49 @@ pub fn redownload(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn played_lately_each_game_once_newest_first() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_DATA_HOME", t.path().join("data"));
+        let game = |rel: &str, version: &str, name: &str| Game {
+            id: Game::make_id(Kind::Fan, "", rel),
+            kind: Kind::Fan,
+            rel: rel.into(),
+            system: String::new(),
+            name: name.into(),
+            version: version.into(),
+            group: "Sonic".into(),
+            program: "game.exe".into(),
+            platform: Platform::Windows,
+            appid: 0,
+            buildid: String::new(),
+            installdir: String::new(),
+            size: 0,
+            built: 0,
+        };
+        let games = vec![
+            game("Sonic/Arcadia Coast", "", "Arcadia Coast"),
+            game("Sonic/Sonic Boll/0.1", "0.1", "Sonic Boll"),
+            game("Sonic/Sonic Boll/0.2", "0.2", "Sonic Boll"),
+            game("Sonic/Poker Boll", "", "Poker Boll"),
+        ];
+        let db = Db::in_memory().unwrap();
+        for id in ["fan:Sonic/Poker Boll", "fan:Sonic/Sonic Boll/0.1", "fan:Gone/Deleted", "fan:Sonic/Arcadia Coast", "fan:Sonic/Sonic Boll/0.2"] {
+            db.log(id, "started");
+            db.log(id, "exited (0)");
+        }
+        let ids = db.recently_started(50);
+        assert_eq!(ids[0], "fan:Sonic/Sonic Boll/0.2", "newest first, only starts");
+        assert_eq!(ids.len(), 5);
+        let got: Vec<String> = recent(&games, &ids, 5).iter().map(|g| g.name.clone()).collect();
+        assert_eq!(got, ["Sonic Boll", "Arcadia Coast", "Poker Boll"], "both versions are one game; a deleted game is left out");
+        let first = &recent(&games, &ids, 5)[0];
+        assert!(!first.version.is_empty(), "a game kept in versions plays the version Play uses");
+        assert_eq!(recent(&games, &ids, 2).len(), 2);
+        std::env::remove_var("XDG_DATA_HOME");
+    }
 
     #[test]
     fn move_keeps_saves_art_and_steam_entry() {
