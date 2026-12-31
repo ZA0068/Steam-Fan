@@ -86,6 +86,15 @@ pub(crate) fn named_like_a_save(rel: &Path) -> bool {
     rel.extension().is_some_and(|e| SAVES.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
+/// Which files of a game's folder on the shelf are its owner's own progress: a guest's PC doesn't
+/// get those (`dirs`: where the game is on the shelf, when it can be looked at). Saves that came
+/// with a fan game stay: nobody here made them, and some games don't start without.
+pub fn owners(g: &Game, dirs: &[&Path]) -> impl Fn(&str) -> bool {
+    let recomp = (g.kind == Kind::Recomp).then(|| crate::recomps::owners(dirs));
+    let rom = g.kind == Kind::Rom;
+    move |rel: &str| recomp.as_ref().is_some_and(|f| f(rel)) || (rom && !rel.contains('/') && named_like_a_save(Path::new(rel)))
+}
+
 /// A file that came out of the old pile, unchanged: some other game's, most likely.
 fn from_the_pile(area: &Path, local: &Path, rel: &Path) -> bool {
     !named_like_a_save(rel) && transfer::same_file(&area.join(PILE).join(rel), &local.join(rel))

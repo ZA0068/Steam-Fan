@@ -5,12 +5,13 @@
 //! * the library with its pictures, a game's files, its mods, updates and DLC, its extras
 //! * the emulators, with the files they need to start games (`system_files`)
 //!
-//! Nobody's saves go to a guest, and a guest's saves don't come here: they stay on its own PC.
+//! Nobody's saves go to a guest, also not those in a game's own folder (`owners`), and a guest's
+//! saves don't come here: they stay on its own PC.
 //! Steam games aren't there for guests, unless that's turned on (`auth::Guests::steam`).
 
 use crate::auth::Guests;
 use axum::http::Method;
-use steam_fan_core::{emulators, kept, system_files, Config, Game, Kind};
+use steam_fan_core::{emulators, kept, saves, system_files, windows, Config, Game, Kind};
 
 /// A request came from a guest: some answers are shorter for it.
 #[derive(Clone, Copy)]
@@ -52,6 +53,11 @@ impl Guest {
     pub fn may_have(&self, cfg: &Config, id: &str, rel: &str) -> bool {
         emulators::parse_remote_id(id).is_some_and(|(emu, os)| system_files::is_one(cfg, emu, os, rel))
     }
+}
+
+/// Which files of a game's folder a guest doesn't get: its owner's saves.
+pub fn owners(cfg: &Config, g: &Game) -> impl Fn(&str) -> bool {
+    saves::owners(g, &[&g.shelf_path(cfg), &windows::dir(cfg, g)])
 }
 
 /// Every game, or the ones a guest sees.

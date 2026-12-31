@@ -429,6 +429,10 @@ struct ManifestOut {
     total: u64,
     checksums: bool,
     files: Vec<FileOut>,
+    /// For a guest: the owner's saves in the game's folder. It can't have them; it's told which they
+    /// are, since a copy it got earlier may have them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<FileOut>,
 }
 
 /// Files Steam-Fan and the NAS put next to games, never sent to a PC.
@@ -458,18 +462,18 @@ fn list_files(root: &Path, sums: Option<&integrity::Manifest>) -> Result<Vec<Fil
     Ok(out)
 }
 
-async fn manifest(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<ManifestOut>> {
+async fn manifest(State(app): State<App>, guest: Option<Extension<guests::Guest>>, Query(q): Query<IdQ>) -> Res<Json<ManifestOut>> {
     blocking(move || {
         // an emulator for one system: `emu:<id>:<os>`
         if let Some((emu, os)) = emulators::parse_remote_id(&q.id) {
             let root = emulators::shelf_dir(&app.cfg, emu, os);
             let files = if root.is_dir() { list_files(&root, None)? } else { vec![] };
-            return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files }));
+            return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files, left_out: vec![] }));
         }
         // an update or DLC of an emulator game, kept beside the games: `extra:<system>/<folder>`
         if let Some(root) = extras::remote_folder(&app.cfg, &q.id) {
             let files = list_files(&root?, None)?;
-            return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files }));
+            return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files, left_out: vec![] }));
         }
         let g = find(&app.cfg, &q.id)?;
         let root = g.shelf_path(&app.cfg);
@@ -494,7 +498,14 @@ async fn manifest(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Mani
                 (false, files.into_iter().filter(|f| both.contains(f.path.as_str())).chain(theirs).collect())
             }
         };
-        Ok(Json(ManifestOut { id: g.id, single_file, total: files.iter().map(|f| f.size).sum(), checksums: sums.is_some(), files }))
+        let (left_out, files) = match guest {
+            Some(_) => {
+                let owners = guests::owners(&app.cfg, &g);
+                files.into_iter().partition(|f| owners(&f.path))
+            }
+            None => (vec![], files),
+        };
+        Ok(Json(ManifestOut { id: g.id, single_file, total: files.iter().map(|f| f.size).sum(), checksums: sums.is_some(), files, left_out }))
     })
     .await
 }
@@ -527,29 +538,37 @@ struct FileQ {
     system: String,
 }
 
+const NO_SAVES: &str = "saves aren't shared with guests";
+
 /// One game file. Supports `Range`, so a PC can resume a cut-off download.
-async fn file(State(app): State<App>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
+async fn file(State(app): State<App>, guest: Option<Extension<guests::Guest>>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
     let cfg = app.cfg.clone();
     let p = blocking(move || {
         if let Some((emu, os)) = emulators::parse_remote_id(&q.id) {
-            return resolve(&emulators::shelf_dir(&cfg, emu, os), &q.path);
+            return resolve(&emulators::shelf_dir(&cfg, emu, os), &q.path).map(Some);
         }
         if let Some(root) = extras::remote_folder(&cfg, &q.id) {
-            return resolve(&root?, &q.path);
+            return resolve(&root?, &q.path).map(Some);
         }
         if let Some(id) = q.id.strip_prefix(kept::REMOTE) {
-            return resolve(&kept::dir(&cfg, &find(&cfg, id)?), &q.path);
+            return resolve(&kept::dir(&cfg, &find(&cfg, id)?), &q.path).map(Some);
         }
         let g = find(&cfg, &q.id)?;
+        if guest.is_some() && guests::owners(&cfg, &g)(&q.path) {
+            return Ok(None);
+        }
         if q.system == windows::SYSTEM && g.platform == Platform::Linux {
             if let Ok(p) = resolve(&windows::dir(&cfg, &g), &q.path) {
-                return Ok(p);
+                return Ok(Some(p));
             }
         }
-        resolve(&g.shelf_path(&cfg), &q.path)
+        resolve(&g.shelf_path(&cfg), &q.path).map(Some)
     })
     .await?;
-    serve(p, req).await
+    match p {
+        Some(p) => serve(p, req).await,
+        None => Err(ApiError(StatusCode::FORBIDDEN, NO_SAVES.into())),
+    }
 }
 
 async fn serve(p: PathBuf, req: Request) -> Res<Response> {
@@ -1763,7 +1782,7 @@ async fn saves_list(State(app): State<App>, guest: Option<Extension<guests::Gues
 async fn save_get(State(app): State<App>, guest: Option<Extension<guests::Guest>>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
     let cfg = app.cfg.clone();
     if guest.is_some_and(|g| !g.may_have(&cfg, &q.id, &q.path)) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "saves aren't shared with guests".into()));
+        return Err(ApiError(StatusCode::FORBIDDEN, NO_SAVES.into()));
     }
     let p = blocking(move || resolve(&save_root(&cfg, &q.id)?, &q.path)).await?;
     serve(p, req).await

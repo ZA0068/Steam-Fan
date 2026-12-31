@@ -171,6 +171,11 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         Err(e) => db.log(&g.id, &format!("saves not taken from the shelf: {e:#}")),
         _ => {}
     }
+    match crate::mend::before_start(g, &local) {
+        Ok(0) => {}
+        Ok(_) => db.log(&g.id, "its save had a file that ends the game when it's chosen (a blank one, written by the title screen): that file is empty again"),
+        Err(e) => db.log(&g.id, &format!("its save couldn't be looked at: {e:#}")),
+    }
     let mut restore_after = false;
     if let Ok(compat) = std::env::var("STEAM_COMPAT_DATA_PATH") {
         std::fs::write(local.join(saves::PREFIX_FILE), &compat)?;

@@ -33,6 +33,8 @@ pub struct Card {
     built: Option<PathBuf>,
     /// Saves and settings.
     keep: Vec<PathBuf>,
+    /// Only the saves.
+    saves: Vec<PathBuf>,
     mods: Vec<PathBuf>,
     /// Its setup, when that's a program with a name of its own (`"steam_fan": {"setup": …}`, for a
     /// card written by hand: many a project's own says nothing about it).
@@ -57,6 +59,19 @@ const LEFT_OUT: &[(&str, &str, &str)] = &[("Coaltergeist/Brothership-Recomp", "b
 /// of the user's: its repository, and where. Inhale (Kirby and the Forgotten Land) started without
 /// `--profile` has its saves, settings and mods in `profile`, beside the program.
 const PROFILES: &[(&str, &str)] = &[("mario-ttide/Inhale", "profile")];
+
+/// Cards are written for RecompLauncher, which has the settings itself: they skip the recomp's own
+/// menu. These have more in theirs (online co-op, mods, the game's files), and open with it where
+/// there's no card, as their Linux versions do. So they do with one, on Windows: the recomp's
+/// repository, what skips its menu, and what's said instead. (Wonder's `wonder.exe` never opens its
+/// menu by itself. `wonder-launcher.exe` does, but ends when the game starts, and then Steam-Fan
+/// would take the game for closed.)
+const OWN_MENU: &[(&str, &str, Option<&str>)] = &[
+    ("gminustwo/reluxe", "--play", None),
+    ("vfjoo888/SuperWonders", "--play", Some("--config")),
+    ("Simon3Sarkis/super-odyssey-pc-recomp", "--play", None),
+    ("Revivedx/SavageWindRecomp", "--game", None),
+];
 
 /// `{config}/x/save` of an AppImage that has a `<file>.config` folder beside it: that's its settings
 /// folder then (AppImages do that themselves), so what's in there is in the game's own folder.
@@ -127,6 +142,9 @@ pub fn card(dir: &Path) -> Option<Card> {
     let here = |s: &str| inside(s).or_else(|| in_config(dir, &programs, s)).map_or_else(|| in_data(dir, &programs, s), |p| vec![p]);
     // (settings alone say nothing about where its saves are)
     let mut keep: Vec<PathBuf> = strings(&v["saves"]).iter().flat_map(|s| here(s)).collect();
+    // (some name their mods and settings there, too)
+    let other = |p: &PathBuf| p.ends_with("mods") || p.extension().is_some_and(|x| ["ini", "cfg", "toml", "json"].iter().any(|s| x == *s));
+    let saves = keep.iter().filter(|p| !other(p)).cloned().collect();
     if !keep.is_empty() || strings(&v["saves"]).is_empty() {
         keep.extend(v["config"].as_array().into_iter().flatten().flat_map(|c| paths(&c["file"])));
     }
@@ -139,12 +157,17 @@ pub fn card(dir: &Path) -> Option<Card> {
         // (it doesn't say: no recomp builds something called that)
         mods.push("mods".into());
     }
+    let mut args = strings(&start["args"]);
+    if let Some((_, skips, instead)) = OWN_MENU.iter().find(|m| v["repo"].as_str() == Some(m.0)) {
+        args = args.into_iter().filter_map(|a| if a == *skips { instead.map(str::to_string) } else { Some(a) }).collect();
+    }
     let built = strings(&v["prepare"]["done"]).iter().find_map(|s| inside(s)).or_else(|| left_out.map(|l| l.1.into()));
     Some(Card {
-        args: strings(&start["args"]),
+        args,
         env: start["env"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
         built,
         keep,
+        saves,
         mods,
         programs,
         setup: v["steam_fan"]["setup"].as_str().and_then(|s| inside(&format!("{{install}}/{s}"))),
@@ -506,6 +529,40 @@ pub(crate) fn players(dir: &Path) -> impl Fn(&Path) -> bool {
     move |rel: &Path| keep.iter().any(|k| rel.starts_with(k))
 }
 
+/// In a recomp's folder on the shelf: what its owner left there by playing it. The saves, the
+/// profiles and online name, logins, and logs. Another player starts without them, as after a fresh
+/// setup; the settings stay, since some need them to find the game's files. `dirs`: its folder, and
+/// its Windows version's, whose cards may say where the saves are. (Not needed: every recomp on the
+/// shelf calls them `save` or `saves`.)
+pub(crate) fn owners(dirs: &[&Path]) -> impl Fn(&str) -> bool {
+    let known: Vec<PathBuf> = dirs.iter().filter_map(|d| card(d)).flat_map(|c| c.saves).collect();
+    move |rel: &str| known.iter().any(|k| Path::new(rel).starts_with(k)) || called_a_players(rel)
+}
+
+fn called_a_players(rel: &str) -> bool {
+    const SAVES: &[&str] = &["save", "saves", "save-profiles", "save-backups", "save_backups"];
+    const USER: &[&str] = &["user", "userdata"];
+    // the game's own files, tools and mods can have anything in them
+    const NOT_IN: &[&str] = &["romfs", "exefs", "extract", "extracted", "toolchain", "lib", "deps", "mods"];
+    const FILES: &[&str] = &["save_profile.txt", "retroachievements.txt", "online_name.txt", "ocw-config.json"];
+    let low = rel.to_lowercase();
+    let mut dirs: Vec<&str> = low.split('/').collect();
+    let name = dirs.pop().unwrap_or_default();
+    if dirs.iter().any(|d| NOT_IN.contains(d)) {
+        return false;
+    }
+    let after = |i: usize| i.checked_sub(1).map_or("", |i| dirs[i]);
+    dirs.iter().enumerate().any(|(i, d)| {
+        // (a console's own, that came with its firmware: `nand/system/save`)
+        (SAVES.contains(d) && after(i) != "system")
+            || (*d == "profiles" && USER.contains(&after(i)))
+            || (*d == "nand" && dirs.get(i + 1).is_some_and(|n| *n != "system"))
+    }) || FILES.contains(&name)
+        || (name == "profiles.txt" && dirs.last().is_some_and(|d| USER.contains(d)))
+        || (name.starts_with("achievements-") && name.ends_with(".txt"))
+        || name.ends_with(".log")
+}
+
 /// Do these files (of a download) look like a recomp?
 pub fn looks_like(names: &[String]) -> bool {
     names.iter().any(|n| {
@@ -775,6 +832,37 @@ pub fn put(cfg: &Config, g: &Game, arrived: &Path, sums: &Manifest, windows: boo
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_players_own_things_are_known() {
+        let t = tempfile::tempdir().unwrap();
+        let (game, over) = (t.path().join("game"), t.path().join("windows"));
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&over).unwrap();
+        let by_name = owners(&[]);
+        for rel in [
+            "user/reluxe/save/save_0/rp_savedata.dat", "save/save_0/0/game_data.sav", "data/saves/account/kept/user/SHK_Profile.SAVE", "build/userdata/save/GameData.dat",
+            "B.AppImage.config/brothership-recomp/save/01006d0017f7a000/1/VM_SYSTEM_DATA", "profile/save/slot_00/progress.sav", "data/save_backups/a.dat", "save_profile.txt",
+            "data/user/profiles/8407/save/buffer_save.dat", "data/user/profiles.txt", "UserData/NAND/title/00010000/data/banner.bin", "config/online_name.txt",
+            "user/achievements-smg1.txt", "user/retroachievements.txt", "data/ocw-config.json", "user/logs/reluxe_2026-12-26.log", "nx.log", "Jogar no PC/save/a",
+        ] {
+            assert!(by_name(rel), "{rel}");
+        }
+        for rel in [
+            "reluxe.exe", "recomplauncher.json", "user/reluxe.ini", "launcher.ini", "data/files.cfg", "extracted/romfs/save/a.byml", "romfs/Save/icon.bntx", "mods/HD/save/a",
+            "game-build/toolchain/lib/clang/21/include/profile/x.h", "data/data/kartrecomp/system/nand/system/save/8000000000000050/0", "data/data/kartrecomp/system/nand/system/Contents/registered/00e7.nca",
+            "data/data/kartrecomp/keys/prod.keys", "profile/settings/settings.ini", "online_server.txt", "extract/romfs/Layout/SaveIcon.blarc", "save", "saved/a", "player/nand",
+        ] {
+            assert!(!by_name(rel), "{rel}");
+        }
+        // what only its cards say; the mods and settings they name there too stay
+        assert!(!by_name("miis/a.bin") && !by_name("data/user/party.bin"));
+        fs::write(game.join(CARD), r#"{"saves": ["{install}/data/user"], "config": [{"file": [{"path": "{install}/data/pc-settings.ini"}]}]}"#).unwrap();
+        fs::write(over.join(CARD), r#"{"saves": ["{install}/miis", "{install}/mods", "{install}/totk.ini", "{local}/elsewhere"]}"#).unwrap();
+        let own = owners(&[&game, &over]);
+        assert!(own("miis/a.bin") && own("data/user/party.bin"));
+        assert!(!own("mods/a/b.txt") && !own("totk.ini") && !own("data/pc-settings.ini") && !own("elsewhere/a"));
+    }
+
     const SUPER3D: &str = r#"{"name": "Super3D",
         "prepare": {"program": ["S.AppImage", "game-build/recomp-setup"], "done": "{install}/data/game/libsuper3d_game.so"},
         "start": {"program": ["Super3D-Linux.AppImage", "Super3D"], "args": ["--play"], "env": {"NX_DATA_ROOT": "{install}/data"}},
@@ -870,6 +958,29 @@ mod tests {
         fs::write(d.join(CARD), r#"{"prepare": {"done": ["{install}/data/game/libtoad_game.so"]}, "start": {"program": "Super3D", "args": ["--play"]}}"#).unwrap();
         assert_eq!(card(d).unwrap().start(d).0.len(), 0, "not built yet");
         assert_eq!(built_folder(d).as_deref(), Some("data"));
+    }
+
+    /// The Windows versions of these came with a card that skips their menu; the Linux ones have none.
+    #[test]
+    fn one_with_a_menu_of_its_own_opens_it() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let starts = |json: &str| {
+            fs::write(d.join(CARD), json).unwrap();
+            card(d).unwrap().start(d).0
+        };
+        // New Super Mario Bros. U Deluxe
+        assert!(starts(r#"{"repo": "gminustwo/reluxe", "prepare": {"done": ["{data}/reluxe.prepared"]}, "start": {"program": ["reluxe.exe", "Reluxe.AppImage"], "args": ["--play", "--done={data}/reluxe.prepared"]}}"#).is_empty());
+        assert!(starts(r#"{"repo": "Simon3Sarkis/super-odyssey-pc-recomp", "start": {"program": ["SuperOdysseyRecomp.exe"], "args": ["--play"]}}"#).is_empty());
+        assert!(starts(r#"{"repo": "Revivedx/SavageWindRecomp", "start": {"program": ["savagewind.exe"], "args": ["--game"]}}"#).is_empty());
+        // Wonder has to be told
+        let wonder = r#"{"repo": "vfjoo888/SuperWonders", "prepare": {"done": ["{install}/game/wonder_game.dll"]}, "start": {"program": ["wonder.exe"], "args": ["--play"], "env": {"NX_DATA_ROOT": "{install}"}}}"#;
+        assert!(starts(wonder).is_empty(), "not built yet: its setup opens");
+        fs::create_dir_all(d.join("game")).unwrap();
+        fs::write(d.join("game/wonder_game.dll"), "x").unwrap();
+        assert_eq!(starts(wonder), ["--config"]);
+        // the others go straight into the game, as before
+        assert_eq!(starts(r#"{"repo": "vfjoo888/Super3D", "start": {"program": ["Super3D.exe"], "args": ["--play"]}}"#), ["--play"]);
     }
 
     /// Brothership keeps its things in the user's settings folder. Beside an AppImage, a folder

@@ -140,6 +140,19 @@ fn a_guest_does_everything_on_its_own_pc_only() {
     put(&art.join("info.toml"), "description = \"the shelf's text\"\ndeveloper = \"Someone\"\ntags = [\"2D\"]\n");
     put(&shelf.join("emulators/mgba/linux/mGBA-0.10.4-x64.AppImage"), "the shelf's");
     put(&shelf.join("emulators/mgba/linux/.steam-fan-emulator"), "0.10.4");
+    // a recomp its owner played, in the folder that's on the shelf now
+    let recomp = shelf.join("recomps/Mario/U Test");
+    put(&recomp.join("U Test.x86_64"), "\x7fELF not a real one");
+    put(&recomp.join("recomplauncher.json"), r#"{"start": {"program": ["U Test.x86_64"]}, "saves": ["{install}/party"]}"#);
+    put(&recomp.join("user/u.ini"), "settings");
+    put(&recomp.join("romfs/save/icon.bin"), "the game's own");
+    const OWNERS: [&str; 4] = ["user/u/save/save_0/data.sav", "user/logs/u.log", "user/profiles.txt", "party/a.bin"];
+    for f in OWNERS {
+        save(&recomp.join(f), "the owner's", 5000);
+    }
+    let over = shelf.join("windows/recomps/Mario/U Test");
+    put(&over.join("U Test.exe"), "MZ not a real one");
+    put(&over.join("save/0.sav"), "the owner's");
     let mut there = Db::in_memory().unwrap();
     library::refresh(&pc, &mut there, true, |_| {}).unwrap();
     let g = the(&there, "Blue Test").game;
@@ -272,6 +285,29 @@ fn a_guest_does_everything_on_its_own_pc_only() {
     assert_eq!((text(&local.join("save1.dat")), text(&mine_in)), ("level 1".into(), "my own".into()));
     assert!(list().contains(&("mod:My Mod".into(), true, false)));
 
+    // ---- the owner's saves in a game's own folder stay on the shelf
+    let u = the(&db, "U Test").game;
+    let here = u.local_path(&cfg);
+    library::install(&cfg, &db, &u, &no, &mut |_| {}).unwrap();
+    let got = || all(&here).into_keys().map(|p| p.strip_prefix(&here).unwrap().to_string_lossy().into_owned()).filter(|p| !p.starts_with(".steam-fan")).collect::<Vec<_>>();
+    let clean = ["U Test.x86_64", "recomplauncher.json", "romfs/save/icon.bin", "user/u.ini"];
+    assert_eq!(got(), clean);
+    let m = remote::manifest(&cfg, &u).unwrap();
+    assert_eq!((m.files.len(), m.left_out.len()), (4, 4));
+    assert_eq!(m.total, m.files.iter().map(|f| f.size).sum::<u64>());
+    // a copy from before that has them: they don't become this player's, and are gone with it
+    for f in OWNERS {
+        put(&here.join(f), "the owner's");
+        let as_there = fs::metadata(recomp.join(f)).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(here.join(f)).unwrap().set_modified(as_there).unwrap();
+    }
+    save(&here.join("party/b.bin"), "my own", 50);
+    saves::backup(&cfg, &u).unwrap();
+    library::remove(&cfg, &db, &u).unwrap();
+    library::install(&cfg, &db, &u, &no, &mut |_| {}).unwrap();
+    assert_eq!(got(), ["U Test.x86_64", "party/b.bin", "recomplauncher.json", "romfs/save/icon.bin", "user/u.ini"]);
+    assert_eq!(text(&here.join("party/b.bin")), "my own");
+
     // ---- extras
     let x = kept::look(&cfg, &g).unwrap();
     assert_eq!((x.why.as_str(), x.items.len()), ("", 1));
@@ -312,6 +348,16 @@ fn a_guest_does_everything_on_its_own_pc_only() {
     let id = remote::q(&g.id);
     for (method, path) in [("PUT", "/info"), ("PUT", "/art"), ("DELETE", "/art"), ("POST", "/mods"), ("POST", "/save"), ("POST", "/kept"), ("POST", "/trash/remove"), ("POST", "/screenshot"), ("POST", "/refresh")] {
         assert_eq!(status(port, method, &format!("{path}?id={id}&kind=cover&path=a"), &token), 403, "{method} {path}");
+    }
+    // the owner's saves aren't given to one that asks for them by name either
+    let u = remote::q(&u.id);
+    for f in OWNERS.into_iter().chain(["save/0.sav"]) {
+        for system in ["", "&system=windows"] {
+            assert_eq!(status(port, "GET", &format!("/file?id={u}&path={}{system}", remote::q(f)), &token), 403, "{f}{system}");
+        }
+    }
+    for (f, system) in [("user/u.ini", ""), ("romfs/save/icon.bin", ""), ("U Test.exe", "&system=windows")] {
+        assert_eq!(status(port, "GET", &format!("/file?id={u}&path={}{system}", remote::q(f)), &token), 200, "{f}{system}");
     }
     let after = all(&shelf);
     let differs: Vec<&PathBuf> = before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).collect();

@@ -16,6 +16,7 @@ pub mod integrity;
 pub mod into_steam;
 pub mod launch;
 pub mod library;
+pub mod mend;
 pub mod mine;
 pub mod mods;
 pub mod own;

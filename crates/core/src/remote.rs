@@ -1384,10 +1384,26 @@ pub struct RemoteManifest {
     pub total: u64,
     pub checksums: bool,
     pub files: Vec<FileEntry>,
+    /// For a guest: the owner's saves in the game's folder, which stay on the shelf.
+    #[serde(default)]
+    pub left_out: Vec<FileEntry>,
 }
 
 pub fn manifest(cfg: &Config, g: &Game) -> Result<RemoteManifest> {
-    require(cfg)?.get_json(&manifest_path(cfg, g))
+    manifest_from(&require(cfg)?, cfg, g)
+}
+
+fn manifest_from(s: &Server, cfg: &Config, g: &Game) -> Result<RemoteManifest> {
+    let mut m: RemoteManifest = s.get_json(&manifest_path(cfg, g))?;
+    if cfg.guest() {
+        // (a server from before 0.7.1 lists them with the rest)
+        let owners = crate::saves::owners(g, &[]);
+        let (theirs, files): (Vec<_>, Vec<_>) = m.files.into_iter().partition(|f| owners(&f.path));
+        m.total -= theirs.iter().map(|f| f.size).sum::<u64>();
+        m.files = files;
+        m.left_out.extend(theirs);
+    }
+    Ok(m)
 }
 
 fn manifest_path(cfg: &Config, g: &Game) -> String {
@@ -1439,7 +1455,7 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
         bail!("{} can't be played on this PC yet: {}", g.name, crate::windows::NONE_YET);
     }
     let s = for_big(cfg)?;
-    let m: RemoteManifest = s.get_json(&manifest_path(cfg, g))?;
+    let m = manifest_from(&s, cfg, g)?;
     let dst = g.local_path(cfg);
     let todo: Vec<&FileEntry> = m.files.iter().filter(|f| !same(&dst.join(&f.path), f)).collect();
     let need: u64 = todo.iter().map(|f| f.size).sum();
@@ -1478,7 +1494,11 @@ pub fn changed_files(cfg: &Config, g: &Game, local: &Path, exclude: crate::trans
     let memo = crate::config::data_dir().join("lists").join(format!("{:08x}.json", crc32fast::hash(g.id.as_bytes())));
     let came = secs(&local.join(crate::saves::MARKER)).unwrap_or(0);
     let by_hand = |rel: &str, date: i64| crate::saves::put_by_hand(g, Path::new(rel), date, came);
-    changed_since(local, exclude, &crate::saves::kept(cfg, g), &memo, &by_hand, || Ok(manifest(cfg, g)?.files))
+    changed_since(local, exclude, &crate::saves::kept(cfg, g), &memo, &by_hand, || {
+        let m = manifest(cfg, g)?;
+        // (a copy from before 0.7.1 has the owner's saves: those aren't this player's)
+        Ok(m.files.into_iter().chain(m.left_out).collect())
+    })
 }
 
 /// What the server had of a game when it was last asked.
@@ -2143,7 +2163,7 @@ pub fn verify(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&s
             crate::integrity::newer_here(g, &pc, &shelf)?;
         }
     }
-    let m: RemoteManifest = s.get_json(&manifest_path(cfg, g))?;
+    let m = manifest_from(&s, cfg, g)?;
     status("checking the copy on this PC");
     let mut c = Check { checked: m.files.len(), ..Default::default() };
     let mut p = Progress { total_bytes: m.total, total_files: m.files.len() as u64, ..Default::default() };
