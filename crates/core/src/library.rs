@@ -45,8 +45,10 @@ pub fn refresh(cfg: &Config, db: &mut Db, full: bool, mut on_read: impl FnMut(&s
             }
             _ => {
                 on_read(&key);
+                let started = std::time::SystemTime::now();
                 match shelf::read_source(cfg, &src) {
-                    Ok(g) => {
+                    Ok(mut g) => {
+                        g.distrust_fresh(started);
                         new.insert(key.clone(), g);
                         rep.read.push(key);
                     }

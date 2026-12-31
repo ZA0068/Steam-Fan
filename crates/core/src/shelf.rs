@@ -690,6 +690,19 @@ impl GroupScan {
         let p = shelf.join(&self.path);
         mtime(&p) == self.mtime && self.subgroups.iter().all(|(n, t)| mtime(&p.join(n)) == *t)
     }
+
+    /// Forget the date of every folder that changed while it was read, or right before: many
+    /// systems count time in steps of a few milliseconds, so another change in the same instant
+    /// leaves the date as it was. Such a folder is read again the next time.
+    pub fn distrust_fresh(&mut self, started: std::time::SystemTime) {
+        const INSTANT: i64 = 50_000_000; // 50 ms
+        let since = started.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64) - INSTANT;
+        for t in std::iter::once(&mut self.mtime).chain(self.subgroups.iter_mut().map(|(_, t)| t)) {
+            if *t >= since {
+                *t = -1; // no folder has this date
+            }
+        }
+    }
 }
 
 fn blank(kind: Kind, system: &str, rel: String, name: String, group: String) -> Game {
@@ -1031,6 +1044,25 @@ mod tests {
         assert_eq!(st.games[0].name, "Portal 2");
         assert_eq!(st.games[0].buildid, "42");
         assert!(st.unchanged(s));
+    }
+
+    #[test]
+    fn a_folder_that_just_changed_is_read_again() {
+        use std::time::Duration;
+        let t = tempfile::tempdir().unwrap();
+        touch(&t.path().join("fangames/Sonic/Spark/Spark.exe"));
+        let scan = read_program_group(t.path(), Kind::Fan, "Sonic").unwrap();
+        let changed = std::time::UNIX_EPOCH + Duration::from_nanos(scan.mtime as u64);
+        // read well after the change: its date can be trusted
+        let mut later = scan.clone();
+        later.distrust_fresh(changed + Duration::from_secs(5));
+        assert!(later.unchanged(t.path()));
+        // read in the same instant, or while it changed
+        for started in [changed, changed + Duration::from_millis(9), changed - Duration::from_secs(1)] {
+            let mut g = scan.clone();
+            g.distrust_fresh(started);
+            assert!(!g.unchanged(t.path()));
+        }
     }
 
     #[test]
