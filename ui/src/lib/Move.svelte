@@ -1,12 +1,15 @@
 <script>
   import { onMount } from "svelte";
   import { api } from "./api.js";
+  import { me } from "./me.svelte.js";
 
   let { game, allGames = [], onclose, onmoved, onplaced } = $props();
   // soft: only shown there (nothing moves on the shelf); move: the folder moves;
   // rename: its title, folder and versions get new names where it is
   // svelte-ignore state_referenced_locally
-  let mode = $state(game.kind !== "Rom" ? "soft" : "move");
+  // (a guest: only on its own PC, so a name and a place, and no folder)
+  // svelte-ignore state_referenced_locally
+  let mode = $state(me.guest ? "rename" : game.kind !== "Rom" ? "soft" : "move");
   const soft = $derived(mode === "soft");
   // svelte-ignore state_referenced_locally
   const was = game.soft?.place ?? null;
@@ -121,7 +124,7 @@
 <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && onclose()}>
   <div class="modal">
     <header>
-      <h2>Move or rename {game.name}</h2>
+      <h2>{me.guest ? "Rename or place" : "Move or rename"} {game.name}</h2>
       <button class="btn ghost" onclick={onclose}>✕</button>
     </header>
     <div class="body">
@@ -129,10 +132,13 @@
         {#if game.kind !== "Rom"}
           <button class="kind" class:on={mode === "soft"} onclick={() => (mode = "soft")}><b>Only place it there</b><br /><span class="faint">shown there; the folder stays where it is</span></button>
         {/if}
-        <button class="kind" class:on={mode === "move"} onclick={() => (mode = "move")}><b>Move the folder</b><br /><span class="faint">the shelf really changes</span></button>
-        <button class="kind" class:on={mode === "rename"} onclick={() => (mode = "rename")}><b>Rename</b><br /><span class="faint">its title, folder{rVersions.length ? " and versions" : ""}; it stays where it is</span></button>
+        {#if !me.guest}<button class="kind" class:on={mode === "move"} onclick={() => (mode = "move")}><b>Move the folder</b><br /><span class="faint">the shelf really changes</span></button>{/if}
+        <button class="kind" class:on={mode === "rename"} onclick={() => (mode = "rename")}><b>Rename</b><br /><span class="faint">{me.guest ? "another name, on this PC" : `its title, folder${rVersions.length ? " and versions" : ""}; it stays where it is`}</span></button>
       </div>
-      {#if mode === "rename"}
+      {#if mode === "rename" && me.guest}
+        <p class="muted">The name it has here, in Steam-Fan and in this PC's Steam. The shelf and other PCs keep theirs.</p>
+        <label class="field"><span>Name</span><input class="input" bind:value={rTitle} onkeydown={(e) => e.key === "Enter" && canRename && doRename()} /></label>
+      {:else if mode === "rename"}
         <p class="muted">It stays where it is. Its saves, pictures, history and Steam entry (with its play time) keep going under the new name.</p>
         <label class="field"><span>Title <i class="faint">: shown in Steam-Fan and Steam</i></span>
           <input class="input" bind:value={rTitle} oninput={() => linked && (rFolder = rTitle)} /></label>
@@ -152,7 +158,7 @@
           <p class="faint small">Shown as <b>{rTitle.trim()}</b>; its folder is <span class="mono">{rFolder.trim()}</span>.</p>
         {/if}
       {:else if soft}
-        <p class="muted">Nothing moves on the shelf: the game is shown in the group you choose (in Steam's collections too), and every PC sees it the same way. Later you can make it real (the folder moves) or undo it.</p>
+        <p class="muted">Nothing moves on the shelf: the game is shown in the group you choose (in Steam's collections too){me.guest ? ", on this PC only. You can undo it later." : ", and every PC sees it the same way. Later you can make it real (the folder moves) or undo it."}</p>
         <div class="fields">
           <label class="field"><span>Show it in the group</span><input class="input" list="sgroups" bind:value={sGroup} placeholder="Sonic The Hedgehog/Sonic - Infinity Engine" />
             <datalist id="sgroups">{#each suggestions as s}<option value={s}></option>{/each}</datalist></label>

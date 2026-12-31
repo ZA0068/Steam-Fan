@@ -160,9 +160,9 @@ Give a game its **download link**, and **Check for update** tells you when there
 ## 🔗 Soft and hard: share your library
 
 - 🔑 **Hard pairing** is for **your own PCs**. They can do everything.
-- 🎟️ **Soft pairing** is for **someone else's PC**, a guest. It can only download and play, and it's easier to set up.
+- 🎟️ **Soft pairing** is for **someone else's PC**, a guest. It downloads and plays, and can change anything **on its own PC**: pictures, names, mods, emulators. Your shelf is **read-only** for it.
 
-![Your own PCs can do everything. A guest can only download and play, and the guest's saves stay on that PC](docs/pictures/sharing.svg)
+![Your own PCs can do everything. A guest can do everything on its own PC, but can't change the shelf, and its saves stay on that PC](docs/pictures/sharing.svg)
 
 **Pair a guest's PC:**
 
@@ -172,7 +172,7 @@ Give a game its **download link**, and **Check for update** tells you when there
 **Pair your own PC:** the same, with a 6-digit code from the NAS ([step by step](docs/TUTORIALS.md#hard-pair)).
 
 > [!IMPORTANT]
-> A guest **can't break anything**: the server itself refuses every change. But a guest's saves are **only on that PC**, so nothing brings them back if it breaks.
+> A guest **can't break anything**: the server itself refuses every change to the shelf. But a guest's saves are **only on that PC**, so nothing brings them back if it breaks.
 
 ### ↗ Games can be linked softly, too
 

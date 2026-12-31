@@ -58,6 +58,9 @@ pub struct Config {
     pub gamescope: bool,
     /// Steam-Fan gets and puts in its own new versions by itself (see `app_update`).
     pub auto_update: bool,
+    /// The shelf is a guest's own small one, on its PC (`Config::mine`). Never in the file.
+    #[serde(skip)]
+    pub own: bool,
 }
 
 /// One system folder in `roms/` and the emulator that plays it.
@@ -140,6 +143,7 @@ impl Default for Config {
             windows_env: vec![],
             gamescope: false,
             auto_update: true,
+            own: false,
         }
     }
 }
@@ -254,7 +258,7 @@ impl Config {
         if self.server_mode() {
             return crate::remote::active(self).is_some();
         }
-        shelf_online(&self.shelf())
+        self.own || shelf_online(&self.shelf())
     }
 
     /// The shelf is Steam-Fan-Server, not a folder. When no server address answers but the
@@ -271,7 +275,8 @@ impl Config {
     }
 
     /// Is this PC a guest of the server's shelf (paired with its guest code)? It downloads and
-    /// plays games; it changes nothing there, and its saves stay on this PC.
+    /// plays games, and changes nothing there: what it changes, and its saves, stay on its PC
+    /// (`crate::mine`, `Config::mine`).
     pub fn guest(&self) -> bool {
         !self.servers.is_empty() && crate::remote::guest_token()
     }
@@ -301,6 +306,26 @@ impl Config {
         Ok(())
     }
 
+    /// A guest's own small shelf, on its PC: what a paired PC would put on the real one goes here.
+    /// Emulators and their files, the mods it added, its earlier saves, and a trash. Laid out like
+    /// the shelf, so everything that works with a shelf folder works with this.
+    pub fn mine(&self) -> Config {
+        let dir = data_dir().join("mine");
+        // (a shelf without anything in it counts as one that isn't there)
+        let _ = std::fs::create_dir_all(dir.join("emulators"));
+        Config { shelf: dir.to_string_lossy().into_owned(), servers: vec![], own: true, ..self.clone() }
+    }
+
+    /// Where this PC may put things: its own small shelf for a guest, else the shelf.
+    pub fn writable(&self) -> std::borrow::Cow<'_, Config> {
+        if self.guest() { std::borrow::Cow::Owned(self.mine()) } else { std::borrow::Cow::Borrowed(self) }
+    }
+
+    /// How that's called: "on the shelf", or a guest's "on this PC".
+    pub fn put_where(&self) -> &'static str {
+        if self.own || self.guest() { "on this PC" } else { "on the shelf" }
+    }
+
     /// How the shelf is reached right now, in words.
     pub fn shelf_via(&self) -> String {
         if self.servers.is_empty() {
@@ -315,9 +340,9 @@ impl Config {
     }
 
     /// Where game saves are kept: on the shelf, or (with a server) in this PC's copy of the
-    /// server's save areas, kept in step with it.
+    /// server's save areas, kept in step with it. (A guest's are only there.)
     pub fn saves_root(&self) -> PathBuf {
-        if self.server_mode() {
+        if self.own || self.server_mode() {
             data_dir().join("server-saves")
         } else {
             self.shelf().join("saves")

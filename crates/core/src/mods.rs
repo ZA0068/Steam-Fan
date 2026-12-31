@@ -91,6 +91,9 @@ pub struct Notes {
     pub gone: Vec<Gone>,
     /// The game's own lists of mods that got lines for them (Sonic World).
     pub lists: Vec<Listed>,
+    /// In a guest's notes about its own copy: the shelf's mods it took out of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
 }
 
 /// A list of the game's own, as it's on the shelf now.
@@ -270,6 +273,10 @@ pub struct Mod {
     /// When Steam-Fan added it (0: it was there already, or put there by hand).
     pub added: u64,
     pub source: String,
+    /// A guest added it, to its own copy of the game.
+    pub mine: bool,
+    /// The shelf has it, and a guest took it out of its copy (key: `off:<name>`).
+    pub off: bool,
 }
 
 /// A game's mods, and where they go.
@@ -372,13 +379,23 @@ pub fn on_shelf(cfg: &Config, g: &Game) -> Result<State> {
     Ok(list(&root, &g.program, notes(cfg, g)?))
 }
 
-/// The game's folder on the shelf, for games that can have mods.
+const NOT_HERE: &str = "download the game first: mods you add go into this PC's copy of it";
+
+/// The game's folder on the shelf, for games that can have mods. (A guest's own small shelf: its
+/// copy of the game.)
 fn moddable(cfg: &Config, g: &Game) -> Result<PathBuf> {
     if !g.kind.is_program() {
         bail!("mods can be added to fan games, non-Steam games and recomps");
     }
     if !cfg.shelf_online() {
         bail!("the shelf isn't reachable");
+    }
+    if cfg.own {
+        // a guest's go into its copy of the game
+        if !crate::library::is_installed(cfg, g) {
+            bail!("{}", NOT_HERE);
+        }
+        return Ok(g.local_path(cfg));
     }
     let root = g.shelf_path(cfg);
     if root.is_file() {
@@ -839,7 +856,7 @@ pub fn put(cfg: &Config, g: &Game, arrived: &Path, sums: &Manifest, name: &str, 
     let mut said = if before.is_some() {
         format!("{name} was replaced: {} has the one you just added", g.full_name())
     } else {
-        format!("{name} is with {} on the shelf, in {at}", g.full_name())
+        format!("{name} is with {} {}, in {at}", g.full_name(), cfg.put_where())
     };
     for x in relist(cfg, g, &root, &mut notes, &[])? {
         said.push_str(&format!(". {x}"));
@@ -954,7 +971,8 @@ pub fn take(cfg: &Config, g: &Game, key: &str) -> Result<String> {
     change_sums(cfg, g, &files, &[])?;
     save_json(&notes_path(cfg, g), &notes)?;
     relist(cfg, g, &root, &mut notes, &[])?;
-    Ok(format!("{} was removed from {}; it's in the shelf's trash for {} days (Settings > Trash puts it back)", row.name, g.full_name(), crate::trash::KEEP_DAYS))
+    let whose = if cfg.own { "the" } else { "the shelf's" };
+    Ok(format!("{} was removed from {}; it's in {whose} trash for {} days (Settings > Trash puts it back)", row.name, g.full_name(), crate::trash::KEEP_DAYS))
 }
 
 /// Put a mod from the trash back in its game. `from`: its files, by their place in the game.
@@ -1057,11 +1075,91 @@ pub fn carry_over(cfg: &Config, g: &Game, old: &Path, sums: &mut Manifest) -> Re
 
 /// The mods of a game, from the shelf or its server.
 pub fn state(cfg: &Config, g: &Game) -> Result<State> {
+    if cfg.guest() {
+        return guests_state(cfg, g);
+    }
     if cfg.server_mode() {
         crate::remote::mods_ready(cfg)?;
         return crate::remote::mods(cfg, g);
     }
     on_shelf(cfg, g)
+}
+
+/// The files of the mods a guest added to its copy of a game, by their place in the save area.
+pub(crate) fn files_added(mine: &Config, g: &Game) -> HashSet<String> {
+    let n = notes(mine, g).unwrap_or_default();
+    n.mods.into_iter().flat_map(|m| m.files).map(|f| format!("game/{}", f.path)).collect()
+}
+
+/// A guest's copy of a game has the shelf's mods, without those it took out, and its own. Its
+/// notes about them are on its own small shelf (`Config::mine`).
+fn together(theirs: Notes, own: &Notes) -> Notes {
+    let mut all = theirs;
+    let (out, kept): (Vec<Added>, Vec<Added>) = all.mods.into_iter().partition(|m| own.without.contains(&m.name));
+    all.mods = kept;
+    all.mods.extend(own.mods.iter().cloned());
+    // (long ago: only the game's own lists still have to lose them)
+    all.gone.extend(out.into_iter().flat_map(|m| m.files).map(|f| Gone { path: f.path, at: 0 }));
+    if all.made.is_empty() {
+        all.made = own.made.clone();
+    }
+    all
+}
+
+fn guests_state(cfg: &Config, g: &Game) -> Result<State> {
+    if !g.kind.is_program() {
+        bail!("mods can be added to fan games, non-Steam games and recomps");
+    }
+    if !crate::library::is_installed(cfg, g) {
+        crate::remote::mods_ready(cfg)?;
+        return Ok(State { why: NOT_HERE.into(), ..crate::remote::mods(cfg, g)? });
+    }
+    let own = notes(&cfg.mine(), g)?;
+    let theirs = shelf_notes(cfg, g)?.unwrap_or_default();
+    let out: Vec<Added> = theirs.mods.iter().filter(|m| own.without.contains(&m.name)).cloned().collect();
+    let mut s = list(&g.local_path(cfg), &g.program, together(theirs, &own));
+    for m in &mut s.mods {
+        m.mine = m.key.strip_prefix("mod:").is_some_and(|n| own.mods.iter().any(|x| x.name == n));
+    }
+    s.mods.extend(out.into_iter().map(|m| Mod { key: format!("off:{}", m.name), files: m.files.len(), size: m.files.iter().map(|f| f.size).sum(), added: m.added, source: m.source, name: m.name, off: true, ..Default::default() }));
+    Ok(s)
+}
+
+/// A guest takes one of the shelf's mods out of its copy of the game, or puts it back in.
+fn leave_out(cfg: &Config, g: &Game, name: &str, out: bool) -> Result<()> {
+    let mine = cfg.mine();
+    {
+        let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut own = notes(&mine, g)?;
+        if !out && own.mods.iter().any(|m| m.name.eq_ignore_ascii_case(name)) {
+            bail!("your own {name} is in its place: take that one out first");
+        }
+        own.without.retain(|n| n != name);
+        if out {
+            own.without.push(name.to_string());
+        }
+        save_json(&notes_path(&mine, g), &own)?;
+    }
+    follow(cfg, g, true)?;
+    Ok(())
+}
+
+/// Put back a mod of the shelf's that this guest had taken out of its copy. `key`: `off:<name>`.
+pub fn bring_back(cfg: &Config, db: &Db, g: &Game, key: &str) -> Result<String> {
+    let name = key.strip_prefix("off:").filter(|_| cfg.guest()).context("that mod wasn't taken out")?;
+    not_running(cfg, g)?;
+    leave_out(cfg, g, name, false)?;
+    let msg = format!("{name} is in {} again", g.full_name());
+    db.log(&g.id, &msg);
+    Ok(msg)
+}
+
+fn not_running(cfg: &Config, g: &Game) -> Result<()> {
+    let local = g.local_path(cfg);
+    if local.exists() && crate::launch::game_running(&local) {
+        bail!("{} seems to be running (or a program is open in its folder); close it first", g.full_name());
+    }
+    Ok(())
 }
 
 /// `state` for showing them: when the shelf or its server can't tell, this PC's copy does, and
@@ -1094,6 +1192,13 @@ pub fn add(cfg: &Config, db: &Db, g: &Game, source: &str, name: &str, kind: &str
         bail!("pick a file or a folder, or paste a link");
     }
     let st = state(cfg, g)?;
+    if cfg.guest() {
+        // straight into its copy of the game
+        if !st.why.is_empty() {
+            bail!("{}", st.why);
+        }
+        not_running(cfg, g)?;
+    }
     let r = (|| -> Result<String> {
         let file = if link {
             status("downloading");
@@ -1103,14 +1208,18 @@ pub fn add(cfg: &Config, db: &Db, g: &Game, source: &str, name: &str, kind: &str
         };
         let p = plan(&st.place, &file, name, kind, cancel, status, cb)?;
         let from = if link { source.to_string() } else { file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
-        let mut msg = if cfg.server_mode() {
+        if let Some(m) = st.mods.iter().find(|m| cfg.guest() && !m.mine && !m.off && m.key.starts_with("mod:") && m.name.eq_ignore_ascii_case(clean(&p.name).as_str())) {
+            bail!("{} came with the game from the shelf: take that one out first, to use yours instead", m.name);
+        }
+        let mut msg = if cfg.server_mode() && !cfg.guest() {
             crate::remote::mod_send(cfg, g, &p.dir, &p.name, &from, cancel, status, cb)?
         } else {
-            status("putting it on the shelf");
-            let there = Arriving::new(cfg)?;
+            let to = cfg.writable();
+            status(if to.own { "putting it in the game" } else { "putting it on the shelf" });
+            let there = Arriving::new(&to)?;
             transfer::copy_tree(&p.dir, there.dir(), &|_| false, cancel, cb)?;
             let sums = integrity::hash_tree(there.dir(), cancel, cb)?;
-            put(cfg, g, there.dir(), &sums, &p.name, &from)?
+            put(&to, g, there.dir(), &sums, &p.name, &from)?
         };
         if !p.note.is_empty() {
             msg.push_str(&format!(". {}", p.note));
@@ -1128,12 +1237,16 @@ pub fn add(cfg: &Config, db: &Db, g: &Game, source: &str, name: &str, kind: &str
 
 /// Remove a mod; this PC's copy of the game loses it too.
 pub fn remove(cfg: &Config, db: &Db, g: &Game, key: &str, status: &mut dyn FnMut(&str)) -> Result<String> {
-    let local = g.local_path(cfg);
-    if local.exists() && crate::launch::game_running(&local) {
-        bail!("{} seems to be running (or a program is open in its folder); close it first", g.full_name());
-    }
+    not_running(cfg, g)?;
     status("moving it to the trash");
-    let msg = if cfg.server_mode() { crate::remote::mod_remove(cfg, g, key)? } else { take(cfg, g, key)? };
+    let shelfs = key.strip_prefix("mod:").filter(|n| cfg.guest() && !notes(&cfg.mine(), g).is_ok_and(|own| own.mods.iter().any(|m| m.name == *n)));
+    let msg = if let Some(name) = shelfs {
+        // the shelf's own stays there: only this PC's copy goes without it
+        leave_out(cfg, g, name, true)?;
+        format!("{name} is out of {} on this PC (the shelf still has it)", g.full_name())
+    } else if cfg.guest() {
+        take(&cfg.mine(), g, key)?
+    } else if cfg.server_mode() { crate::remote::mod_remove(cfg, g, key)? } else { take(cfg, g, key)? };
     db.log(&g.id, &msg);
     here_too(cfg, db, g, status);
     Ok(msg)
@@ -1202,21 +1315,28 @@ pub fn follow(cfg: &Config, g: &Game, fetch: bool) -> Result<(usize, usize)> {
     if !local.is_dir() {
         return Ok((0, 0));
     }
-    let Some(notes) = shelf_notes(cfg, g)? else { return Ok((0, 0)) };
+    let Some(mut notes) = shelf_notes(cfg, g)? else { return Ok((0, 0)) };
+    // a guest's own ones, and those it took out
+    let own = if cfg.guest() { self::notes(&cfg.mine(), g)? } else { Notes::default() };
+    let mine: HashSet<&str> = own.mods.iter().flat_map(|m| m.files.iter().map(|f| f.path.as_str())).collect();
+    let all = cfg.guest().then(|| together(notes.clone(), &own));
+    let (out, kept): (Vec<Added>, Vec<Added>) = std::mem::take(&mut notes.mods).into_iter().partition(|m| own.without.contains(&m.name));
+    notes.mods = kept;
     let seen_path = local.join(SEEN);
     let mut seen: Seen = fs::read(&seen_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if notes.mods.is_empty() && notes.gone.is_empty() && seen.files.is_empty() {
+    if notes.mods.is_empty() && notes.gone.is_empty() && seen.files.is_empty() && out.is_empty() {
         return Ok((0, 0));
     }
-    let wanted: BTreeMap<&str, &ModFile> = notes.mods.iter().flat_map(|m| m.files.iter().map(|f| (f.path.as_str(), f))).collect();
+    let wanted: BTreeMap<&str, &ModFile> = notes.mods.iter().flat_map(|m| m.files.iter().map(|f| (f.path.as_str(), f))).filter(|(p, _)| !mine.contains(p)).collect();
     let (mut came, mut went) = (0, 0);
     // removed since this PC last looked
     let newest = notes.gone.iter().map(|x| x.at).max().unwrap_or(0);
     let mut drop: Vec<&str> = notes.gone.iter().filter(|x| x.at > seen.gone).map(|x| x.path.as_str()).collect();
     drop.extend(seen.files.keys().map(|s| s.as_str()).filter(|p| !wanted.contains_key(p)));
+    drop.extend(out.iter().flat_map(|m| m.files.iter().map(|f| f.path.as_str())));
     drop.sort_unstable();
     drop.dedup();
-    for p in drop.into_iter().filter(|p| !wanted.contains_key(p)) {
+    for p in drop.into_iter().filter(|p| !wanted.contains_key(p) && !mine.contains(p)) {
         let rel = safe(p)?;
         if local.join(&rel).is_file() {
             fs::remove_file(local.join(&rel)).with_context(|| format!("removing {p}"))?;
@@ -1265,7 +1385,7 @@ pub fn follow(cfg: &Config, g: &Game, fetch: bool) -> Result<(usize, usize)> {
                 }
             }
         }
-        sonic_world::sync(&local, &place, &notes, &[])?;
+        sonic_world::sync(&local, &place, all.as_ref().unwrap_or(&notes), &[])?;
     }
     fs::write(&seen_path, serde_json::to_vec(&seen)?)?;
     Ok((came, went))

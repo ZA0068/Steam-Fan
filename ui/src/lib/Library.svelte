@@ -229,7 +229,7 @@
   });
 
   const tileTitle = (t) =>
-    `${shownPath(t.path)}: ${t.n} game${t.n === 1 ? "" : "s"}. ${me.guest ? "" : t.virtual ? "Placed here softly." : "Drop games here to put them in; right-click for more."}`;
+    `${shownPath(t.path)}: ${t.n} game${t.n === 1 ? "" : "s"}. ${me.guest ? (t.virtual ? "" : "Drop games here to show them in it, on this PC.") : t.virtual ? "Placed here softly." : "Drop games here to put them in; right-click for more."}`;
 
   function badge(g) {
     if (g.kind === "Steam") {
@@ -262,7 +262,7 @@
           title={online ? (folder ? `A folder inside ${shownPath(folder)}` : "A folder on the shelf to keep games in") : "The shelf is offline"}><Icon name="folder" /> New folder</button>
       {/if}
       <button class="btn" disabled={running("read") || !status.shelf_online} onclick={() => api.refresh(false)} title="Look for new or changed games on the shelf"><Icon name="refresh" /> Read shelf</button>
-      <button class="btn" disabled={running("art") || !status.shelf_online} onclick={() => api.refreshArt(false)} title={me.guest ? "Copy artwork from the shelf" : "Copy artwork from the shelf and find missing covers on SteamGridDB"}><Icon name="artwork" /> Artwork</button>
+      <button class="btn" disabled={running("art") || !status.shelf_online} onclick={() => api.refreshArt(false)} title="Copy artwork from the shelf and find missing covers on SteamGridDB"><Icon name="artwork" /> Artwork</button>
       {#if status.steam_running}
         <button class="btn primary" disabled={running("steam") || !status.shelf_online}
           onclick={() => (askRestart = true)}
@@ -317,8 +317,8 @@
     {:else if shown.length === 0 && loaded && view === "tags" && !group}
       <div class="empty">
         <h2>No collections yet</h2>
-        {#if !me.guest}<p class="muted">A collection groups games by name only: nothing moves on the shelf, and a game can be in several.
-          Open a game and press <b>＋ Collection</b> under its name. To move folders together instead, use <b>Move / Rename</b>.</p>{/if}
+        <p class="muted">A collection groups games by name only: nothing moves on the shelf, and a game can be in several.
+          Open a game and press <b>＋ Collection</b> under its name.{#if !me.guest} To move folders together instead, use <b>Move / Rename</b>.{/if}</p>
       </div>
     {:else if shown.length === 0 && loaded && !(foldering && rows.length)}
       <p class="muted none">No games match.</p>
@@ -330,7 +330,7 @@
         <h3 data-folder={isRow ? s.path : undefined} data-kind={view} class:over={isRow && isOver(s.path)}
           oncontextmenu={isRow ? (e) => openMenu(e, tile(s.path)) : undefined}>
           {#if isRow && !folder}
-            <button class="sect" onclick={() => onnav({ folder: s.path })} title="Open {s.title}{me.guest ? '' : '. Drop games here to put them in; right-click for more'}">{s.title}</button>
+            <button class="sect" onclick={() => onnav({ folder: s.path })} title="Open {s.title}{me.guest ? '. Drop games here to show them in it, on this PC' : '. Drop games here to put them in; right-click for more'}">{s.title}</button>
           {:else if !s.tiles && !group && view !== "all" && view !== "pc"}
             <button class="sect" onclick={() => onnav({ group: s.title })} title="Only {s.title}">{s.title}</button>
           {:else}{s.title}{/if}

@@ -65,6 +65,11 @@ fn content(i: &Info) -> Info {
 
 /// The version's own info (empty fields: it has none of its own).
 pub fn info(v: &Game) -> Info {
+    crate::mine::over(&cache(v), cached_info(v))
+}
+
+/// The same, only what the shelf says.
+fn cached_info(v: &Game) -> Info {
     fs::read_to_string(cache(v).join(INFO)).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
@@ -104,6 +109,9 @@ pub fn save_info(cfg: &Config, v: &Game, i: &Info) -> Result<()> {
         bail!("{} isn't kept in versions", v.name);
     }
     let i = content(i);
+    if cfg.guest() {
+        return crate::mine::save_info(&cache(v), &cached_info(v), &i);
+    }
     if crate::pending::later(cfg) {
         write_info(&cache(v), &i)?;
         return crate::pending::add(crate::pending::Change::OwnInfo { id: v.id.clone() });
@@ -156,7 +164,7 @@ pub fn save_info_alone(cfg: &Config, t: &Title, v: &Game, i: &Info) -> Result<()
 
 /// The version's own picture on this PC.
 pub fn local(v: &Game, art: Art) -> Option<PathBuf> {
-    artwork::pick(&artwork::pictures_in(&cache(v)), &[art.name()])
+    artwork::shown_in(&cache(v), art)
 }
 
 /// Which pictures the version has for itself.
@@ -177,6 +185,9 @@ pub fn store(cfg: &Config, v: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
         bail!("{} isn't kept in versions", v.name);
     }
     let (data, ext) = artwork::steam_picture(bytes)?;
+    if cfg.guest() {
+        return crate::mine::store(&cache(v), art, &data, ext);
+    }
     let later = crate::pending::later(cfg);
     if later {
         // kept here until the shelf is back
@@ -205,7 +216,12 @@ pub fn store(cfg: &Config, v: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
 }
 
 /// Take a version's own picture away: it uses the newest version's, or the game's, again.
+/// (A guest's own: the one the shelf has for it.)
 pub fn remove(cfg: &Config, v: &Game, art: Art) -> Result<()> {
+    if cfg.guest() {
+        crate::mine::remove(&cache(v), art);
+        return Ok(());
+    }
     if crate::pending::later(cfg) {
         clear(&cache(v), art);
         return crate::pending::add(crate::pending::Change::Art { id: v.id.clone(), own: true, art });
@@ -320,7 +336,7 @@ pub fn fetch(cfg: &Config, v: &Game) -> Result<bool> {
     let c = cache(v);
     let mut changed = false;
     for (a, mtime) in crate::remote::listed(&c).unwrap_or_default() {
-        let have = local(v, a);
+        let have = artwork::pick_in(&c, a);
         if have.as_ref().map_or(false, |p| crate::shelf::mtime(p) / 1_000_000_000 >= mtime) {
             continue;
         }
@@ -425,8 +441,11 @@ pub struct Shown {
 
 /// The pictures in one picture folder, and what the server has beside them.
 struct Pictures {
+    /// a guest's own, then the shelf's
     here: Vec<(String, PathBuf)>,
     there: Vec<(Art, i64)>,
+    /// what a guest's Steam-Fan found where the shelf has none
+    found: Vec<(String, PathBuf)>,
 }
 
 /// One picture to show.
@@ -442,19 +461,24 @@ pub struct Picture {
 
 impl Pictures {
     fn of(dir: &std::path::Path, server: bool) -> Pictures {
-        let here = artwork::pictures_in(dir);
+        let mut here = crate::mine::pictures(dir);
+        here.extend(artwork::pictures_in(dir));
         // (the list is only needed when something isn't here)
         let whole = Art::all().into_iter().all(|a| artwork::pick(&here, &[a.name()]).is_some());
         let there = if server && !whole { crate::remote::listed(dir).unwrap_or_default() } else { vec![] };
-        Pictures { here, there }
+        Pictures { here, there, found: if whole { vec![] } else { crate::mine::found(dir) } }
     }
 
     fn get(&self, a: Art) -> Option<(Option<PathBuf>, u64)> {
-        if let Some(p) = artwork::pick(&self.here, &[a.name()]) {
+        let shown = |p: PathBuf| {
             let date = (crate::shelf::mtime(&p) / 1_000_000_000).max(0) as u64;
-            return Some((Some(p), date));
+            (Some(p), date)
+        };
+        if let Some(p) = artwork::pick(&self.here, &[a.name()]) {
+            return Some(shown(p));
         }
-        self.there.iter().find(|(k, _)| *k == a).map(|(_, date)| (None, (*date).max(0) as u64))
+        let there = self.there.iter().find(|(k, _)| *k == a).map(|(_, date)| (None, (*date).max(0) as u64));
+        there.or_else(|| artwork::pick(&self.found, &[a.name()]).map(shown))
     }
 }
 

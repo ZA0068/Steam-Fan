@@ -47,7 +47,7 @@
 
 <section>
   <h3>Share with other PCs</h3>
-  <p class="muted">A PC paired with the guest code can download your games and play them. It can't add, rename, move or delete anything on the shelf, and its saves stay on that PC.</p>
+  <p class="muted">A PC paired with the guest code can download your games and play them. What it changes (pictures, names, texts, mods, emulators) is on that PC only: it can't add, rename, move or delete anything on the shelf, and its saves stay there too.</p>
   {#if st}
     {#if st.code}
       <div class="row">

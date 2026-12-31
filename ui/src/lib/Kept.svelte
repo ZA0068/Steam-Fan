@@ -3,6 +3,7 @@
   // newer than a recomp takes, DLC, patches, the console game it was built from). They're on the
   // shelf only; this PC gets one when it's asked for.
   import { api, human, pickFile } from "./api.js";
+  import { me } from "./me.svelte.js";
   import Icon from "./Icon.svelte";
 
   // a game kept in versions: each has its own. `label`: the version shown
@@ -92,10 +93,10 @@
   }
 </script>
 
-{#if st}
+{#if st && !(me.guest && !items.length)}
   <div class="box">
     <h4>Extras{label ? ` of ${label}` : ""}{items.length ? ` · ${items.length}` : ""}</h4>
-    <p class="muted small">Files you keep with this game that it doesn't use right now: later updates, DLC, patches, the original game file. They stay on the shelf and take no space on this PC. Updating the game never changes them.</p>
+    <p class="muted small">{me.guest ? "Files the shelf keeps with this game that it doesn't use right now: later updates, DLC, patches, the original game file. Download copies one to this PC." : "Files you keep with this game that it doesn't use right now: later updates, DLC, patches, the original game file. They stay on the shelf and take no space on this PC. Updating the game never changes them."}</p>
     {#if st.why}<p class="note warn small">{online ? "Can't be shown now" : "The shelf can't be asked now"}: {st.why}</p>{/if}
 
     {#each groups as g (g.name)}
@@ -107,7 +108,9 @@
               <b>{i.name}</b>
               <div class="faint">{[human(i.size) || "empty", i.folder ? `folder, ${i.files} file${i.files === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}</div>
             </div>
-            {#if !fixed}
+            {#if !fixed && me.guest}
+              <button class="btn small" disabled={held || !!busy} title={held ? waitFor : "Copy it to this PC's Downloads"} onclick={() => download(i)}><Icon name="download" /> Download</button>
+            {:else if !fixed}
               {#if sure === i.key}
                 <span class="ask small">Move it to the shelf's trash?</span>
                 <button class="btn small danger sure" onclick={() => change(i, () => api.keptRemove(id, i.key))}>Remove</button>
@@ -148,7 +151,7 @@
       </div>
     {:else}
       <div class="row">
-        {#if !fixed}<button class="btn small" onclick={() => (adding = { paths: [], place: "" })}><Icon name="add" /> Add extras…</button>{/if}
+        {#if !fixed && !me.guest}<button class="btn small" onclick={() => (adding = { paths: [], place: "" })}><Icon name="add" /> Add extras…</button>{/if}
         {#if st.at}<button class="btn small ghost" onclick={() => api.open(st.at)} title={st.at}>Open the folder on the shelf</button>{/if}
       </div>
     {/if}

@@ -184,7 +184,7 @@
   });
   // pictures dropped on this page become screenshots (the artwork picker takes over while open)
   $effect(() => {
-    if (picking || moving || game.kind === "Steam" || me.guest) return;
+    if (picking || moving || game.kind === "Steam") return;
     ondroptarget(async (paths) => {
       const pics = paths.filter((p) => /\.(png|jpe?g|webp|bmp|gif)$/i.test(p));
       if (!pics.length) return;
@@ -285,11 +285,11 @@
   // without the shelf they're kept on this PC and sent when it's back. Moving and renaming need
   // the shelf, and Steam's games stay where they are.
   const ofSteam = $derived(game.kind === "Steam");
-  const canMove = $derived(!ofSteam && !me.guest && status.shelf_online);
+  // (a guest names and places games on its own PC: the shelf isn't needed for that)
+  const canMove = $derived(!ofSteam && (me.guest || status.shelf_online));
   // which picture is being chosen, and for whom: the version shown, or (for Steam's entry) the game
   let pickVer = $state(null);
   function pick(art, forGame = false) {
-    if (me.guest) return;
     picking = art;
     pickVer = forGame ? null : ver;
   }
@@ -356,22 +356,16 @@
     {/if}
     <div class="shade"></div>
     <div class="heroInner">
-      {#if me.guest}
-        <div class="poster"><Cover game={shown} size="big" /></div>
-      {:else}
       <button class="poster edit" onclick={() => pick("cover")} title={viewed ? `Change ${viewed.label}'s cover` : "Change the cover"}>
         <Cover game={shown} size="big" /><span class="pen">✎ Cover{viewed ? ` of ${viewed.label}` : ""}</span>
       </button>
-      {/if}
       <div class="headline">
-        {#if shown.art.logo && me.guest}
-          <img class="logo" src={shown.art.logo} alt={game.name} />
-        {:else if shown.art.logo}
+        {#if shown.art.logo}
           <button class="logoBtn edit" onclick={() => pick("logo")} title={viewed ? `Change ${viewed.label}'s logo` : "Change the logo"}>
             <img class="logo" src={shown.art.logo} alt={game.name} /><span class="pen">✎ Logo{viewed ? ` of ${viewed.label}` : ""}</span>
           </button>
         {:else if canMove}
-          <button class="titleBtn edit" onclick={() => (moving = true)} title="Rename it, or move it to another group">
+          <button class="titleBtn edit" onclick={() => (moving = true)} title={me.guest ? "Another name, or another group, on this PC" : "Rename it, or move it to another group"}>
             <h1>{game.name}</h1><span class="pen">✎</span>
           </button>
         {:else}
@@ -394,24 +388,24 @@
         {#if game.kind !== "Steam"}
           <div class="tags">
             {#each game.tags ?? [] as t}
-              <span class="tag"><button class="tagName" onclick={() => onnav("tags", { group: t })} title="Everything in {t}">🏷 {t}</button>{#if !ofSteam && !me.guest}<button class="tagX" title="Take it out of {t}" onclick={() => run(api.tagsSet(game.id, (game.tags ?? []).filter((x) => x !== t)).then(onchanged))}>✕</button>{/if}</span>
+              <span class="tag"><button class="tagName" onclick={() => onnav("tags", { group: t })} title="Everything in {t}">🏷 {t}</button>{#if !ofSteam}<button class="tagX" title="Take it out of {t}" onclick={() => run(api.tagsSet(game.id, (game.tags ?? []).filter((x) => x !== t)).then(onchanged))}>✕</button>{/if}</span>
             {/each}
-            {#if !ofSteam && !me.guest}
+            {#if !ofSteam}
               {#if tagging !== null}
                 <input class="input tagIn" list="sf-tags" placeholder="Collection name" bind:value={tagging} onkeydown={(e) => { if (e.key === "Enter") addTag(); if (e.key === "Escape") tagging = null; }} />
                 <datalist id="sf-tags">{#each allTags.filter((t) => !(game.tags ?? []).includes(t)) as t}<option value={t}></option>{/each}</datalist>
                 <button class="btn small" disabled={!tagging.trim()} onclick={addTag}>Add</button>
               {:else}
-                <button class="tagAdd" onclick={() => (tagging = "")} title="Put it in a collection: a group by name only, nothing moves on the shelf">＋ Collection</button>
+                <button class="tagAdd" onclick={() => (tagging = "")} title="Put it in a collection: a group by name only, nothing moves on the shelf{me.guest ? '. Yours are only on this PC' : ''}">＋ Collection</button>
               {/if}
             {/if}
           </div>
         {/if}
-        {#if game.soft && !me.guest}
+        {#if game.soft}
           {@const p = game.soft.place}
           <div class="softnote">
             <span>↗ Placed softly {p.version_of ? `as a version of ${allGames.find((x) => x.id === p.version_of)?.name ?? p.version_of}` : `in ${p.group}`}: its folder is still <span class="mono">{game.soft.group}/{game.soft.name}</span>.</span>
-            <button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.placeMakeReal(game.id).then((id) => onmoved(id)))} title="Move the folder to where it's shown">Make it real</button>
+            {#if !me.guest}<button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.placeMakeReal(game.id).then((id) => onmoved(id)))} title="Move the folder to where it's shown">Make it real</button>{/if}
             <button class="btn small ghost" disabled={busy} onclick={() => run(api.placeSet(game.id, null).then(onchanged))} title="Show it where its folder is">Undo</button>
           </div>
         {/if}
@@ -489,7 +483,9 @@
             <button class="btn" disabled={!status.shelf_online} onclick={() => (adding = { version: "", current: "", source: "", url: "", how: "file" })}
               title="Add another version of {game.name}: from a file, a folder, or its download link"><Icon name="add" /> Add version</button>
           {/if}
-          {#if game.kind !== "Steam" && !me.guest}
+          {#if game.kind !== "Steam" && me.guest}
+            <button class="btn" disabled={busy} onclick={() => (moving = true)} title={busy ? waitFor : "Give it another name, or show it in another group. Only on this PC"}><Icon name="edit" /> Rename / Place</button>
+          {:else if game.kind !== "Steam"}
             <button class="btn" disabled={busy || !status.shelf_online} onclick={() => (moving = true)} title={busy ? waitFor : "Move it to another group, or rename it"}><Icon name="edit" /> Move / Rename</button>
             <button class="btn danger ghost" disabled={busy || !status.shelf_online} onclick={() => (trashing = { all: real.length < 2 })}
               title={busy ? waitFor : "Take it off the shelf: it waits in the shelf's trash for 30 days (Settings > Trash puts it back)"}><Icon name="remove" /> Remove from shelf</button>
@@ -502,7 +498,7 @@
 
   <nav class="tabs">
     <button class:on={tab === "overview"} onclick={() => ontab("overview")}>Overview</button>
-    {#if !me.guest}<button class:on={tab === "art"} onclick={() => ontab("art")}>Artwork</button>{/if}
+    <button class:on={tab === "art"} onclick={() => ontab("art")}>Artwork</button>
     <button class:on={tab === "history"} onclick={() => ontab("history")}>History</button>
   </nav>
 
@@ -511,8 +507,11 @@
       <div class="box about">
         <div class="head">
           <h4>About{viewed ? ` ${viewed.label}` : ""}</h4>
-          {#if !editing && !me.guest}
-            <button class="btn small" disabled={!ready || storeState === "asking"} onclick={() => startEdit()}>Edit</button>
+          {#if !editing}
+            <div class="row">
+              {#if info?.mine?.text}<button class="btn small ghost" disabled={!ready} onclick={() => run(api.mineReset(game.id, ver, "text").then(() => { onchanged(); loadInfo(); }))} title="Take away what you changed here, and show the shelf's text">Back to the shelf's text</button>{/if}
+              <button class="btn small" disabled={!ready || storeState === "asking"} onclick={() => startEdit()}>Edit</button>
+            </div>
           {/if}
         </div>
         {#if editing}
@@ -520,7 +519,8 @@
           <div class="edit">
             {#if viewed}<p class="faint small">Only {viewed.label} changes: the other versions keep what they show.{viewed.id !== newest?.id ? ` A box left empty shows ${newest?.label}'s (the newest), in grey.` : ""}</p>{/if}
             {#if ofSteam}<p class="faint small">What you change here is yours and stays. A box left empty, or as it is, shows Steam's text.</p>{/if}
-            {#if !status.shelf_online}<p class="faint small">The shelf is away: this is saved on this PC, and goes to the shelf when it's back.</p>{/if}
+            {#if me.guest}<p class="faint small">This changes on this PC only. What you leave as it is keeps following the shelf.</p>
+            {:else if !status.shelf_online}<p class="faint small">The shelf is away: this is saved on this PC, and goes to the shelf when it's back.</p>{/if}
             <label class="field"><span>Description</span><textarea class="input" rows="5" bind:value={editing.description} placeholder={inh.description || "What is this game about?"}></textarea></label>
             <div class="two">
               <label class="field"><span>Made by</span><input class="input" bind:value={editing.developer} placeholder={inh.developer || ""} /></label>
@@ -550,24 +550,23 @@
             </div>
           {/if}
           {#if viewed && info.own && !info.own.description?.trim() && info.info.description && newest && viewed.id !== newest.id}
-            <p class="faint small">{viewed.label} has no text of its own yet: this is {newest.label}'s, the newest.{#if !me.guest} Edit gives {viewed.label} its own.{/if}</p>
+            <p class="faint small">{viewed.label} has no text of its own yet: this is {newest.label}'s, the newest. Edit gives {viewed.label} its own.</p>
           {/if}
         {:else}
           <p class="muted">
-            {#if !ofSteam && me.guest}No description yet.
-            {:else if !ofSteam}No description yet. Press Edit to say what this game is, who made it, and where it's from.
+            {#if !ofSteam}No description yet. Press Edit to say what this game is, who made it, and where it's from.
             {:else if !info || storeState === "asking"}Reading its page in Steam's store…
             {:else if storeState === "away"}Steam's store can't be reached now. The description comes by itself later.
             {:else}Steam's store has no page for this game (any more). Press Edit to write a description yourself.{/if}
           </p>
         {/if}
-        {#if viewed && info?.series && !editing && !me.guest && !info.own?.description?.trim()}
+        {#if viewed && info?.series && !editing && !info.own?.description?.trim()}
           <p class="faint small series">{game.name} has text from before it was kept in versions{info.series.description ? `: “${info.series.description.slice(0, 90).trim()}${info.series.description.length > 90 ? "…" : ""}”` : ""}. No version shows it.
             <button class="btn small" disabled={!ready} onclick={useSeries}>Use it for {viewed.label}…</button></p>
         {/if}
       </div>
       {#if game.kind !== "Steam" && info}
-        <Gallery {game} shots={info.screenshots} page={info.info.page} version={viewed?.id ?? null} label={viewed?.label ?? ""} from={info.shots_from ?? null} offer={info.series_shots ?? 0} onchanged={loadInfo} />
+        <Gallery {game} shots={info.screenshots} page={info.info.page} version={viewed?.id ?? null} label={viewed?.label ?? ""} from={info.shots_from ?? null} offer={info.series_shots ?? 0} hidden={info.mine?.hidden ?? 0} onchanged={loadInfo} />
       {/if}
       <div class="cards">
         <div class="box">
@@ -581,7 +580,7 @@
             <div class="row">
               {#if status.shelf_online && !me.guest}<button class="btn small" onclick={() => api.open(info.shelf_path)}>Open on shelf</button>{/if}
               {#if (viewed ? viewed.on_pc : game.on_pc) && info.local_path}<button class="btn small" onclick={() => api.open(info.local_path)}>Open on PC</button>{/if}
-              {#if status.shelf_online && game.kind !== "Steam"}<button class="btn small" onclick={() => api.open(info.saves_path)}>Open saves</button>{/if}
+              {#if (status.shelf_online || me.guest) && game.kind !== "Steam"}<button class="btn small" onclick={() => api.open(info.saves_path)}>Open saves</button>{/if}
             </div>
           {/if}
         </div>
@@ -607,7 +606,7 @@
         {#if game.kind !== "Steam"}
           <div class="box">
             <h4>Files{viewed ? ` · ${viewed.label}` : ""}</h4>
-            {#if real.length > 1 && !me.guest}
+            {#if real.length > 1}
               <div class="vtarget">
                 <button class="btn small ghost" disabled={!target} onclick={markNewest}
                   title={game.newest_marked && target?.id === newest?.id ? "Work out the newest from names and dates again" : "Treat this version as the newest: first in the list, and what Play uses unless you chose another"}>
@@ -663,22 +662,22 @@
           {#if isProgram(game.kind)}
             <Mods id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} versions={real.filter((v) => v.id !== targetId)} {jobs} {ondroptarget} held={modsWait} {waitFor} />
           {/if}
-          {#if !me.guest}
-          {#if isProgram(game.kind)}
+          {#if isProgram(game.kind) && !me.guest}
             <Windows id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           {/if}
           <Saves id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           <Kept id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} {ondroptarget} held={keptWait} {waitFor} />
-          {/if}
         {/if}
       </div>
-    {:else if tab === "art" && !me.guest}
+    {:else if tab === "art"}
       <p class="muted">
         {#if viewed}Pictures of <b>{viewed.label}</b> alone. A picture it doesn't have comes from the newest version, then from {game.name}'s below.
+        {:else if me.guest}The pictures come from the shelf. One you choose here is shown instead, on this PC only, and in this PC's Steam library too (after Steam restarts).
         {:else if ofSteam}{shown.art.cover || shown.art.hero || shown.art.logo ? "Without a picture of your own, Steam's is shown." : "Steam has no pictures of this game."} One you choose here is shown instead, in Steam's library too (after Steam restarts). It's kept on the shelf, so every PC gets it.
         {:else}Pictures are kept on the shelf, so every PC gets them, and copied into Steam's library too (Steam shows them after it restarts).{/if}
       </p>
-      {@render slots(shown.art, viewed ? viewed.own_art : (info?.art_on_shelf ?? []), false)}
+      {#if viewed && me.guest}<p class="muted small">Ones you choose here are shown on this PC only.</p>{/if}
+      {@render slots(shown.art, viewed && !me.guest ? viewed.own_art : (info?.art_on_shelf ?? []), false)}
       {#if viewed && info?.game_art}
         <h4 class="artsHead">{game.name} in Steam's library</h4>
         <p class="muted">Steam's entry for {game.name} shows these, whichever version it starts (after Steam restarts). A version with no picture of its own, whose newest version has none either, shows them too.</p>
@@ -694,11 +693,11 @@
               {#if url}<img src={url} alt={a.label} />{:else}<span class="faint">None yet</span>{/if}
             </div>
             <div class="slotBar">
-              <div><b>{a.label}</b> <span class="faint">{a.hint}{viewed && !forGame && url && !own ? " · from the newest version or the game" : ofSteam && url && !own ? " · Steam's own" : ""}</span></div>
+              <div><b>{a.label}</b> <span class="faint">{a.hint}{me.guest ? (url && own ? " · yours, on this PC" : "") : viewed && !forGame && url && !own ? " · from the newest version or the game" : ofSteam && url && !own ? " · Steam's own" : ""}</span></div>
               <div class="row">
                 <button class="btn small" onclick={() => pick(a.id, forGame)}>Change</button>
                 {#if url && own}
-                  <button class="btn small ghost" onclick={async () => { await run(api.artRemove(game.id, a.id, forGame ? null : ver)); onchanged(); loadInfo(); }}>{viewed && !forGame ? "Use the inherited one" : ofSteam ? "Use Steam's own" : "Remove"}</button>
+                  <button class="btn small ghost" onclick={async () => { await run(api.artRemove(game.id, a.id, forGame ? null : ver)); onchanged(); loadInfo(); }}>{me.guest ? "Use the shelf's" : viewed && !forGame ? "Use the inherited one" : ofSteam ? "Use Steam's own" : "Remove"}</button>
                 {/if}
               </div>
             </div>

@@ -2,6 +2,7 @@
   // A game's earlier saves, on its page: Steam-Fan keeps the ones there were before each time it
   // was played, to go back to when a save is broken or played over.
   import { api, human } from "./api.js";
+  import { me } from "./me.svelte.js";
 
   // a game kept in versions: each has its own. `label`: the version shown
   let { id, label = "", jobs = [], online = false, held = false, waitFor = "" } = $props();
@@ -65,7 +66,7 @@
       <p class="muted small">{st.why}</p>
     {:else}
       <p class="muted small">
-        If a save is broken or was played over, go back to an earlier one. Steam-Fan keeps the last {st.keep}, each from a time you played. Settings stay as they are.
+        If a save is broken or was played over, go back to an earlier one. Steam-Fan keeps the last {st.keep}, each from a time you played{me.guest ? ", on this PC" : ""}. Settings stay as they are.
       </p>
       {#if st.now}
         <ul>
@@ -81,7 +82,7 @@
                 <button class="btn small primary" onclick={() => back(i)}>Yes, go back</button>
                 <button class="btn small ghost" onclick={() => (sure = null)}>No</button>
               {:else}
-                <button class="btn small" disabled={held || !online} title={held ? waitFor : ""} onclick={() => (sure = i.key)}>Go back to this save</button>
+                <button class="btn small" disabled={held || (!online && !me.guest)} title={held ? waitFor : ""} onclick={() => (sure = i.key)}>Go back to this save</button>
               {/if}
             </li>
           {/each}
@@ -89,7 +90,7 @@
         {#if items.length > shown.length}<button class="btn small ghost" onclick={() => (all = true)}>Show all {items.length}</button>{/if}
         {#if !items.length}<p class="small note">No earlier saves yet. The first one is kept the next time you play and save.</p>{/if}
       {:else}
-        <p class="small note">No saves on the shelf yet. They go there after you play.</p>
+        <p class="small note">{me.guest ? "No saves yet. They're kept here, on this PC, after you play." : "No saves on the shelf yet. They go there after you play."}</p>
       {/if}
     {/if}
     {#each going as j (j.id)}<p class="small note">{j.title}…</p>{/each}

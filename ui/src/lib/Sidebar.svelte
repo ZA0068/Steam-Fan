@@ -172,7 +172,7 @@
     <img src="/logo.svg" alt="" />
     <div>
       <strong>Steam-Fan</strong>
-      <small>{me.guest ? "guest: download and play" : "shelf · box · Steam"}</small>
+      <small>{me.guest ? "guest of this shelf" : "shelf · box · Steam"}</small>
     </div>
   </div>
 
@@ -225,7 +225,7 @@
           <button class="tw" onclick={() => toggle(`${kind}|${f.path}`)} title={open.has(`${kind}|${f.path}`) ? "Hide the folders inside" : "Show the folders inside"}>{open.has(`${kind}|${f.path}`) ? "▾" : "▸"}</button>
         {:else}<span class="tw"></span>{/if}
         <button class="fname" onclick={() => onfolder(kind, f.path)} oncontextmenu={(e) => openMenu(e, kind, f)}
-          title="{shownPath(f.path)}: {f.n} game{f.n === 1 ? '' : 's'}{me.guest ? '' : '. Drop a game or a download here to put it in; right-click for more'}">
+          title="{shownPath(f.path)}: {f.n} game{f.n === 1 ? '' : 's'}{me.guest ? '. Drop a game here to show it in there, on this PC' : '. Drop a game or a download here to put it in; right-click for more'}">
           <span class="fic"><Icon name="folder" /></span><span class="label">{f.name}</span><span class="n">{f.n}</span>
         </button>
       </div>

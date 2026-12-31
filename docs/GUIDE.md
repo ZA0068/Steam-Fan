@@ -293,20 +293,28 @@ A copy of each picture is kept on this PC, and the pictures are also copied into
 
 ## 🎟️ Sharing your library
 
-![Your own PCs can do everything, a guest can only download and play](pictures/sharing.svg)
+![Your own PCs can do everything, a guest can do everything on its own PC only](pictures/sharing.svg)
 
 Settings → **Share with other PCs** shows a **guest code**. A PC paired with it (Settings → **Find on my network**, type the code, **Pair**) is a guest:
 
 | | A guest | Paired with a 6-digit code |
 |---|---|---|
 | see the library, download games, play them, remove its own copy | yes | yes |
-| add, rename, move or delete games, change pictures and text, mods, extras, emulators | no | yes |
+| 🎨 change pictures, screenshots, names, text, collections, and the group a game is shown in | on that PC only | for every PC |
+| 🧩 add mods, take mods out | in its own copy of the game | for every PC |
+| 🕹️ get emulators, add keys, firmware or a BIOS | on that PC only | for every PC |
+| ⏪ go back to an earlier save, restore from the trash | its own | the shelf's |
+| 📎 extras | download | download, add, sort, remove |
+| add games and versions, move or delete them on the shelf, make folders | no | yes |
 | saves | stay on that PC | go to the shelf, so every PC continues |
 | Steam games | not shown (Steam shares those itself, with Steam Families) | yes |
 
 **Windows PCs** play Windows games, and Linux recomps once the shelf has their Windows version ([more](#windows-versions)). Until then such a game says "only for Linux" there, and can't be downloaded.
 
-The guest code stays the same until you press **New code** or **Turn off**; PCs that are in stay in until you press **Remove** beside them. The server refuses a guest's changes itself, whatever app asks.
+The guest code stays the same until you press **New code** or **Turn off**; PCs that are in stay in until you press **Remove** beside them. The server refuses a guest's changes to the shelf itself, whatever app asks.
+
+**What a guest changes** is laid over the shelf's on that PC. What it didn't change keeps following the shelf: a new cover on the shelf still arrives, unless the guest chose its own. **Use the shelf's** (Artwork tab), **Back to the shelf's text** (About), **Show the shelf's again** (Screenshots), **Put back** (Mods) and **use the shelf's** (Emulators) undo it. When you rename or move a game on the shelf, what guests changed about it starts over.
+
 **Pictures come along by themselves**: covers and banners of every game on the shelf, recomps too, the ones on the PC first. On Windows a guest can play with or without Steam: with **its own Steam** (installed there, with someone signed in) games are in Steam's library too; without one, Play starts them directly. No key is needed ([more](#keys)). A guest's own Steam library isn't shown in Steam-Fan, with a key or without.
 A guest's saves are only on its PC: nothing brings them back if that PC breaks. Emulator games come with the emulator, and with the keys, firmware or BIOS they need to start.
 
@@ -381,7 +389,7 @@ Every PC has **its own keys**, a guest's too. They stay on that PC and are never
 
 | Key | What it's for | On a guest's PC |
 |---|---|---|
-| **SteamGridDB** | finds covers, banners, logos and icons | not needed: pictures come from the shelf |
+| **SteamGridDB** | finds covers, banners, logos and icons | optional: the shelf's pictures come without it; with it, that PC can look for others |
 | **Steam Web API** + **Steam id** | belong to that PC's own Steam account; **Test the Steam key** says how many games it has | optional |
 
 They're kept in `secrets.env` beside the settings ([where](#where)), not in the settings file:

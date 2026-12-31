@@ -161,7 +161,7 @@ pub fn set_title(cfg: &Config, t: &Title, title: &str) -> Result<()> {
 
 /// A server older than titles drops them: shown on this PC for a moment, then gone. Refused.
 fn titles_kept(cfg: &Config, own: &str) -> Result<()> {
-    if !own.is_empty() && cfg.server_mode() && !crate::remote::server_can(cfg, "titles")? {
+    if !own.is_empty() && cfg.server_mode() && !cfg.guest() && !crate::remote::server_can(cfg, "titles")? {
         bail!("Steam-Fan-Server is too old to keep a title that isn't the folder's name: update it first (Settings › Update server, or: steam-fan server update). Renaming the folder works now: give it the same name as the title");
     }
     Ok(())
@@ -172,6 +172,11 @@ fn titles_kept(cfg: &Config, own: &str) -> Result<()> {
 pub fn rename(cfg: &Config, db: &mut Db, t: &Title, title: &str, folder: &str, versions: &[(String, String)]) -> Result<String> {
     if t.game.kind == Kind::Steam {
         bail!("Steam games can't be renamed");
+    }
+    if cfg.guest() {
+        // the folders are the shelf's: a guest gives it another name on its own PC
+        set_title(cfg, t, title)?;
+        return Ok(t.id());
     }
     let folder = folder.trim();
     if folder.is_empty() {
@@ -430,10 +435,10 @@ pub fn set_version(cfg: &Config, t: &Title, version: &str) -> Result<()> {
     if !version.is_empty() && !t.versions.iter().any(|v| v.version == version) {
         bail!("{} has no version {version}", t.game.name);
     }
-    let mut info = crate::artwork::info(&t.game);
+    let mut info = if cfg.guest() { crate::artwork::shelf_info(&t.game) } else { crate::artwork::info(&t.game) };
     info.default_version = version.to_string();
     if cfg.guest() {
-        // only for this PC: `remote::refresh` keeps it
+        // only for this PC: `remote::refresh` keeps it, in its copy of what the shelf says
         let dir = crate::artwork::cache_dir(&t.game);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(VERSION_HERE), version)?;
@@ -959,8 +964,8 @@ pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bo
         }
         // the server looks pictures up only when it has a SteamGridDB key itself; what's
         // missing then is found with this PC's, and goes to the server for every PC
-        // (a guest can't send any)
-        if fetch && !cfg.guest() && !artwork::sgdb_key().is_empty() && crate::remote::active(cfg).is_some() {
+        // (a guest's stay on its own)
+        if fetch && !artwork::sgdb_key().is_empty() && crate::remote::active(cfg).is_some() {
             look_up_art(cfg, db, in_step, again, &mut rep, &mut status);
         }
         rep.in_steam = art_into_steam(cfg, &games);

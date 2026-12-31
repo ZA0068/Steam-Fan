@@ -2,6 +2,7 @@
   // Settings › Trash: the games removed from the shelf, kept 30 days before they're deleted for good.
   import { onMount } from "svelte";
   import { api } from "./api.js";
+  import { me } from "./me.svelte.js";
 
   let items = $state(null);
   let error = $state("");
@@ -57,7 +58,11 @@
 
 <section>
   <h3>Trash</h3>
+  {#if me.guest}
+  <p class="muted">Mods you took out of a game on this PC wait here for 30 days, then they're deleted for good. Restore puts one back in its game.</p>
+  {:else}
   <p class="muted">Games removed from the shelf (Remove from shelf, on a game's page), mods and extras taken out of a game, and deleted folders that still held files, wait here for 30 days, then they're deleted for good. Restore puts one back where it was, with its pictures; a game's saves and extras never left the shelf.</p>
+  {/if}
   {#if error}<p class="bad small">{error}</p>{/if}
   {#if items === null && !error}
     <p class="faint small">Looking…</p>

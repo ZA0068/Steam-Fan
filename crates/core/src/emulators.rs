@@ -524,6 +524,12 @@ pub struct OnShelf {
     /// the release it came from (the tag), or "by hand"
     pub version: String,
     pub size: u64,
+    /// A guest's own copy, on its PC (it goes before the shelf's).
+    #[serde(default)]
+    pub mine: bool,
+    /// The version the shelf has, for a guest's own copy of it (empty: none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shelfs: String,
 }
 
 const VERSION_FILE: &str = ".steam-fan-emulator";
@@ -547,6 +553,8 @@ pub fn on_shelf(cfg: &Config) -> Vec<OnShelf> {
                         .or_else(|| d.build(os).and_then(|b| version_in_dir(&dir, b)))
                         .unwrap_or_else(|| BY_HAND.into()),
                     size: transfer::dir_size(&dir),
+                    mine: cfg.own,
+                    shelfs: String::new(),
                 });
             }
         }
@@ -838,18 +846,33 @@ pub fn place(cfg: &Config, d: &Def, os: &str, source: &Path, version: &str, canc
     }
     fs::rename(&tmp, &dst)?;
     let _ = fs::remove_dir_all(&old);
+    if cfg.own {
+        // the next start takes all of it, whatever its files' dates (see `prepare`)
+        let _ = fs::remove_file(local_dir(cfg, d.id).join(VERSION_FILE));
+    }
     Ok(dst)
+}
+
+/// A guest uses the shelf's again in place of its own copy. The next start gets it, and this PC's
+/// settings and saves go along (`drop_replaced`).
+pub fn use_shelfs(cfg: &Config, d: &Def) -> Result<String> {
+    let own = shelf_dir(&cfg.mine(), d.id, this_os());
+    if !cfg.guest() || !own.is_dir() {
+        bail!("this PC has no {} of its own", d.name);
+    }
+    fs::remove_dir_all(&own).with_context(|| format!("cannot remove {}", own.display()))?;
+    Ok(format!("{} comes from the shelf again, the next time you play", d.name))
 }
 
 /// Download the newest release of an emulator for a system onto the shelf (`channel`: its test builds).
 pub fn get(cfg: &Config, d: &Def, os: &str, channel: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
     let (named, version) = download_latest(d, os, channel, cancel, status, cb)?;
-    status(&format!("putting {} on the shelf", d.name));
+    status(&format!("putting {} {}", d.name, cfg.put_where()));
     let r = place(cfg, d, os, &named, &version, cancel, cb);
     let _ = fs::remove_file(&named);
     crate::source::downloads_dir_clean();
     r?;
-    Ok(format!("{} {version} for {os} is on the shelf", d.name))
+    Ok(format!("{} {version} for {os} is {}", d.name, cfg.put_where()))
 }
 
 // ---------------------------------------------------------------- newer releases
@@ -1001,9 +1024,22 @@ pub struct Ready {
 pub fn prepare(cfg: &Config, d: &Def, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<Ready> {
     let os = this_os();
     let local = local_dir(cfg, d.id);
+    // one a guest got itself goes before the shelf's
+    let mine = cfg.guest().then(|| shelf_dir(&cfg.mine(), d.id, os)).filter(|p| p.is_dir());
     if let Some(b) = d.build(os) {
-        // from the shelf (or the server)
-        if cfg.shelf_online() {
+        if let Some(src) = mine {
+            let version = |d: &Path| fs::read_to_string(d.join(VERSION_FILE)).ok();
+            if version(&src) == version(&local) {
+                transfer::copy_newer(&src, &local, &|_| false)?;
+            } else {
+                // another one was here (the shelf's): all of it, whatever its files' dates
+                status(&format!("setting {} up", d.name));
+                transfer::copy_tree(&src, &local, &|_| false, cancel, cb)?;
+            }
+            let top = fs::read_dir(&src)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            drop_replaced(&local, b, &top)?;
+        } else if cfg.shelf_online() {
+            // from the shelf (or the server)
             // what the shelf has at the top of the emulator's folder
             let mut shelf_top: Option<HashSet<String>> = None;
             if cfg.server_mode() {
@@ -1042,7 +1078,7 @@ pub fn prepare(cfg: &Config, d: &Def, cancel: &Cancel, status: &mut dyn FnMut(&s
         }
         return Ok(Ready { command, data });
     }
-    bail!("{} isn't on the shelf or on this PC: Settings → Emulators → Get {} (or install it)", d.name, d.name)
+    bail!("{} isn't {}on this PC: Settings → Emulators → Get {} (or install it)", d.name, if cfg.guest() { "" } else { "on the shelf or " }, d.name)
 }
 
 /// After an update came from the shelf: a program the shelf doesn't have any more (the new one
@@ -1172,10 +1208,16 @@ pub fn command(d: &Def, ready: &Ready, rom: &Path) -> Vec<String> {
 }
 
 /// Before playing: newer saves, states and settings from the shelf. (A guest gets only what games
-/// need to start, `system_files`: the server sends it nothing else.)
+/// need to start, `system_files`: the server sends it nothing else. Its own are on its PC.)
 pub fn pull_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
     let os = this_os();
     let mut n = 0;
+    if cfg.guest() {
+        n += pull_data(&cfg.mine(), d, ready)?;
+        if !cfg.shelf_online() {
+            return Ok(n);
+        }
+    }
     if cfg.server_mode() {
         let local = local_dir(cfg, d.id).join(".data-mirror");
         n += crate::remote::pull_tree(cfg, &remote_id(d.id, os), &local)?;
@@ -1191,10 +1233,11 @@ pub fn pull_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
     Ok(n)
 }
 
-/// After playing: newer saves, states and settings to the shelf. (A guest's stay where they are.)
+/// After playing: newer saves, states and settings to the shelf. (A guest's stay on its PC. Of its
+/// saves alone there's a second copy there, and of the ones before them: `save_history`.)
 pub fn push_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
     if cfg.guest() {
-        return Ok(0);
+        return push_data(&cfg.mine(), d, ready);
     }
     let os = this_os();
     let mut n = 0;
@@ -1211,7 +1254,8 @@ pub fn push_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
         let dst = shelf_data(cfg, d.id, os);
         for (dir, name) in &ready.data {
             crate::save_history::before_emulator(cfg, d.id, os, dir, name);
-            n += transfer::copy_newer(dir, &dst.join(name), &not_data)?;
+            let skip = |rel: &Path| not_data(rel) || (cfg.own && !crate::save_history::emulator_save(d.id, &Path::new(name).join(rel)));
+            n += transfer::copy_newer(dir, &dst.join(name), &skip)?;
         }
     }
     Ok(n)

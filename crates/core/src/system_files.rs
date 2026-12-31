@@ -136,7 +136,9 @@ fn folder(n: &Need, data: &Path, os: &str) -> Option<PathBuf> {
 
 /// The systems an emulator is kept for, with where this kind of file goes.
 fn places(cfg: &Config, d: &Def, n: &Need) -> Vec<(&'static str, PathBuf)> {
-    d.builds.iter().filter_map(|b| Some((b.os, folder(n, &emulators::shelf_data(cfg, d.id, b.os), b.os)?))).collect()
+    // (a guest's own are for its PC alone)
+    let builds = d.builds.iter().filter(|b| !cfg.own || b.os == emulators::this_os());
+    builds.filter_map(|b| Some((b.os, folder(n, &emulators::shelf_data(cfg, d.id, b.os), b.os)?))).collect()
 }
 
 /// Is this one of them: a file of an emulator's data on the shelf (`rel`: its path in there) that
@@ -267,6 +269,31 @@ pub fn on_this_pc(mut rows: Vec<Have>) -> Vec<Have> {
         for h in rows.iter_mut().filter(|h| installed_by_emulator(&h.emulator, &h.kind)) {
             h.addable = true;
             h.hint = "Sony's free PS3UPDAT.PUP, from the PS3 system update page on playstation.com. RPCS3 installs it on this PC, and every Linux PC gets it".into();
+            if crate::remote::guest_token() {
+                h.hint = h.hint.replace(", and every Linux PC gets it", "");
+            }
+        }
+    }
+    rows
+}
+
+/// What a guest has: the shelf's, and the ones it added on its own PC.
+pub fn with_mine(cfg: &Config, mut rows: Vec<Have>) -> Vec<Have> {
+    if cfg.guest() {
+        let mine = state(&cfg.mine());
+        if rows.is_empty() {
+            rows = mine.clone();
+        }
+        for h in &mut rows {
+            if let Some(m) = mine.iter().find(|m| m.count > 0 && m.emulator == h.emulator && m.kind == h.kind) {
+                h.files = m.files.clone();
+                h.count = m.count;
+            }
+            // (a PS3 firmware is only in RPCS3 itself)
+            if h.count == 0 && installed_by_emulator(&h.emulator, &h.kind) {
+                let home = emulators::def(&h.emulator).and_then(|d| emulators::here(cfg, d)).and_then(|r| r.data.first().map(|d| d.0.clone()));
+                h.count = home.is_some_and(|p| ps3_installed(&p.join(".config/rpcs3/dev_flash")).is_some()) as usize;
+            }
         }
     }
     rows
@@ -327,7 +354,7 @@ pub fn install_ps3_firmware(cfg: &Config, source: &Path, cancel: &Cancel, status
     if emulators::this_os() != "linux" {
         bail!("on this system, install it in RPCS3 itself: File > Install Firmware");
     }
-    if !cfg.shelf_online() {
+    if !cfg.shelf_online() && !cfg.guest() {
         bail!("the shelf isn't reachable, so the firmware wouldn't reach it: try again when it is");
     }
     let d = emulators::def("rpcs3").context("RPCS3 isn't known")?;
@@ -347,11 +374,11 @@ pub fn install_ps3_firmware(cfg: &Config, source: &Path, cancel: &Cancel, status
 
     let ready = emulators::prepare(cfg, d, cancel, status, cb)?;
     let Some((home, _)) = ready.data.first().cloned() else {
-        bail!("put RPCS3 on the shelf first (Get, in the list above): the firmware goes with it");
+        bail!("get RPCS3 first (Get, in the list above): the firmware goes with it");
     };
     let have = emulators::version_in_name(&name_of(Path::new(&ready.command[0])));
     if let Some(v) = have.filter(|v| emulators::is_newer(RPCS3_ALONE, v) == Some(true)) {
-        bail!("the shelf's RPCS3 is {v}, too old to install a firmware by itself: update RPCS3 first (Check for updates, in the list above), then add the firmware again");
+        bail!("RPCS3 is {v}, too old to install a firmware by itself: update RPCS3 first (Check for updates, in the list above), then add the firmware again");
     }
     emulators::pull_data(cfg, d, &ready)?;
 
@@ -394,6 +421,9 @@ pub fn install_ps3_firmware(cfg: &Config, source: &Path, cancel: &Cancel, status
         if let Ok(f) = fs::File::options().write(true).open(f.path()) {
             let _ = f.set_modified(now);
         }
+    }
+    if cfg.guest() {
+        return Ok(format!("PS3 firmware {version} is in RPCS3 on this PC"));
     }
     status("putting it on the shelf");
     emulators::push_data(cfg, d, &ready)?;
@@ -658,6 +688,9 @@ fn put(cfg: &Config, d: &Def, n: &Need, root: &Path, source: &Path, cancel: &Can
         Kind::WiiUKeys | Kind::N3dsKeys => (format!("{}'s {} is", d.name, n.in_text()), false),
         _ => (format!("{}'s {} ({}) is", d.name, n.in_text(), names.join(", ")), false),
     };
+    if cfg.own {
+        return Ok(format!("{what} on this PC: {} gets {} the next time you play", d.name, if many { "them" } else { "it" }));
+    }
     Ok(format!(
         "{what} on the shelf, for {}: each PC gets {} the next time it plays",
         systems.join(" and "),

@@ -485,7 +485,7 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     let kept = match rom_emulator(cfg, g) {
         Some(d) => {
             let ready = crate::emulators::prepare(cfg, d, &crate::transfer::Cancel::default(), &mut |_| {}, &mut |_| {})?;
-            if cfg.shelf_online() {
+            if cfg.shelf_online() || cfg.guest() {
                 match crate::emulators::pull_data(cfg, d, &ready) {
                     Ok(n) if n > 0 => db.log(&g.id, &format!("{n} newer {} files (saves, states, settings) taken from the shelf", d.name)),
                     Err(e) => db.log(&g.id, &format!("{} data not taken from the shelf: {e:#}", d.name)),

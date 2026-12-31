@@ -26,12 +26,13 @@ function targetAt(x, y, dragged) {
   const el = document.elementFromPoint(x, y)?.closest?.("[data-folder],[data-game]");
   if (!el) return null;
   if (el.dataset.folder !== undefined) return { kind: el.dataset.kind, path: el.dataset.folder };
-  return el.dataset.game === dragged.id ? null : { game: el.dataset.game, kind: el.dataset.kind };
+  // (a guest only shows games in other folders: making versions of them is the shelf's)
+  return el.dataset.game === dragged.id || me.guest ? null : { game: el.dataset.game, kind: el.dataset.kind };
 }
 
 /** A cover was pressed: a drag starts once the pointer has moved a bit. */
 export function press(e, game) {
-  if (e.button !== 0 || !foldered(game.kind) || me.guest) return;
+  if (e.button !== 0 || !foldered(game.kind)) return;
   start = { x: e.clientX, y: e.clientY, game };
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);

@@ -3,6 +3,7 @@
   import { api, pickFile, pagePicture, localPicture } from "./api.js";
   import PagePictures from "./PagePictures.svelte";
   import Cropper from "./Cropper.svelte";
+  import { me } from "./me.svelte.js";
 
   // version: a version's id when the picture is for that version alone
   let { game, art, hasKey, page = "", version = null, onclose, ondone, ondroptarget } = $props();
@@ -207,7 +208,7 @@
         {/if}
       </div>
       {#if error}<p class="error">{error}</p>{/if}
-      {#if saving}<p class="muted">Saving to the shelf…</p>{/if}
+      {#if saving}<p class="muted">{me.guest ? "Saving on this PC…" : "Saving to the shelf…"}</p>{/if}
       {/if}
     </div>
   </div>

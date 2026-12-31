@@ -153,7 +153,7 @@
   ]);
   const gridKey = $derived({
     name: "STEAMGRIDDB_API_KEY", label: "SteamGridDB API key", link: "https://www.steamgriddb.com/profile/preferences/api",
-    help: s?.guest ? "Not needed on a guest PC: the pictures come from the shelf, with the games." : "Covers, banners, logos and icons.",
+    help: s?.guest ? "To look for other covers, banners, logos and icons for this PC. The shelf's pictures come without it." : "Covers, banners, logos and icons.",
   });
   const keyInfo = $derived(s?.guest ? [...steamKeys, gridKey] : [gridKey, ...steamKeys]);
 </script>
@@ -165,7 +165,7 @@
       <section>
         <h3>Steam-Fan-Server</h3>
         {#if s.guest}
-          <p class="muted"><span class="dot good"></span> This PC is a <b>guest</b> of this shelf: you can download its games and play them. Your saves stay on this PC, and nothing on the shelf can be changed from here.</p>
+          <p class="muted"><span class="dot good"></span> This PC is a <b>guest</b> of this shelf: you can download its games, play them, and change how they look here: pictures, names, texts, collections, mods and emulators. All of that, and your saves, stays on this PC. The shelf can't be changed from here.</p>
         {:else}
           <p class="muted">With a server, the shelf is on it: games, pictures and saves come over the network, and the shelf setting below is not used. Addresses are tried in order (e.g. the home network first, then Tailscale). Leave empty to use the shelf folder directly.</p>
         {/if}
@@ -197,7 +197,7 @@
           {#if s.guest}
             To be able to change the shelf from this PC too, type a 6-digit code from the NAS here.
           {:else}
-            {#if s.paired}<span class="dot good"></span> This PC is paired and can do everything.{:else}Not paired yet. With a <b>guest code</b> (letters in it) this PC can download and play games. With a 6-digit code it can do everything.{/if}
+            {#if s.paired}<span class="dot good"></span> This PC is paired and can do everything.{:else}Not paired yet. With a <b>guest code</b> (letters in it) this PC can download and play games, and change them on this PC only. With a 6-digit code it can change the shelf too.{/if}
             Get a 6-digit code on the NAS with <span class="mono">docker exec steam-fan-server steam-fan-server pair</span>. Another address of the same server needs no new code.
           {/if}
         </p>
@@ -256,8 +256,9 @@
         </div>
       </section>
 
-      <Trash />
       {/if}
+
+      <Trash />
 
       <Appearance />
 

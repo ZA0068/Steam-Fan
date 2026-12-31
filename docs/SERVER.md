@@ -104,7 +104,7 @@ When nothing is paired yet, the log shows a code at start (`sudo docker logs ste
 
 ### Guests
 
-A PC paired with the **guest code** can download games and play them, and nothing else: it can't change the shelf, and its saves stay on it. The code is in the app under
+A PC paired with the **guest code** can download games and play them, and change them on its own PC, but the shelf is read-only for it, and its saves stay on that PC. The code is in the app under
 **Settings → Share with other PCs** (on a PC paired with a 6-digit code), or:
 
 ```sh

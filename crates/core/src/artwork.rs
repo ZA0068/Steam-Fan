@@ -286,9 +286,15 @@ pub fn pick_in(dir: &Path, art: Art) -> Option<PathBuf> {
     pick(&pictures_in(dir), &[art.name()])
 }
 
-/// The picture on this PC, if there is one (fast: no network).
+/// The picture shown on this PC, if there is one (fast: no network).
 pub fn local(g: &Game, art: Art) -> Option<PathBuf> {
-    pick(&pictures_in(&cache_dir(g)), &[art.name()])
+    shown_in(&cache_dir(g), art)
+}
+
+/// The same, for a picture folder on this PC: a guest's own (`mine`), else the shelf's.
+pub fn shown_in(cache: &Path, art: Art) -> Option<PathBuf> {
+    let one = |pics: Vec<(String, PathBuf)>| pick(&pics, &[art.name()]);
+    one(crate::mine::pictures(cache)).or_else(|| pick_in(cache, art)).or_else(|| one(crate::mine::found(cache)))
 }
 
 /// Every picture on the shelf for a game: what was set in the app first, then
@@ -401,9 +407,12 @@ pub(crate) fn steam_picture(bytes: &[u8]) -> Result<(Vec<u8>, &'static str)> {
 }
 
 /// Save a picture for a game: on the shelf (so every PC gets it) and on this PC. When the
-/// shelf can't be reached: on this PC, and on the shelf once it's back.
+/// shelf can't be reached: on this PC, and on the shelf once it's back. A guest's: only on its PC.
 pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> {
     let (data, ext) = steam_picture(bytes)?;
+    if cfg.guest() {
+        return crate::mine::store(&cache_dir(g), art, &data, ext);
+    }
     let later = crate::pending::later(cfg);
     if later {
         // kept here for now
@@ -431,8 +440,13 @@ pub fn store(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> 
     Ok(p)
 }
 
-/// Remove a picture set in the app (pictures inside the game folder stay).
+/// Remove a picture set in the app (pictures inside the game folder stay). A guest's own: the
+/// shelf's is shown again.
 pub fn remove(cfg: &Config, g: &Game, art: Art) -> Result<()> {
+    if cfg.guest() {
+        crate::mine::remove(&cache_dir(g), art);
+        return Ok(());
+    }
     if crate::pending::later(cfg) {
         clear_cached(g, art);
         return crate::pending::add(crate::pending::Change::Art { id: g.title_id(), own: false, art });
@@ -491,9 +505,15 @@ pub fn apply_to_steam(cfg: &Config, g: &Game, appid: u32) -> Result<usize> {
     Ok(n)
 }
 
-/// Which of a game's pictures were chosen in the app (those can be taken away again).
+/// Which of a game's pictures were chosen in the app (those can be taken away again; a guest can
+/// take away its own: `mine::arts`).
 pub fn chosen(cfg: &Config, g: &Game) -> Vec<Art> {
-    let mut v = if crate::pending::waiting(&g.title_id()) {
+    let mut v = if cfg.guest() {
+        // what this PC chose itself, and what the shelf's owner did
+        let mine = crate::mine::arts(&cache_dir(g));
+        let theirs = crate::remote::art_kinds(g).unwrap_or_default();
+        Art::all().into_iter().filter(|a| mine.contains(a) || theirs.contains(a)).collect()
+    } else if crate::pending::waiting(&g.title_id()) {
         // changed on this PC, not on the shelf yet: what's here
         Art::all().into_iter().filter(|a| local(g, *a).is_some()).collect()
     } else if let Some(k) = (!cfg.servers.is_empty()).then(|| crate::remote::art_kinds(g)).flatten() {
@@ -773,6 +793,15 @@ pub struct Filled {
     pub unfinished: bool,
 }
 
+/// Keep a picture nobody picked. A guest's isn't a choice of its own: the shelf's goes before it.
+fn store_found(cfg: &Config, g: &Game, art: Art, bytes: &[u8]) -> Result<PathBuf> {
+    if !cfg.guest() {
+        return store(cfg, g, art, bytes);
+    }
+    let (data, ext) = steam_picture(bytes)?;
+    crate::mine::store_found(&cache_dir(g), art, &data, ext)
+}
+
 /// Fill in the pictures a game is missing from SteamGridDB, from the entry with its name.
 pub fn auto_fill(cfg: &Config, g: &Game) -> Result<Filled> {
     let have: Vec<Art> = if cfg.server_mode() {
@@ -785,6 +814,13 @@ pub fn auto_fill(cfg: &Config, g: &Game) -> Result<Filled> {
     let missing: Vec<Art> = Art::all().into_iter().filter(|a| !have.contains(a)).collect();
     // Steam games already have Steam's art
     if g.kind == Kind::Steam || missing.is_empty() {
+        return Ok(Filled::default());
+    }
+    let missing: Vec<Art> = match cfg.guest() {
+        true => missing.into_iter().filter(|a| local(g, *a).is_none()).collect(),
+        false => missing,
+    };
+    if missing.is_empty() {
         return Ok(Filled::default());
     }
     let Some(id) = find_sgdb(g)?.map(|s| s.id) else { return Ok(Filled::default()) };
@@ -806,7 +842,7 @@ pub fn auto_fill(cfg: &Config, g: &Game) -> Result<Filled> {
         // doesn't get here, the next
         let (usual, huge): (Vec<_>, Vec<_>) = list.iter().partition(|i| i.width <= 4096);
         let got = usual.into_iter().chain(huge).take(3).any(|img| {
-            std::time::Instant::now() < until && download(&img.url).and_then(|b| store(cfg, g, art, &b)).is_ok()
+            std::time::Instant::now() < until && download(&img.url).and_then(|b| store_found(cfg, g, art, &b)).is_ok()
         });
         if got {
             done.added.push(art);
@@ -943,7 +979,7 @@ mod tests {
 /// Full covers are often 1 MB each; hundreds of them make scrolling slow.
 pub fn thumb(g: &Game) -> Option<PathBuf> {
     let cover = local(g, Art::Cover)?;
-    let out = cache_dir(g).join("cover-thumb.jpg");
+    let out = cover.with_file_name("cover-thumb.jpg");
     let fresh = match (fs::metadata(&cover), fs::metadata(&out)) {
         (Ok(c), Ok(t)) => t.modified().ok() >= c.modified().ok(),
         _ => false,
@@ -1138,14 +1174,22 @@ impl Place {
     }
 }
 
-/// The info on this PC (copied from the shelf), or empty.
+/// The info on this PC (copied from the shelf, and what a guest changed for itself), or empty.
 pub fn info(g: &Game) -> Info {
+    crate::mine::over(&cache_dir(g), shelf_info(g))
+}
+
+/// Only what the shelf says.
+pub(crate) fn shelf_info(g: &Game) -> Info {
     fs::read_to_string(cache_dir(g).join("info.toml")).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
 /// Save a game's info on the shelf and on this PC. When the shelf can't be reached: on this
-/// PC, and on the shelf once it's back.
+/// PC, and on the shelf once it's back. A guest's: only on its PC.
 pub fn save_info(cfg: &Config, g: &Game, info: &Info) -> Result<()> {
+    if cfg.guest() {
+        return crate::mine::save_info(&cache_dir(g), &shelf_info(g), info);
+    }
     let text = toml::to_string_pretty(info)?;
     if crate::pending::later(cfg) {
         fs::create_dir_all(cache_dir(g))?;
@@ -1203,6 +1247,13 @@ impl<'a> Shots<'a> {
             Shots::Version(v) => crate::own::cache(v).join("screenshots"),
         }
     }
+    /// The game's (or version's) picture folder on this PC.
+    pub fn home(&self) -> PathBuf {
+        match self {
+            Shots::Game(g) => cache_dir(g),
+            Shots::Version(v) => crate::own::cache(v),
+        }
+    }
     /// With a server: the list of the ones it has.
     pub fn remote_list(&self) -> PathBuf {
         self.cache().with_file_name("server-screenshots.json")
@@ -1244,7 +1295,21 @@ pub fn screenshots(g: &Game) -> Vec<PathBuf> {
 }
 
 /// Screenshots on this PC, sorted by name. With a server: the ones it has (fetched when shown).
+/// A guest's own come after them, without those it doesn't want to see.
 pub fn shots_in(s: Shots) -> Vec<PathBuf> {
+    let mut v = shelf_shots(s);
+    if crate::mine::on() {
+        let home = s.home();
+        let hidden = crate::mine::hidden(&home);
+        v.retain(|p| !p.file_name().is_some_and(|n| hidden.iter().any(|h| n.to_string_lossy() == *h)));
+        let mut mine: Vec<PathBuf> = pictures_in(&crate::mine::shots_dir(&home)).into_iter().map(|(_, p)| p).collect();
+        mine.sort();
+        v.extend(mine);
+    }
+    v
+}
+
+fn shelf_shots(s: Shots) -> Vec<PathBuf> {
     let cache = s.cache();
     if let Ok(t) = fs::read_to_string(s.remote_list()) {
         let names: Vec<String> = serde_json::from_str(&t).unwrap_or_default();
@@ -1287,8 +1352,10 @@ pub fn add_screenshots(cfg: &Config, g: &Game, files: &[PathBuf]) -> Result<usiz
 /// Add pictures as screenshots. One that's there already isn't added twice.
 /// When the shelf can't be reached: on this PC, and on the shelf once it's back.
 pub fn add_shots(cfg: &Config, s: Shots, files: &[PathBuf]) -> Result<usize> {
-    if crate::pending::later(cfg) {
-        let cache = s.cache();
+    let guest = cfg.guest();
+    if guest || crate::pending::later(cfg) {
+        // (a guest's stay on its PC, beside the shelf's)
+        let cache = if guest { crate::mine::shots_dir(&s.home()) } else { s.cache() };
         fs::create_dir_all(&cache)?;
         let mut have: std::collections::HashSet<Vec<u8>> = shots_in(s).into_iter().filter_map(|p| fs::read(p).ok()).map(|b| digest(&b)).collect();
         let (id, own) = s.owner();
@@ -1301,6 +1368,10 @@ pub fn add_shots(cfg: &Config, s: Shots, files: &[PathBuf]) -> Result<usize> {
             let (data, ext) = steam_picture(&bytes).with_context(|| format!("{} isn't a picture", f.display()))?;
             let name = new_shot_name(&cache, ext, &shot_names(s));
             fs::write(cache.join(&name), &data)?;
+            if guest {
+                n += 1;
+                continue;
+            }
             s.relist(|l| l.push(name.clone()));
             crate::pending::add(crate::pending::Change::ShotAdd { id: id.clone(), own, name })?;
             n += 1;
@@ -1353,6 +1424,13 @@ pub fn remove_screenshot(cfg: &Config, g: &Game, name: &str) -> Result<()> {
 pub fn remove_shot(cfg: &Config, s: Shots, name: &str) -> Result<()> {
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         bail!("bad name");
+    }
+    if cfg.guest() {
+        let home = s.home();
+        let Some(mine) = crate::mine::shot(&home, name) else { return crate::mine::hide(&home, name) };
+        fs::remove_file(mine)?;
+        forget_views(&crate::mine::shots_dir(&home), name.rsplit_once('.').map_or(name, |(s, _)| s));
+        return Ok(());
     }
     let cache = s.cache();
     let forget = || {
@@ -1629,7 +1707,7 @@ fn digest(bytes: &[u8]) -> Vec<u8> {
 /// and screenshots.
 /// When the shelf can't be reached: the ones on this PC.
 fn known_pictures(cfg: &Config, s: Shots) -> std::collections::HashSet<Vec<u8>> {
-    let here = crate::pending::later(cfg);
+    let here = cfg.guest() || crate::pending::later(cfg);
     let shots = if here { s.cache() } else { s.shelf(cfg) };
     let dir = shots.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut all: Vec<PathBuf> = pictures_in(&dir).into_iter().map(|(_, p)| p).collect();
@@ -1653,8 +1731,8 @@ pub fn add_screenshots_from_urls(cfg: &Config, g: &Game, urls: &[String]) -> Res
 
 /// The same, as a game's screenshots or a version's own.
 pub fn add_shots_from_urls(cfg: &Config, s: Shots, urls: &[String]) -> Result<Added> {
-    // without the server: downloaded here, kept here until the shelf is back
-    if cfg.server_mode() && !crate::pending::later(cfg) {
+    // without the server: downloaded here, kept here until the shelf is back (a guest's stay here)
+    if cfg.server_mode() && !cfg.guest() && !crate::pending::later(cfg) {
         if matches!(s, Shots::Version(_)) {
             crate::remote::require_own_shots(cfg)?;
         }

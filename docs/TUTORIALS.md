@@ -3,7 +3,7 @@
 Short steps for every action. Words in **bold** are the buttons, just as they're written in Steam-Fan.
 
 > [!TIP]
-> 🟩 = every PC can do it, a guest's too. 🔑 = only a PC with **hard pairing** ([what's that?](#soft-hard)).
+> 🟩 = every PC can do it. On a guest's PC it changes **that PC only**, never the shelf. 🔑 = only a PC with **hard pairing** ([what's that?](#soft-hard)).
 
 <a id="index"></a>
 
@@ -76,11 +76,11 @@ Steam-Fan has two kinds of links, for **PCs** and for **games**. The idea is the
 
 | | 🎟️ Soft | 🔑 Hard |
 |---|---|---|
-| **A PC** | can only **download and play** | can do **everything** |
+| **A PC** | can do everything **on that PC**; the shelf is read-only | can do **everything** |
 | **A game in a folder** | is only **shown** there | really **moves** there |
 | **Changes files on the shelf?** | 🟢 No, never | 🟠 Yes |
 
-![Hard: your own PCs, paired with a 6-digit code, can do everything. Soft: a guest's PC, paired with the guest code, can only download and play](pictures/sharing.svg)
+![Hard: your own PCs, paired with a 6-digit code, can do everything. Soft: a guest's PC, paired with the guest code, can do everything on its own PC but can't change the shelf](pictures/sharing.svg)
 
 <a id="hard-pair"></a>
 
@@ -107,7 +107,7 @@ It worked when it says *This PC is paired and can do everything*. The code works
 
 4. **To play**, press **Play**. If that PC has its own Steam with someone signed in, it asks to add the game there: **Add & play**, or **Play without Steam**. Without Steam the game starts right away. No key is needed.
 
-Done. That PC sees your library with its pictures, downloads and plays. The code stays the same, so it works for the next PC too.
+Done. That PC sees your library with its pictures, downloads and plays. It can also choose its own covers, names, texts, mods and emulators: only that PC sees them. The code stays the same, so it works for the next PC too.
 
 > [!IMPORTANT]
 > A guest's saves are **only on that PC**. And a game that says *only for Linux* needs its [Windows version](#add-windows) first.
@@ -146,16 +146,18 @@ Steam-Fan tries the addresses from top to bottom. The arrow **↑** moves one up
 
 <a id="soft-place"></a>
 
-### ↗ Place a game softly 🔑
+### ↗ Place a game softly 🟩
 
 ![Soft: the game is shown in another group, its folder stays. Hard: the folder really moves](pictures/placing.svg)
 
-1. Open the game and press **Move / Rename**.
+1. Open the game and press **Move / Rename** (on a guest's PC: **Rename / Place**).
 2. Pick **Only place it there**.
 3. Choose the group, and the name to show. With **As** you can also show it as a version of another game.
 4. Press **Place it there**.
 
 On its page you now see *↗ Placed softly*, with two buttons: **Make it real** moves the folder after all, **Undo** puts it back. (Emulator games can't be placed softly.)
+
+🎟️ On a guest's PC, only that PC shows it there, and there's no **Make it real**. Dragging the cover onto a folder does the same.
 
 <a id="hard-move"></a>
 
@@ -299,13 +301,15 @@ The game's own files are **not copied again**. Linux PCs keep getting the Linux 
 
 <a id="add-mod"></a>
 
-### 🧩 A mod
+### 🧩 A mod 🟩
 
 1. Open the game and press **Add mod…**
 2. Paste a link (GameBanana, GitHub, a direct one), press **Choose files…**, or drop the file there.
 3. Press **Add**. The next time you play, it's in the game.
 
 **Remove** takes it out again. It waits in the trash for 30 days.
+
+🎟️ On a guest's PC, download the game first: the mod goes into that PC's copy. A mod of the shelf's can be taken out there too, and **Put back** brings it back.
 
 <a id="add-extras"></a>
 
@@ -314,7 +318,7 @@ The game's own files are **not copied again**. Linux PCs keep getting the Linux 
 1. Open the game and press **Add extras…**
 2. Choose files or a folder, check the kind beside each one, and press **Add**.
 
-They're kept with the game, on the shelf only. **Download** puts one into this PC's Downloads.
+They're kept with the game, on the shelf only. **Download** puts one into this PC's Downloads 🟩.
 
 <p align="right"><a href="#index">⬆️ Index</a></p>
 
@@ -341,12 +345,12 @@ Right-click the folder:
 
 <a id="rename"></a>
 
-### 🏷️ Rename a game
+### 🏷️ Rename a game 🟩
 
 1. Click its title, or press **Move / Rename** and pick **Rename**.
 2. Type the new name and press **Rename**.
 
-Saves, pictures and the play time in Steam stay.
+Saves, pictures and the play time in Steam stay. 🎟️ A guest's name for it is on that PC only.
 
 <a id="together"></a>
 
@@ -361,7 +365,7 @@ Did Steam-Fan take different games for versions? Press **Different games?** on t
 
 <a id="collections"></a>
 
-### 🔖 Collections
+### 🔖 Collections 🟩
 
 1. Open a game and press **＋ Collection** under its name.
 2. Type a name, for example *Favourites*, and press **Add**.
@@ -378,27 +382,31 @@ Nothing moves, and a game can be in many. They're all under **Collections** in t
 
 <a id="covers"></a>
 
-### 🖼️ Covers, banners and logos 🔑
+### 🖼️ Covers, banners and logos 🟩
 
 1. Click the cover on the game's page, or open the **Artwork** tab and press **Change**.
 2. Pick one from the game's web page or SteamGridDB, press **Upload…**, or paste a link and press **Use link**.
 
 Every PC gets it, and Steam shows it after its next start.
 
+🎟️ On a guest's PC, only that PC shows it. **Use the shelf's** goes back.
+
 <a id="screenshots"></a>
 
-### 📸 Screenshots 🔑
+### 📸 Screenshots 🟩
 
 Press **＋ Add screenshots…**, drop pictures onto the page, or press **From a web page…**, paste the address and pick the ones you like.
 
 <a id="about"></a>
 
-### ✍️ The About text and links 🔑
+### ✍️ The About text and links 🟩
 
 1. Open the game and press **Edit** beside **About**.
 2. Fill in what you like: description, who made it, when, its page.
 3. Put the **Download link** in too: that's what [updates](#update-game) and repairs use.
 4. Press **Save**.
+
+🎟️ On a guest's PC, **Back to the shelf's text** takes the changes away again.
 
 <a id="look"></a>
 
@@ -442,7 +450,7 @@ Does the link only work in a browser? Download it there and choose **Use a file 
 
 <a id="saves"></a>
 
-### ⏪ Go back to an earlier save 🔑
+### ⏪ Go back to an earlier save 🟩
 
 1. Close the game.
 2. Open its page, find **Earlier saves** and look at the dates.
@@ -462,9 +470,9 @@ It waits in the trash for **30 days**. Its saves stay on the shelf.
 
 <a id="trash"></a>
 
-### ♻️ Get it back 🔑
+### ♻️ Get it back 🟩
 
-Open **Settings → Trash** and press **Restore** beside it.
+Open **Settings → Trash** and press **Restore** beside it. (A guest's trash holds the mods taken out on that PC.)
 
 > [!CAUTION]
 > **Delete now** and **Empty trash** delete **for good**. Nothing brings those games back.
@@ -487,36 +495,38 @@ Open **Settings → Steam-Fan-Server** and press **Update server**. It waits unt
 
 <a id="emulators"></a>
 
-## 🕹️ Emulators 🔑
+## 🕹️ Emulators
 
 <a id="emulator-get"></a>
 
-### ⬇️ Get an emulator
+### ⬇️ Get an emulator 🟩
 
 1. Open **Settings → Emulators**.
 2. Press **Get** beside it. For one without a download there, press **file…** and choose the one you got yourself.
 
 Every PC takes it from the shelf when it plays. **Check for updates** looks for newer ones.
 
+🎟️ A guest's PC gets the shelf's by itself. One you get there is for that PC only, and is used before the shelf's until you press **use the shelf's**.
+
 <a id="keys"></a>
 
-### 🔐 Add keys, firmware or a BIOS
+### 🔐 Add keys, firmware or a BIOS 🟩
 
 1. Open **Settings → Emulators → System files**.
 2. Press **Add…** beside what's *missing*, and choose the file from your own console (a zip is fine too).
 
-Steam-Fan checks it and puts it in the right place, for every PC.
+Steam-Fan checks it and puts it in the right place, for every PC (a guest's: for that PC).
 
 <a id="system"></a>
 
-### 📺 Add a system
+### 📺 Add a system 🟩
 
 1. In **Settings → Emulators → Systems**, choose one under **Add a system…** and press **Add**.
 2. Press **Save settings**, then **Read shelf** in the library.
 
 <a id="dlc"></a>
 
-### 📦 Updates and DLC (Switch and Wii U)
+### 📦 Updates and DLC (Switch and Wii U) 🔑
 
 1. Put the update or DLC file into the game's folder on the shelf (Wii U: its folder beside the games).
 2. Press **Read shelf**.
@@ -540,13 +550,13 @@ The game's page shows them under **Updates and DLC**, and the emulator uses them
 
 <a id="cover-key"></a>
 
-### 🖼️ Get covers by themselves 🔑
+### 🖼️ Get covers by themselves 🟩
 
 1. Make a free key on [steamgriddb.com](https://www.steamgriddb.com/profile/preferences/api).
 2. Paste it under **Settings → Steam and API keys** and press **Save**.
 3. Press **Artwork** in the library. Missing covers come by themselves from now on.
 
-A guest's PC doesn't need this: it gets the pictures from the shelf.
+A guest's PC gets the shelf's pictures without a key. With its own key it can look for others.
 
 <a id="no-start"></a>
 

@@ -111,15 +111,16 @@ fn original(cfg: &Config, g: &Game) -> PathBuf {
 }
 
 pub fn backup(cfg: &Config, g: &Game) -> Result<()> {
-    // (a guest's go nowhere: they're only put aside on this PC, so a game can be removed)
+    // (a guest's go nowhere: they're only put aside on this PC, so a game can be removed and an
+    // earlier save can be gone back to)
     if !cfg.shelf_online() && !cfg.guest() {
         bail!("the shelf isn't reachable, so saves were not backed up");
     }
     let local = g.local_path(cfg);
     let saves = g.save_path(cfg);
     // the ones on the shelf are kept too, to go back to (a server does that itself)
-    if !cfg.server_mode() && g.kind != Kind::Steam {
-        crate::save_history::before_backup(cfg, g);
+    if g.kind != Kind::Steam && (cfg.guest() || !cfg.server_mode()) {
+        crate::save_history::before_backup(&cfg.writable(), g);
     }
     match g.kind {
         Kind::Fan | Kind::NonSteam | Kind::Recomp => {

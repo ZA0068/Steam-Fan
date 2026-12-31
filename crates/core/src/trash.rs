@@ -440,7 +440,11 @@ fn entries(cfg: &Config) -> Vec<Entry> {
 }
 
 /// What's in the trash, newest first (and what waited its 30 days is deleted now).
+/// (A guest has one of its own, on its PC: what it took out of its copies of games.)
 pub fn list(cfg: &Config) -> Result<Vec<Entry>> {
+    if cfg.guest() {
+        return list(&cfg.mine());
+    }
     if cfg.server_mode() {
         return crate::remote::trash_list(cfg);
     }
@@ -453,6 +457,9 @@ pub fn list(cfg: &Config) -> Result<Vec<Entry>> {
 
 /// Put it back where it was. Its saves are still there.
 pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
+    if cfg.guest() {
+        return restore(&cfg.mine(), db, key);
+    }
     if cfg.server_mode() {
         return crate::remote::trash_restore(cfg, db, key);
     }
@@ -466,7 +473,7 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         crate::mods::give_back(cfg, &g, t, &dir.join("game"))?;
         let _ = fs::remove_dir_all(&dir);
         let said = format!("{} is back in {}", e.name, g.full_name());
-        db.log(&g.id, &format!("{} was put back from the shelf's trash", e.name));
+        db.log(&g.id, &format!("{} was put back from the trash", e.name));
         return Ok(said);
     }
     if !e.extra_of.is_empty() && inside(&e.from) {
@@ -558,6 +565,9 @@ pub(crate) fn merge(a: &Path, b: &Path) {
 
 /// Delete one entry for good, or (`None`) all of them.
 pub fn delete(cfg: &Config, key: Option<&str>) -> Result<String> {
+    if cfg.guest() {
+        return delete(&cfg.mine(), key);
+    }
     if cfg.server_mode() {
         return crate::remote::trash_delete(cfg, key);
     }

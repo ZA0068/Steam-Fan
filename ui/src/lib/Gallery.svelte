@@ -6,7 +6,17 @@
   // of its own (the newest version's label). `offer`: how many screenshots the game itself has
   // from before it was kept in versions (no version shows them; one can take them as its own).
   // Without the shelf, changes are kept on this PC and sent when it's back.
-  let { game, shots, page = "", version = null, label = "", from = null, offer = 0, onchanged } = $props();
+  let { game, shots, page = "", version = null, label = "", from = null, offer = 0, hidden = 0, onchanged } = $props();
+  // (a guest's changes are on its own PC; `hidden`: how many of the shelf's it took away here)
+  async function showAll() {
+    error = "";
+    try {
+      await api.mineReset(game.id, version, "screenshots");
+      onchanged();
+    } catch (e) {
+      error = String(e);
+    }
+  }
   const borrowed = $derived(version && from !== null);
   let adopting = $state(false);
   async function adopt() {
@@ -92,10 +102,9 @@
           <button class:on={layout === "grid"} onclick={() => setLayout("grid")} title="All of them, scrolling down with the page">Grid</button>
         </div>
       {/if}
-      {#if !me.guest}
+      {#if hidden}<button class="btn small ghost" onclick={showAll} title="You took {hidden === 1 ? 'one' : hidden} of the shelf's away on this PC">Show the shelf's again ({hidden})</button>{/if}
       <button class="btn small" onclick={() => (fromPage = !fromPage)}>🌐 From a web page…</button>
       <button class="btn small" onclick={async () => add(await pickFile({ images: true, multiple: true }))}>＋ Add screenshots…</button>
-      {/if}
     </div>
   </div>
   {#if fromPage}
@@ -105,7 +114,7 @@
     </div>
   {/if}
   {#if borrowed && shots.length}
-    <p class="faint small">{label} has none of its own: these are {from}'s (the newest version).{#if !me.guest} Adding one gives {label} its own; {from} keeps its.{/if}</p>
+    <p class="faint small">{label} has none of its own: these are {from}'s (the newest version). Adding one gives {label} its own; {from} keeps its.</p>
   {/if}
   {#if shots.length}
     <div class={layout === "grid" ? "grid" : "strip"}>
@@ -114,8 +123,8 @@
       {/each}
     </div>
   {:else}
-    <p class="muted">No screenshots yet.{#if !me.guest} Add some, or drop pictures onto this page.{/if}</p>
-    {#if version && offer && !me.guest}
+    <p class="muted">No screenshots yet. Add some, or drop pictures onto this page.</p>
+    {#if version && offer}
       <p class="faint small offer">{game.name} has {offer} screenshot{offer === 1 ? "" : "s"} from before it was kept in versions; no version shows them.
         <button class="btn small" disabled={adopting} onclick={adopt}>{adopting ? "Copying…" : `Use them for ${label}`}</button></p>
     {/if}
@@ -131,7 +140,7 @@
       <button class="btn small" onclick={() => (open = (open - 1 + shots.length) % shots.length)}>←</button>
       <span>{open + 1} / {shots.length}</span>
       <button class="btn small" onclick={() => (open = (open + 1) % shots.length)}>→</button>
-      {#if !borrowed && !me.guest}<button class="btn small danger" onclick={() => remove(shots[open][0])}>Remove</button>{/if}
+      {#if !borrowed}<button class="btn small danger" onclick={() => remove(shots[open][0])} title={me.guest ? "Not shown on this PC any more. The shelf keeps its own" : ""}>Remove</button>{/if}
       <button class="btn small" onclick={() => (open = -1)}>Close</button>
     </div>
   </div>
@@ -139,7 +148,7 @@
 
 <style>
   .box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
-  .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 12px; }
   .offer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 6px; }
   h4 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
   .row { display: flex; gap: 8px; }

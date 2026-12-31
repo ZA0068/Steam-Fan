@@ -386,7 +386,7 @@ fn server(cmd: ServerCmd) -> anyhow::Result<()> {
                 cfg.servers.insert(0, url);
             }
             cfg.save()?;
-            println!("Paired{}. Run `steam-fan sync` to read the library from the server.", if cfg.guest() { " as a guest: this PC can download and play the games there, and its saves stay here" } else { "" });
+            println!("Paired{}. Run `steam-fan sync` to read the library from the server.", if cfg.guest() { " as a guest: this PC can download and play the games there; what you change, and your saves, stay on this PC" } else { "" });
         }
         ServerCmd::Add { url } => {
             let url = clean(&url);

@@ -1,7 +1,7 @@
 <script>
   // A game's mods, on its page: what it has, adding one (a file, an archive, a folder or a
   // link) and removing one. They're kept with the game on the shelf, in the folder the game or a
-  // mod manager loads them from.
+  // mod manager loads them from. A guest's go into its own copy of the game.
   import { me } from "./me.svelte.js";
   import { api, human, pickFile } from "./api.js";
   import Icon from "./Icon.svelte";
@@ -35,7 +35,7 @@
     adding = null;
     sure = null;
     all = false;
-    error = "";
+    error = said = "";
     mine = [];
   });
   // how the last ones ended: what went wrong, or where it went
@@ -48,7 +48,7 @@
   const rows = $derived([...(st?.mods ?? [])].sort((a, b) => (b.empty - a.empty) || (b.unusable - a.unusable)));
   const empty = $derived(rows.filter((m) => m.empty).length);
   const shown = $derived(all ? rows : rows.slice(0, FEW));
-  const fixed = $derived(!st || !!st.why || me.guest); // can't be changed now, or not from here
+  const fixed = $derived(!st || !!st.why); // can't be changed now
   const world = $derived(st?.place.world); // a Sonic World: how this version loads them
 
   $effect(() => {
@@ -89,6 +89,19 @@
       error = String(e);
     }
   }
+  let said = $state("");
+  async function putBack(m) {
+    const on = id;
+    error = said = "";
+    try {
+      const s = await api.modBack(on, m.key);
+      if (on === id) said = s;
+    } catch (e) {
+      if (on === id) error = String(e);
+    }
+    const s = await api.modsList(on).catch(() => null);
+    if (s && on === id) got = { id: on, st: s };
+  }
   const day = (s) => new Date(s * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
   function from(m) {
     if (!m.source) return "";
@@ -101,12 +114,14 @@
   const isLink = (s) => /^https?:\/\//.test(s ?? "");
 </script>
 
-{#if st && !(me.guest && !rows.length)}
+{#if st}
   <div class="box">
     <h4>Mods{label ? ` of ${label}` : ""}{rows.length ? ` · ${rows.length}` : ""}</h4>
     <p class="muted small">
       {#if st.why && !st.place.folder}
         Its mods can't be shown now: {st.why}
+      {:else if me.guest}
+        Mods you add go into this PC's copy of the game, in <span class="mono">{st.place.folder}</span>. The shelf doesn't change, and neither do other PCs. The shelf's own mods come with the game.
       {:else if world?.finds}
         Kept with the game on the shelf, in <span class="mono">{st.place.folder}</span>, where this version finds them by itself. If one doesn't show up, turn on mods in the game's options and start it again.
       {:else if world}
@@ -129,18 +144,21 @@
             <div class="what">
               <b>{m.name}</b>
               {#if m.kind}<span class="tagk">{m.kind}</span>{/if}
+              {#if m.mine}<span class="tagk">yours</span>{:else if m.off}<span class="tagk">taken out</span>{/if}
               {#if m.empty}<span class="tagk badk">empty</span>{:else if m.unusable}<span class="tagk badk" title="It can load {st.place.loads.filter((l) => l !== 'cfg').map((l) => '.' + l).join(', ')} files. If this is an archive, add it here: it's unpacked.">can't be loaded</span>{/if}
               <div class="faint">
                 {[m.size ? human(m.size) : "", m.files > 1 ? `${m.files} files` : "", m.added ? `added ${day(m.added)}` : ""].filter(Boolean).join(" · ")}{#if from(m)}{" · "}{#if isLink(m.source)}<button class="lnk" onclick={() => api.open(m.source)} title={m.source}>{from(m)}</button>{:else}{from(m)}{/if}{/if}
               </div>
             </div>
-            {#if !fixed}
+            {#if !fixed && m.off}
+              <button class="btn small" disabled={held} title={held ? waitFor : "Put the shelf's mod in this PC's copy again"} onclick={() => putBack(m)}>Put back</button>
+            {:else if !fixed}
               {#if sure === m.key}
-                <span class="ask small">Remove it from every PC?</span>
+                <span class="ask small">{me.guest ? "Take it out of this PC's copy?" : "Remove it from every PC?"}</span>
                 <button class="btn small danger sure" onclick={() => drop(m)}>Remove</button>
                 <button class="btn small ghost" onclick={() => (sure = null)}>Cancel</button>
               {:else}
-                <button class="btn small ghost" disabled={held} title={held ? waitFor : "Take it out of the game (it waits in the shelf's trash for 30 days)"} onclick={() => (sure = m.key)}>Remove</button>
+                <button class="btn small ghost" disabled={held} title={held ? waitFor : me.guest && !m.mine && m.key.startsWith("mod:") ? "Take it out of this PC's copy (the shelf keeps it, and you can put it back)" : `Take it out of the game (it waits in ${me.guest ? "the" : "the shelf's"} trash for 30 days)`} onclick={() => (sure = m.key)}>Remove</button>
               {/if}
             {/if}
           </li>
@@ -196,6 +214,7 @@
     {#each working.filter((j) => j.what === "mod") as j (j.id)}<p class="small note">{j.title}: {j.status || "starting"}…</p>{/each}
     {#each elsewhere as j (j.id)}<p class="small note">{j.title}: {j.status || "waiting"}…</p>{/each}
     {#each ended as j (j.id)}<p class="small note" class:bad={j.error}>{j.error && j.game !== id ? `${j.title}: ` : ""}{j.error ?? j.result}</p>{/each}
+    {#if said}<p class="small note">{said}</p>{/if}
     {#if error}<p class="small note bad">{error}</p>{/if}
   </div>
 {/if}

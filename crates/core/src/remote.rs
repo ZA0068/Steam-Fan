@@ -1163,7 +1163,7 @@ pub(crate) fn keep_picture(dir: &Path, stem: &str, bytes: &[u8], date: i64) -> R
 fn bring(cfg: &Config, g: &Game, a: Art, want: &[(Art, i64)]) -> Result<bool> {
     let dir = artwork::cache_dir(g);
     let _one = bringing(&dir, a.name());
-    let have = artwork::local(g, a);
+    let have = artwork::pick_in(&dir, a);
     let small = dir.join("cover-thumb.jpg");
     let Some((_, date)) = want.iter().find(|(k, _)| *k == a) else {
         if a == Art::Cover {
@@ -1204,8 +1204,9 @@ pub fn fetch_one(cfg: &Config, g: &Game, a: Art) -> Result<bool> {
     if crate::pending::waiting(&g.title_id()) {
         return Ok(false);
     }
-    let Some(want) = listed(&artwork::cache_dir(g)) else { return Ok(false) };
-    let here = artwork::local(g, a);
+    let dir = artwork::cache_dir(g);
+    let Some(want) = listed(&dir) else { return Ok(false) };
+    let here = artwork::pick_in(&dir, a);
     match want.iter().find(|(k, _)| *k == a) {
         None if here.is_none() => return Ok(false),
         Some((_, date)) if here.is_some_and(|p| is_fresh(&p, *date)) => return Ok(false),
@@ -1355,6 +1356,9 @@ pub fn shot(cfg: &Config, s: artwork::Shots, name: &str) -> Result<PathBuf> {
     if name.contains('/') || name.contains('\\') || name.starts_with('.') {
         bail!("bad name");
     }
+    if let Some(mine) = crate::mine::shot(&s.home(), name) {
+        return Ok(mine);
+    }
     let p = s.cache().join(name);
     if !p.is_file() {
         let bytes = require(cfg)?.get_bytes(&format!("/art?{}&shot={}", s.query(), q(name)))?;
@@ -1421,6 +1425,11 @@ fn get_checked(s: &Server, system: &str, id: &str, f: &FileEntry, to: &Path, can
         on(-came);
         let _ = fs::remove_file(to);
     }
+}
+
+/// One file of a game as the server has it, to `to`.
+pub fn one_file(cfg: &Config, g: &Game, f: &FileEntry, to: &Path) -> Result<()> {
+    get_checked(&for_big(cfg)?, &system(cfg), &g.id, f, to, &Cancel::default(), &mut |_| {})
 }
 
 /// Copy a game from the server to this PC: only missing or changed files, each checked

@@ -375,7 +375,12 @@ fn state(cfg: &Config, g: &Game) -> Result<State> {
 /// For the game's page. None: this kind of game has none.
 pub fn look(cfg: &Config, g: &Game) -> Option<State> {
     can(g).ok()?;
-    let mut s = state(cfg, g).unwrap_or_else(|e| State { why: format!("{e:#}"), ..Default::default() });
+    let mut s = match state(cfg, g) {
+        Ok(s) => s,
+        // (a server from before guests could see them)
+        Err(_) if cfg.guest() => return None,
+        Err(e) => State { why: format!("{e:#}"), ..Default::default() },
+    };
     let at = dir(cfg, g);
     if !s.items.is_empty() && at.is_dir() {
         s.at = at.to_string_lossy().into_owned();

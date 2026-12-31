@@ -517,7 +517,7 @@ pub fn saves(what: &str, back: Option<usize>) -> i32 {
         Err(e) => return fail(e),
     };
     let Some(st) = save_history::look(&cfg, &g) else {
-        return fail(anyhow::anyhow!(if cfg.guest() { "this PC is a guest: its saves aren't on the shelf, so there are no earlier ones to go back to" } else { "Steam keeps the saves of its games itself" }));
+        return fail(anyhow::anyhow!("Steam keeps the saves of its games itself"));
     };
     if !st.why.is_empty() {
         return fail(anyhow::anyhow!("{}", st.why));

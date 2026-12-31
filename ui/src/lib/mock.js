@@ -6,6 +6,9 @@ const mockSteam = () => {
   const m = typeof localStorage !== "undefined" ? localStorage.getItem("mock-steam-here") : "";
   return { found: m !== "none", folder: mockOs() === "windows" ? "C:\\Program Files (x86)\\Steam" : "~/.local/share/Steam", name: m ? "" : "Player One", id: m ? "" : "76561190000000000" };
 };
+const mockStart = Math.floor(Date.now() / 1000);
+const mockOff = {}; // a guest took these mods of the shelf's out: { [game]: { [key]: true } }
+const mockMine = {}; // what a guest gave back: { [game]: { text: false, screenshots: false } }
 const mockGuest = () => typeof localStorage !== "undefined" && localStorage.getItem("mock-guest") === "1";
 // localStorage "mock-os" = "windows" or "macos": the settings of such a PC; "mock-new" = "1": no server set yet
 const mockOs = () => localStorage.getItem("mock-os") || "linux";
@@ -235,7 +238,21 @@ export function mock(cmd, args = {}) {
       return mockJob(`Undoing the update of ${games[0].name}`, "update", args.id, 1500);
     }
     // mods: SRB2 has its own folder, Sonic World sorts them, the rest get one made
-    case "mods_list": return modsOf(args.id);
+    case "mods_list": {
+      // a guest: the shelf's (one of them taken out here), and its own
+      const st = modsOf(args.id);
+      if (!mockGuest() || !st) return st;
+      const g = games.find((x) => x.id === args.id);
+      if (g && !g.on_pc && !g.versions?.some((v) => v.on_pc)) return { ...st, why: "download the game first: mods you add go into this PC's copy of it" };
+      const off = mockOff[args.id] ?? {};
+      return { ...st, mods: st.mods.map((m) => (off[m.key] ? { ...m, key: `off:${m.name}`, off: true } : { ...m, mine: m.key.startsWith("mod:") && m.added > mockStart })) };
+    }
+    case "mod_back": {
+      const name = args.key.slice(4);
+      delete (mockOff[args.id] ?? {})[`mod:${name}`];
+      return `${name} is in the game again`;
+    }
+    case "mine_reset": (mockMine[args.id] ??= {})[args.what] = false; return null;
     case "extras_look": return extrasOf(args.id);
     case "recomp_look": {
       const g = games.find((x) => x.id === args.id);
@@ -303,7 +320,8 @@ export function mock(cmd, args = {}) {
     }
     case "mod_remove": {
       const st = modsOf(args.id);
-      setTimeout(() => (st.mods = st.mods.filter((m) => m.key !== args.key)), 900);
+      const theirs = mockGuest() && args.key.startsWith("mod:") && !(st.mods.find((m) => m.key === args.key)?.added > mockStart);
+      setTimeout(() => (theirs ? ((mockOff[args.id] ??= {})[args.key] = true) : (st.mods = st.mods.filter((m) => m.key !== args.key))), 900);
       return mockJob(`Removing ${args.name}`, "mod", args.id, 1000);
     }
     case "play": return args.direct || !mockSteam().id || !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
@@ -398,6 +416,7 @@ export function mock(cmd, args = {}) {
         series_shots: args.version ? 3 : 0,
         game_art: args.version ? { cover: null, thumb: null, hero: null, logo: "/logo.svg", icon: null } : null,
         game_art_set: args.version ? ["logo"] : [],
+        mine: mockGuest() ? { text: true, hidden: 2, ...(mockMine[args.id]?.text === false && { text: false }), ...(mockMine[args.id]?.screenshots === false && { hidden: 0 }) } : null,
         shelf_path: "/mnt/nas-games/…", local_path: "~/Games/NonSteam/…", saves_path: "/mnt/nas-games/saves/…", rom_command: null, history: [["2026-11-26 07:00", "on this PC"]], art_on_shelf: [],
       };
     }
@@ -427,7 +446,7 @@ export function mock(cmd, args = {}) {
     case "theme_load": return { json: mockTheme.now, forced_default: false, path: "~/.config/steam-fan/theme.json", previous: mockTheme.prev };
     case "emulators_info": return {
       os: "linux", server: true,
-      on_shelf: [{ id: "cemu", os: "linux", version: "2.6", size: 52000000 }, { id: "ryujinx", os: "linux", version: "canary 1.4.14", size: 34000000 }, { id: "dolphin", os: "linux", version: "2609b", size: 100000000 }, { id: "azahar", os: "linux", version: "by hand", size: 135600639 }, { id: "pcsx2", os: "linux", version: "2.9.248", size: 59000000 }, { id: "rpcs3", os: "linux", version: "0.0.18-12817", size: 61236428 }],
+      on_shelf: [{ id: "cemu", os: "linux", version: "2.6", size: 52000000 }, { id: "ryujinx", os: "linux", version: "canary 1.4.14", size: 34000000, ...(mockGuest() && mockMine.emulator !== false && { mine: true, shelfs: "1.3.3" }) }, { id: "dolphin", os: "linux", version: "2609b", size: 100000000 }, { id: "azahar", os: "linux", version: "by hand", size: 135600639 }, { id: "pcsx2", os: "linux", version: "2.9.248", size: 59000000 }, { id: "rpcs3", os: "linux", version: "0.0.18-12817", size: 61236428 }],
       catalog: [
         { id: "dolphin", name: "Dolphin", systems: ["wii", "gc"], extensions: ["iso", "wbfs", "rvz"], page: "https://dolphin-emu.org/download/", builds: ["linux", "windows"], github: ["linux"], preview: [], installed: ["dolphin-emu"], installed_here: false, args: ["-b", "-e", "{rom}"] },
         { id: "cemu", name: "Cemu", systems: ["wiiu"], extensions: ["rpx", "wua"], page: "https://cemu.info/", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["cemu"], installed_here: false, args: ["-f", "-g", "{rom}"] },
@@ -435,6 +454,7 @@ export function mock(cmd, args = {}) {
         { id: "pcsx2", name: "PCSX2", systems: ["ps2"], extensions: ["iso", "chd"], page: "https://pcsx2.net/downloads", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["pcsx2-qt"], installed_here: false, args: ["-fullscreen", "-batch", "--", "{rom}"] },
         { id: "rpcs3", name: "RPCS3", systems: ["ps3"], extensions: ["iso"], page: "https://rpcs3.net/download", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["rpcs3"], installed_here: false, args: ["--no-gui", "{rom}"] },
       ] };
+    case "emulator_use_shelfs": mockMine.emulator = false; return "Ryujinx comes from the shelf again, the next time you play";
     case "emulator_get": case "emulator_add": return 7;
     case "emulator_system": return [
       { emulator: "ryujinx", kind: "keys", label: "Keys", needed: true, addable: true, hint: "prod.keys and title.keys from your Switch: the .keys file, or a zip or folder with them", files: ["prod.keys", "title.keys"], count: 2 },

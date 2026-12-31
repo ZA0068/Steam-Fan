@@ -18,7 +18,7 @@ use crate::emulators::{self, not_data};
 use crate::shelf::{Game, Kind};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -97,6 +97,8 @@ struct Unit {
     under: String,
     store: PathBuf,
     whose: Whose,
+    /// Files in the area that are no saves: mods a guest added to its copy of the game.
+    not: HashSet<String>,
 }
 
 enum Whose {
@@ -175,6 +177,11 @@ fn emulator_unit(emu: &str, rel: &str) -> Option<String> {
     }
 }
 
+/// Is this file of an emulator's data (its path in there) a save?
+pub(crate) fn emulator_save(emu: &str, rel: &Path) -> bool {
+    emulator_unit(emu, &rel.to_string_lossy().replace('\\', "/")).is_some()
+}
+
 /// Every save folder (or memory card) in an emulator's data. Only looks where they can be: the
 /// rest is thousands of files (installed updates, texture packs, shaders).
 fn emulator_units(emu: &str, area: &Path) -> BTreeSet<String> {
@@ -250,7 +257,7 @@ impl Unit {
 
     /// Is this file one of its saves (or settings)?
     fn takes(&self, rel: &str) -> bool {
-        if rel.ends_with(".steam-fan-part") {
+        if rel.ends_with(".steam-fan-part") || self.not.contains(rel) {
             return false;
         }
         match &self.whose {
@@ -353,7 +360,7 @@ impl Unit {
     /// Put an earlier save in the area's place. What's there now is kept first, so this can be
     /// undone the same way. `shipped`: the game's own copy of a file it came with. One of those that
     /// only changed after that save goes back to how it came.
-    fn go_back(&self, key: &str, shipped: &dyn Fn(&str) -> Option<PathBuf>) -> Result<Changed> {
+    fn go_back(&self, key: &str, shipped: &dyn Fn(&str) -> Result<Option<PathBuf>>) -> Result<Changed> {
         let (dir, at) = self.kept().into_iter().find(|(p, _)| p.file_name().is_some_and(|f| f == key)).context("that save isn't kept any more")?;
         let want = self.listed(&dir)?;
         self.keep(Some(key))?;
@@ -364,7 +371,7 @@ impl Unit {
         let mut put: Vec<(String, PathBuf)> = want.iter().map(|f| (f.rel.clone(), dir.join(self.stored(&f.rel)))).collect();
         let mut gone = vec![];
         for f in now.iter().filter(|f| !want.iter().any(|w| w.rel == f.rel)) {
-            match shipped(&f.rel) {
+            match shipped(&f.rel).context("nothing was changed")? {
                 Some(own) => put.push((f.rel.clone(), own)),
                 None => gone.push(f.rel.clone()),
             }
@@ -448,7 +455,8 @@ fn own_unit(cfg: &Config, g: &Game) -> Unit {
         },
         k => Whose::Program(k),
     };
-    Unit { area: area(cfg, g), under: String::new(), store: dir(cfg, g), whose }
+    let not = if cfg.own { crate::mods::files_added(cfg, g) } else { HashSet::new() };
+    Unit { area: area(cfg, g), under: String::new(), store: dir(cfg, g), whose, not }
 }
 
 fn emu_unit(cfg: &Config, emu: &str, os: &str, unit: &str) -> Unit {
@@ -457,12 +465,14 @@ fn emu_unit(cfg: &Config, emu: &str, os: &str, unit: &str) -> Unit {
         under: unit.to_string(),
         store: cfg.shelf().join(FOLDER).join("emulators").join(emu).join(os).join(unit),
         whose: Whose::Emulator,
+        not: HashSet::new(),
     }
 }
 
 /// A console game's id as its emulator writes it: what its save folder is called.
 fn console_id(cfg: &Config, g: &Game, emu: &str) -> Option<String> {
-    let at = g.shelf_path(cfg);
+    // (the games themselves aren't on a guest's own small shelf: its copies are on its PC)
+    let at = if cfg.own { g.local_path(cfg) } else { g.shelf_path(cfg) };
     let rom = if at.is_file() { at } else { at.join(&g.program) };
     match emu {
         "cemu" => crate::extras::wiiu::game_id(&rom).map(|i| format!("{i:016x}")),
@@ -633,12 +643,36 @@ pub fn on_shelf(cfg: &Config, g: &Game, os: &str) -> Result<State> {
 
 /// Go back, on the shelf.
 pub fn back_on_shelf(cfg: &Config, g: &Game, os: &str, key: &str) -> Result<Changed> {
+    let original = g.shelf_path(cfg);
+    back(cfg, g, os, key, &|r| Ok(Some(if original.is_file() { original.clone() } else { original.join(r) }).filter(|p| p.is_file() && p.ends_with(r))))
+}
+
+/// Go back, on a guest's PC. The game as it came is on the server only.
+fn back_on_this_pc(cfg: &Config, g: &Game, key: &str) -> Result<Changed> {
+    let tmp = crate::config::data_dir().join("tmp").join(format!("as-it-came-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let files = std::cell::OnceCell::new();
+    let r = back(&cfg.mine(), g, emulators::this_os(), key, &|r| {
+        if files.get().is_none() {
+            let _ = files.set(crate::remote::manifest(cfg, g)?.files);
+        }
+        let Some(f) = files.get().into_iter().flatten().find(|f| f.path == r) else { return Ok(None) };
+        let to = tmp.join(r);
+        fs::create_dir_all(to.parent().context("no folder")?)?;
+        crate::remote::one_file(cfg, g, f, &to)?;
+        Ok(Some(to))
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    r
+}
+
+/// `came`: a file of the game as it came, by its place in there (None: it isn't one of its own).
+fn back(cfg: &Config, g: &Game, os: &str, key: &str, came: &dyn Fn(&str) -> Result<Option<PathBuf>>) -> Result<Changed> {
     let (under, id) = key.rsplit_once('/').unwrap_or(("", key));
     let unit = units(cfg, g, os)?.into_iter().find(|u| u.under == under).context("that save isn't kept any more")?;
-    let original = g.shelf_path(cfg);
-    let shipped = |rel: &str| {
-        let r = rel.strip_prefix("game/").filter(|_| g.kind != Kind::Rom)?;
-        Some(if original.is_file() { original.clone() } else { original.join(r) }).filter(|p| p.is_file() && p.ends_with(r))
+    let shipped = |rel: &str| match rel.strip_prefix("game/").filter(|_| g.kind != Kind::Rom) {
+        Some(r) => came(r),
+        None => Ok(None),
     };
     let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     unit.go_back(id, &shipped)
@@ -650,22 +684,19 @@ fn ready(cfg: &Config, g: &Game) -> Result<()> {
     if g.kind == Kind::Steam {
         bail!("Steam keeps the saves of its games itself");
     }
-    if cfg.guest() {
-        bail!("this PC is a guest: its saves aren't on the shelf, so there are no earlier ones to go back to");
-    }
-    if !cfg.shelf_online() {
+    // (a guest's are on its own PC)
+    if !cfg.shelf_online() && !cfg.guest() {
         bail!("the shelf isn't reachable");
     }
     Ok(())
 }
 
-/// For the game's page. None: this kind of game has none, or this PC is a guest (its saves aren't
-/// on the shelf).
+/// For the game's page. None: this kind of game has none.
 pub fn look(cfg: &Config, g: &Game) -> Option<State> {
-    if g.kind == Kind::Steam || cfg.guest() {
+    if g.kind == Kind::Steam {
         return None;
     }
-    let r = ready(cfg, g).and_then(|_| if cfg.server_mode() { crate::remote::save_history(cfg, g) } else { on_shelf(cfg, g, emulators::this_os()) });
+    let r = ready(cfg, g).and_then(|_| if cfg.guest() { on_shelf(&cfg.mine(), g, emulators::this_os()) } else if cfg.server_mode() { crate::remote::save_history(cfg, g) } else { on_shelf(cfg, g, emulators::this_os()) });
     Some(r.unwrap_or_else(|e| State { why: format!("{e:#}"), keep: KEEP, ..Default::default() }))
 }
 
@@ -688,7 +719,9 @@ pub fn go_back(cfg: &Config, db: &Db, g: &Game, key: &str) -> Result<i64> {
     if here {
         crate::saves::backup(cfg, g).context("nothing was changed: the save on this PC couldn't be sent to the shelf first")?;
     }
-    let c = if cfg.server_mode() {
+    let c = if cfg.guest() {
+        back_on_this_pc(cfg, g, key)?
+    } else if cfg.server_mode() {
         let c = crate::remote::save_back(cfg, g, key)?;
         crate::remote::pull_saves(cfg, g)?;
         c
@@ -1040,7 +1073,7 @@ mod tests {
         }
         for (kind, area) in areas {
             let t = Instant::now();
-            let l = Unit { area: area.clone(), under: String::new(), store: "/nowhere".into(), whose: Whose::Program(kind) }.files().unwrap();
+            let l = Unit { area: area.clone(), under: String::new(), store: "/nowhere".into(), whose: Whose::Program(kind), not: HashSet::new() }.files().unwrap();
             println!("{} — {} files, {}, {} ms", area.strip_prefix(&top).unwrap().display(), l.len(), crate::transfer::human(l.iter().map(|f| f.size).sum()), t.elapsed().as_millis());
             let mut big: Vec<&File> = l.iter().collect();
             big.sort_by_key(|f| std::cmp::Reverse(f.size));

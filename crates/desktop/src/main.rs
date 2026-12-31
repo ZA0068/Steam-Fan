@@ -622,6 +622,16 @@ struct Details {
     game_art_set: Vec<Art>,
     /// A Steam game whose store page wasn't read yet: `store_look` gets it.
     store_due: bool,
+    /// On a guest's PC: what it changed here itself.
+    mine: Option<Mine>,
+}
+
+#[derive(Serialize)]
+struct Mine {
+    /// it has an About text of its own
+    text: bool,
+    /// so many of the shelf's screenshots aren't shown
+    hidden: usize,
 }
 
 /// A game's page. With `version` (a version's id): that version's profile.
@@ -644,8 +654,8 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
                 series = steam_fan_core::own::series(&t);
                 series_shots = artwork::shot_names(artwork::Shots::Game(&t.game)).len();
                 game_art = Some(shown_view(&steam_fan_core::own::Shown::of(&t, !cfg.servers.is_empty()), &t.id(), None));
-                game_art_set = artwork::chosen(&cfg, &t.game);
-                (v.clone(), Some((steam_fan_core::own::effective_info(&t, &v), steam_fan_core::own::info(&v), inherited, steam_fan_core::own::arts(&v))), shots, from)
+                game_art_set = can_remove(&cfg, &t.game);
+                (v.clone(), Some((steam_fan_core::own::effective_info(&t, &v), steam_fan_core::own::info(&v), inherited, if cfg.guest() { steam_fan_core::mine::arts(&steam_fan_core::own::cache(&v)) } else { steam_fan_core::own::arts(&v) })), shots, from)
             }
             None => {
                 let g = find(&id)?;
@@ -673,8 +683,13 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
             },
             art_on_shelf: match &ver {
                 Some((_, _, _, own_art)) => own_art.clone(),
-                None => artwork::chosen(&cfg, &g),
+                None => can_remove(&cfg, &g),
             },
+            mine: cfg.guest().then(|| {
+                use steam_fan_core::mine;
+                let home = if ver.is_some() { steam_fan_core::own::cache(&g) } else { artwork::cache_dir(&g) };
+                Mine { text: mine::has_text(&home), hidden: mine::hidden_shots(&home) }
+            }),
             info: match (&ver, &store) {
                 (Some(v), _) => v.0.clone(),
                 (None, Some(st)) => steam_store::filled(&artwork::info(&g), st),
@@ -693,6 +708,12 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
         })
     })
     .await
+}
+
+/// The pictures of a game that can be taken away here: the ones chosen in the app, or, for a
+/// guest, its own (the shelf's show again then).
+fn can_remove(cfg: &Config, g: &Game) -> Vec<Art> {
+    if cfg.guest() { steam_fan_core::mine::arts(&artwork::cache_dir(g)) } else { artwork::chosen(cfg, g) }
 }
 
 /// Screenshots as (file name, art:// address). The address carries the file's date when it's
@@ -847,7 +868,7 @@ async fn trash_list(app: State<'_, App>) -> Res<Vec<trash::Entry>> {
 #[tauri::command]
 fn trash_restore(handle: tauri::AppHandle, app: State<'_, App>, key: String, name: String) -> Res<u64> {
     let cfg = cfg(&app);
-    Ok(app.jobs.start(&handle, &format!("Putting {name} back on the shelf"), On::light("trash", None), move |ctx: Ctx| {
+    Ok(app.jobs.start(&handle, &format!("Putting {name} back{}", if cfg.guest() { "" } else { " on the shelf" }), On::light("trash", None), move |ctx: Ctx| {
         let mut db = Db::open_default()?;
         let mut said = trash::restore(&cfg, &mut db, &key)?;
         said.push_str(&steam_after(&cfg, &mut db, &ctx, true));
@@ -1022,6 +1043,28 @@ async fn info_save(app: State<'_, App>, id: String, info: artwork::Info, version
         // a Steam game keeps only what differs from its store page
         let info = if g.kind == Kind::Steam { steam_store::only_own(&info, &steam_store::info(g.appid)) } else { info };
         artwork::save_info(&cfg, &g, &info).map_err(err)
+    })
+    .await
+}
+
+/// A guest: the shelf's again, instead of what was changed on this PC. `what`: "text" (About) or
+/// "screenshots" (the shelf's that were taken away here).
+#[tauri::command]
+async fn mine_reset(id: String, version: Option<String>, what: String) -> Res<()> {
+    blocking(move || {
+        use steam_fan_core::mine;
+        let home = match own_target(&version)? {
+            Some(v) => steam_fan_core::own::cache(&v),
+            None => artwork::cache_dir(&find(&id)?),
+        };
+        match what.as_str() {
+            "text" => mine::forget_text(&home).map_err(err),
+            "screenshots" => {
+                mine::show_shots(&home);
+                Ok(())
+            }
+            w => Err(format!("{w}?")),
+        }
     })
     .await
 }
@@ -1463,6 +1506,13 @@ fn mod_remove(handle: tauri::AppHandle, app: State<'_, App>, id: String, key: St
     }))
 }
 
+/// A guest puts a mod of the shelf's back in its copy, after taking it out. `key`: from `mods_list`.
+#[tauri::command]
+async fn mod_back(app: State<'_, App>, id: String, key: String) -> Res<String> {
+    let cfg = cfg(&app);
+    blocking(move || mods::bring_back(&cfg, &Db::open_default().map_err(err)?, &find(&id)?, &key).map_err(err)).await
+}
+
 /// A game's earlier saves. None: this kind of game has none.
 #[tauri::command]
 async fn save_list(app: State<'_, App>, id: String) -> Res<Option<save_history::State>> {
@@ -1563,7 +1613,7 @@ async fn check_update(app: State<'_, App>, id: String) -> Res<String> {
 async fn page_images(app: State<'_, App>, url: String) -> Res<Vec<PagePicture>> {
     let cfg = cfg(&app);
     blocking(move || {
-        let list = if cfg.server_mode() { steam_fan_core::remote::page_images(&cfg, &url).map_err(err)? } else { artwork::page_images(&url).map_err(err)? };
+        let list = if cfg.server_mode() && !cfg.guest() { steam_fan_core::remote::page_images(&cfg, &url).map_err(err)? } else { artwork::page_images(&url).map_err(err)? };
         artwork::remember_page(&url, &list);
         Ok(list.iter().map(|u| page_picture(u)).collect())
     })
@@ -1627,7 +1677,7 @@ async fn art_here(id: String) -> Res<PicturesHere> {
             shots.extend(shot_urls(artwork::Shots::Version(v)).into_iter().map(|(_, url)| Here { url, label: v.version_label() }));
             let dir = steam_fan_core::own::cache_for(&tid, &v.version);
             for a in Art::all() {
-                if let Some(p) = artwork::pick_in(&dir, a) {
+                if let Some(p) = artwork::shown_in(&dir, a) {
                     pictures.push(Here { url: format!("{ART}/{}/{}?own={}&v={}", encode(&tid), a.name(), encode(&v.version), stamp(&p).unwrap_or(0)), label: format!("{} · {}", art_label(a), v.version_label()) });
                 }
             }
@@ -1974,13 +2024,39 @@ struct EmulatorsInfo {
     server: bool,
 }
 
+/// The emulators on the shelf; a guest's own go before them.
+fn emulators_there(cfg: &Config) -> anyhow::Result<Vec<steam_fan_core::emulators::OnShelf>> {
+    use steam_fan_core::emulators as emu;
+    if !cfg.server_mode() {
+        return Ok(if cfg.shelf_online() { emu::on_shelf(cfg) } else { vec![] });
+    }
+    let theirs = steam_fan_core::remote::emulators_on_server(cfg);
+    if !cfg.guest() {
+        return theirs;
+    }
+    let mut all = emu::on_shelf(&cfg.mine());
+    match theirs {
+        Ok(t) => {
+            for e in t {
+                match all.iter_mut().find(|m| m.id == e.id && m.os == e.os) {
+                    Some(own) => own.shelfs = e.version,
+                    None => all.push(e),
+                }
+            }
+        }
+        Err(e) if all.is_empty() => return Err(e),
+        Err(_) => {}
+    }
+    Ok(all)
+}
+
 #[tauri::command]
 async fn emulators_info(app: State<'_, App>) -> Res<EmulatorsInfo> {
     let cfg = cfg(&app);
     blocking(move || {
         use steam_fan_core::emulators as emu;
         let server = cfg.server_mode();
-        let on_shelf = if server { steam_fan_core::remote::emulators_on_server(&cfg).unwrap_or_default() } else if cfg.shelf_online() { emu::on_shelf(&cfg) } else { vec![] };
+        let on_shelf = emulators_there(&cfg).unwrap_or_default();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let here = |c: &str| std::env::split_paths(&path).any(|d| d.join(c).is_file());
         Ok(EmulatorsInfo {
@@ -2020,12 +2096,23 @@ fn emulator_get(handle: tauri::AppHandle, app: State<'_, App>, id: String, os: S
     };
     Ok(app.jobs.start(&handle, &what, On::heavy("emulator", None), move |ctx: Ctx| {
         let ch = channel.as_deref();
-        if cfg.server_mode() {
+        if cfg.server_mode() && !cfg.guest() {
             steam_fan_core::remote::emulator_get(&cfg, d.id, &os, ch, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         } else {
-            steam_fan_core::emulators::get(&cfg, d, &os, ch, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
+            steam_fan_core::emulators::get(&cfg.writable(), d, &os, ch, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         }
     }))
+}
+
+/// A guest: the shelf's emulator again, in place of its own.
+#[tauri::command]
+async fn emulator_use_shelfs(app: State<'_, App>, id: String) -> Res<String> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let d = steam_fan_core::emulators::def(&id).ok_or("no such emulator")?;
+        steam_fan_core::emulators::use_shelfs(&cfg, d).map_err(err)
+    })
+    .await
 }
 
 /// Whether there are newer releases of the emulators on the shelf (asked at most once a day;
@@ -2035,8 +2122,7 @@ async fn emulator_newest(app: State<'_, App>, again: bool) -> Res<Vec<steam_fan_
     let cfg = cfg(&app);
     blocking(move || {
         use steam_fan_core::emulators as emu;
-        let on = if cfg.server_mode() { steam_fan_core::remote::emulators_on_server(&cfg).map_err(err)? } else if cfg.shelf_online() { emu::on_shelf(&cfg) } else { vec![] };
-        Ok(emu::newest(&on, again))
+        Ok(emu::newest(&emulators_there(&cfg).map_err(err)?, again))
     })
     .await
 }
@@ -2046,13 +2132,13 @@ async fn emulator_newest(app: State<'_, App>, again: bool) -> Res<Vec<steam_fan_
 fn emulator_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, os: String, path: String) -> Res<u64> {
     let cfg = cfg(&app);
     let d = steam_fan_core::emulators::def(&id).ok_or("no such emulator")?;
-    Ok(app.jobs.start(&handle, &format!("Putting {} for {os} on the shelf", d.name), On::heavy("emulator", None), move |ctx: Ctx| {
+    Ok(app.jobs.start(&handle, &format!("Putting {} for {os} {}", d.name, cfg.put_where()), On::heavy("emulator", None), move |ctx: Ctx| {
         let src = PathBuf::from(&path);
-        if cfg.server_mode() {
+        if cfg.server_mode() && !cfg.guest() {
             steam_fan_core::remote::emulator_upload(&cfg, d.id, &os, &src, None, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         } else {
-            steam_fan_core::emulators::place(&cfg, d, &os, &src, "by hand", &ctx.cancel, &mut |p| ctx.progress(p))?;
-            Ok(format!("{} for {os} is on the shelf", d.name))
+            steam_fan_core::emulators::place(&cfg.writable(), d, &os, &src, "by hand", &ctx.cancel, &mut |p| ctx.progress(p))?;
+            Ok(format!("{} for {os} is {}", d.name, cfg.put_where()))
         }
     }))
 }
@@ -2063,7 +2149,10 @@ async fn emulator_system(app: State<'_, App>) -> Res<Vec<steam_fan_core::system_
     let cfg = cfg(&app);
     blocking(move || {
         use steam_fan_core::system_files;
-        if cfg.server_mode() {
+        if cfg.guest() {
+            let theirs = steam_fan_core::remote::system_files_on_server(&cfg).unwrap_or_default();
+            Ok(system_files::on_this_pc(system_files::with_mine(&cfg, theirs)))
+        } else if cfg.server_mode() {
             steam_fan_core::remote::system_files_on_server(&cfg).map(system_files::on_this_pc).map_err(|e| format!("{e:#}"))
         } else if cfg.shelf_online() {
             Ok(system_files::on_this_pc(system_files::state(&cfg)))
@@ -2085,10 +2174,10 @@ fn emulator_system_add(handle: tauri::AppHandle, app: State<'_, App>, id: String
         // RPCS3 installs its firmware itself, on this PC
         if steam_fan_core::system_files::installed_by_emulator(d.id, n.kind) {
             steam_fan_core::system_files::install_ps3_firmware(&cfg, &src, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
-        } else if cfg.server_mode() {
+        } else if cfg.server_mode() && !cfg.guest() {
             steam_fan_core::remote::system_file_upload(&cfg, d.id, n.kind, &src, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
         } else {
-            steam_fan_core::system_files::add(&cfg, d.id, n.kind, &src, &ctx.cancel)
+            steam_fan_core::system_files::add(&cfg.writable(), d.id, n.kind, &src, &ctx.cancel)
         }
     }))
 }
@@ -2483,7 +2572,11 @@ fn original_picture(cfg: &Config, tid: &str, kind: &str, own: Option<&str>) -> (
     };
     if let Some(folder) = own {
         if let Some(name) = kind.strip_prefix("shot:") {
-            let cached = steam_fan_core::own::cache_for(tid, folder).join("screenshots").join(name);
+            let home = steam_fan_core::own::cache_for(tid, folder);
+            if let Some(mine) = steam_fan_core::mine::shot(&home, name) {
+                return (Some(mine), None);
+            }
+            let cached = home.join("screenshots").join(name);
             if !cached.is_file() && !cfg.servers.is_empty() {
                 if let Some(v) = version(folder) {
                     let _ = steam_fan_core::remote::shot(cfg, artwork::Shots::Version(&v), name);
@@ -2492,7 +2585,7 @@ fn original_picture(cfg: &Config, tid: &str, kind: &str, own: Option<&str>) -> (
             return (cached.is_file().then_some(cached), None);
         }
         let a = Art::parse(kind.trim_end_matches("-thumb"));
-        let look = || a.and_then(|a| artwork::pick_in(&steam_fan_core::own::cache_for(tid, folder), a));
+        let look = || a.and_then(|a| artwork::shown_in(&steam_fan_core::own::cache_for(tid, folder), a));
         let mut file = look();
         if file.is_none() && cfg.server_mode() {
             if let Some(v) = version(folder) {
@@ -2546,15 +2639,14 @@ fn picture_bytes(cfg: &Config, url: &str, crop: Option<artwork::Crop>) -> Res<Ve
     }
 }
 
-/// What changes the shelf, or shows how it's kept. On a guest's PC the window doesn't offer these;
-/// asked for anyway, they end here, before anything is done on this PC. (The server refuses a
-/// guest whatever its Steam-Fan asks.)
+/// What changes the shelf itself, or shows how it's kept. On a guest's PC the window doesn't offer
+/// these; asked for anyway, they end here, before anything is done on this PC. (The server refuses
+/// a guest whatever its Steam-Fan asks.) Everything else a guest does too, on its own PC only:
+/// pictures, texts, collections, names, mods, earlier saves, emulators (`mine`, `Config::mine`).
 const NOT_FOR_GUESTS: &[&str] = &[
-    "archive_upload", "art_set_url", "art_set_file", "art_remove", "import_place", "add_version", "place_set", "place_make_real", "tags_set", "info_save",
-    "screenshots_add", "screenshots_add_urls", "screenshot_remove", "screenshots_adopt", "relocate", "relocate_title", "rename", "make_versions",
-    "folder_make", "folder_rename", "folder_left", "folder_delete", "set_newest", "set_separate", "redownload", "check_update", "own_update_check", "own_update", "own_update_undo",
-    "mod_add", "mod_remove", "save_back", "kept_list", "kept_add", "kept_get", "kept_sort", "kept_remove", "recomp_send", "windows_look", "windows_add", "windows_remove", "server_update",
-    "emulator_get", "emulator_add", "emulator_system_add", "trash_remove", "trash_list", "trash_restore", "trash_delete", "guests", "guests_change",
+    "archive_upload", "import_place", "add_version", "place_make_real", "relocate", "relocate_title", "make_versions",
+    "folder_make", "folder_rename", "folder_left", "folder_delete", "set_separate", "redownload", "check_update", "own_update_check", "own_update", "own_update_undo",
+    "kept_add", "kept_sort", "kept_remove", "recomp_send", "windows_look", "windows_add", "windows_remove", "server_update", "trash_remove", "guests", "guests_change",
 ];
 
 type Handler = dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync;
@@ -2606,9 +2698,9 @@ fn main() {
         .invoke_handler(for_guests_too(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, steam_key_check, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, mine_reset, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, mod_back, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, steam_key_check, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
-            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change,
+            emulator_system_add, emulator_add, emulator_use_shelfs, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change,
             updates::app_update, updates::app_update_look, updates::app_update_restart, updates::app_update_auto
         ]))
         .setup(move |app| {

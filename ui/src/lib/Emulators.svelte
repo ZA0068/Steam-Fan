@@ -23,6 +23,9 @@
     return () => clearInterval(t);
   });
 
+  // a guest gets emulators for its own PC, so only for its own system
+  const mayGet = (os) => !me.guest || os === me.os;
+  const there = $derived(me.guest ? "on this PC" : "onto the shelf");
   const shelfOf = (id, os) => info?.on_shelf.find((s) => s.id === id && s.os === os);
   const defOf = (id) => info?.catalog.find((d) => d.id === id);
 
@@ -37,13 +40,13 @@
       newest = await api.emulatorNewest(again);
       if (again) {
         const limited = newest.find((n) => n.limited);
-        checked = newest.some((n) => n.newer)
+        checked = newest.some((n) => n.newer && mayGet(n.os))
           ? ""
           : limited
             ? `${limited.error.split(":")[0]} is used up: Steam-Fan checks again at ${clock(limited.retry_at)}.`
             : newest.some((n) => n.error)
               ? "Some couldn't be checked: point at “couldn't check” to see why."
-              : "Every emulator on the shelf is the newest.";
+              : me.guest ? "Every emulator is the newest." : "Every emulator on the shelf is the newest.";
       }
     } catch (e) {
       if (again) onerror(String(e));
@@ -57,10 +60,10 @@
     const now = JSON.stringify(info?.on_shelf ?? null);
     if (info && now !== seen) {
       seen = now;
-      if (!me.guest) loadNewest(false);
+      loadNewest(false);
     }
   });
-  const updates = $derived(newest.filter((n) => n.newer));
+  const updates = $derived(newest.filter((n) => n.newer && mayGet(n.os)));
   const clock = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   // a version's line of test builds ("canary 1.4.14" → canary); null: the releases
   const lineOf = (v) => ["canary", "nightly", "preview"].find((c) => v?.startsWith(c + " ")) ?? null;
@@ -73,6 +76,16 @@
     if (isBusy(id, os)) return;
     try {
       busy[`${id}:${os}`] = await api.emulatorGet(id, os, channel);
+    } catch (e) {
+      onerror(String(e));
+    }
+  }
+  let said = $state("");
+  async function useShelfs(id) {
+    said = "";
+    try {
+      said = await api.emulatorUseShelfs(id);
+      load();
     } catch (e) {
       onerror(String(e));
     }
@@ -147,7 +160,7 @@
   <h3>Emulators</h3>
   <p class="muted">
     Emulators are kept on the shelf like games: each PC copies the one for its system when you play, set up to keep everything in its own folder.
-    {#if me.guest}Your <b>saves, save states and settings</b> stay on this PC.
+    {#if me.guest}You can also get one of your own, or a newer one: it's used on this PC in place of the shelf's. Your <b>saves, save states and settings</b> stay on this PC.
     {:else}Their <b>saves, save states and settings</b> (controller layouts too) go back to the shelf after playing, so every PC continues where you stopped.{/if}
   </p>
 
@@ -168,30 +181,31 @@
               {@const line = lineOf(s.version)}
               {@const test = previewOf(d, os)}
               {@const shown = s.version === "by hand" && n?.have && n.have !== s.version ? n.have : s.version}
-              <span class="ok" title="{human(s.size)} on the shelf{shown !== s.version ? `; added by hand, the same file as the ${shown} release` : ''}">✓ {shown}</span>
-              {#if n?.newer && !me.guest}
-                <button class="btn small primary" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os, line)} title="Download {d.name} {n.newest} onto the shelf in place of {s.version}. Each PC takes it the next time it plays, with its settings and saves.">{isBusy(d.id, os) ? "Updating…" : `Update to ${n.newest.replace(line ? line + " " : "", "")}`}</button>
+              <span class="ok" title="{human(s.size)} {s.mine ? 'on this PC, yours' : 'on the shelf'}{shown !== s.version ? `; added by hand, the same file as the ${shown} release` : ''}">✓ {shown}</span>{#if s.mine}<span class="faint small">yours</span>{/if}
+              {#if n?.newer && mayGet(os)}
+                <button class="btn small primary" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os, line)} title="Download {d.name} {n.newest} {there} in place of {s.version}. {me.guest ? 'It is' : 'Each PC takes it'} {me.guest ? 'used ' : ''}the next time {me.guest ? 'you play' : 'it plays'}, with its settings and saves.">{isBusy(d.id, os) ? "Updating…" : `Update to ${n.newest.replace(line ? line + " " : "", "")}`}</button>
               {:else if n && n.newer === false}
                 <span class="faint small" title="Looked up {n.newest ? 'the newest: ' + n.newest : ''}">newest</span>
-              {:else if n?.newest && !me.guest}
+              {:else if n?.newest && mayGet(os)}
                 <button class="link" onclick={() => getEmu(d.id, os, line)} title="The shelf's has no version in its name. Download {n.newest} in its place">get {n.newest}</button>
-              {:else if d.github.includes(os) && !me.guest}
+              {:else if d.github.includes(os) && mayGet(os)}
                 <button class="link" onclick={() => getEmu(d.id, os, line)} title="Download the newest release">update</button>
               {/if}
               {#if n?.limited}<span class="faint small" title={n.error}>checks at {clock(n.retry_at)}</span>{:else if n?.error}<span class="bad small" title={n.error}>couldn't check</span>{/if}
-              {#if test && !me.guest}
+              {#if test && mayGet(os)}
                 {#if line === test}
                   <button class="link" onclick={() => getEmu(d.id, os)} title="Use {d.name}'s releases instead of its {test} test builds">use releases</button>
                 {:else}
                   <button class="link" onclick={() => getEmu(d.id, os, test)} title="{d.name}'s {test} builds: every change as soon as it's made, newer and less tested than its releases">use {test}</button>
                 {/if}
               {/if}
-              {#if !me.guest}<button class="link" onclick={() => addFile(d.id, os, false)} title="Replace it with a file you downloaded">replace</button>{/if}
-            {:else if me.guest}
-              <span class="faint small">{os === "linux" && d.installed.length ? `package (${d.installed[0]})` : "not on the shelf"}</span>
+              {#if mayGet(os)}<button class="link" onclick={() => addFile(d.id, os, false)} title="Replace it with a file you downloaded">replace</button>{/if}
+              {#if s.mine && s.shelfs}<button class="link" disabled={isBusy(d.id, os)} onclick={() => useShelfs(d.id)} title="The shelf has {s.shelfs}. Your settings and saves stay">use the shelf's</button>{/if}
+            {:else if !mayGet(os)}
+              <span class="faint small">—</span>
             {:else if d.builds.includes(os)}
               {#if d.github.includes(os)}
-                <button class="btn small" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os)} title="Download the newest release onto the shelf">{isBusy(d.id, os) ? "Getting…" : "Get"}</button>
+                <button class="btn small" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os)} title="Download the newest release {there}">{isBusy(d.id, os) ? "Getting…" : "Get"}</button>
                 {#if previewOf(d, os)}
                   <button class="link" onclick={() => getEmu(d.id, os, previewOf(d, os))} title="{d.name}'s {previewOf(d, os)} builds: every change as soon as it's made, newer and less tested than its releases">{previewOf(d, os)}</button>
                 {/if}
@@ -205,15 +219,21 @@
         {/each}
       {/each}
     </div>
-    {#if !me.guest}
     <div class="row updates">
       {#if updates.length}
         <span class="newer">{updates.length === 1 ? `${defOf(updates[0].id)?.name} has a newer version.` : `${updates.length} emulators have newer versions.`}</span>
       {:else if checked}
         <span class="faint small">{checked}</span>
       {/if}
+      {#if said}<span class="faint small">{said}</span>{/if}
       <button class="btn small ghost" disabled={checking} onclick={() => loadNewest(true)}>{checking ? "Checking…" : "Check for updates"}</button>
     </div>
+    {#if me.guest}
+    <p class="faint small">
+      <b>Get</b> downloads the newest release to this PC; Steam-Fan looks for newer ones once a day. Yours is used before the shelf's, with your settings, saves and keys.
+      {#if me.os === "windows"}Dolphin for Windows has no download Steam-Fan knows: download it from its page and use <b>file…</b>.{/if}
+    </p>
+    {:else}
     <p class="faint small">
       <b>Get</b> downloads the newest release onto the shelf{info.server ? " (the server does it)" : ""}; Steam-Fan looks for newer ones once a day. An update reaches each PC the next time it plays, with its settings, saves and keys.
       Dolphin for Windows has no download Steam-Fan knows: download it from its page and use <b>file…</b>.
@@ -223,7 +243,7 @@
 
     <h4>System files</h4>
     <p class="faint small">
-      {#if me.guest}Some emulators need these before games start. What the shelf has comes with the emulator the next time you play.
+      {#if me.guest}Some emulators need these before games start. What the shelf has comes with the emulator the next time you play. You can add your own too, from a file, a zip or a folder: they're for this PC, and used before the shelf's.
       {:else}Some emulators need files from your own console before games start. Pick the file, a zip or a folder: Steam-Fan takes out what's needed, checks it, and puts it where the emulator looks, in its folder on the shelf.
       Every PC gets it the next time it plays.{/if}
     </p>
@@ -238,10 +258,10 @@
           {:else if h.needed && wanted(h.emulator)}<span class="bad">missing</span>
           {:else if h.needed}<span class="faint">not needed yet: no {defOf(h.emulator)?.systems[0] ?? ""} games on the shelf</span>
           {:else}<span class="faint">none</span>{/if}
-          {#if !me.guest}<div class="faint">{h.hint}</div>{/if}
+          <div class="faint">{h.hint}</div>
         </div>
         <div class="sysbtns">
-          {#if h.addable && !me.guest}
+          {#if h.addable}
             <button class="btn small" disabled={busy[k] != null} onclick={() => addSys(h, false)} title="A file, or a zip with it">{busy[k] != null ? "Adding…" : h.count ? "Replace…" : "Add…"}</button>
             <button class="link" disabled={busy[k] != null} onclick={() => addSys(h, true)} title="A folder with it">folder…</button>
           {/if}

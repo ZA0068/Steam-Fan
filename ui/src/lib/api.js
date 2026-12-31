@@ -85,6 +85,10 @@ export const api = {
   modsList: (id) => call("mods_list", { id }),
   modAdd: (id, source, name = "", kind = "") => call("mod_add", { id, source, name, kind }),
   modRemove: (id, key, name) => call("mod_remove", { id, key, name }),
+  // a guest: one of the shelf's mods it had taken out, in its copy again
+  modBack: (id, key) => call("mod_back", { id, key }),
+  // a guest: the shelf's again ("text": its About, "screenshots": the ones taken away here)
+  mineReset: (id, version, what) => call("mine_reset", { id, version, what }),
   // earlier saves of a game, to go back to (null: it has none, a Steam game)
   saveList: (id) => call("save_list", { id }),
   saveBack: (id, key) => call("save_back", { id, key }),
@@ -119,6 +123,8 @@ export const api = {
   // newer releases of the emulators on the shelf (looked up at most once a day; again: now)
   emulatorNewest: (again = false) => call("emulator_newest", { again }),
   emulatorAdd: (id, os, path) => call("emulator_add", { id, os, path }),
+  // a guest: the shelf's again, in place of its own
+  emulatorUseShelfs: (id) => call("emulator_use_shelfs", { id }),
   emulatorSystem: () => call("emulator_system"),
   emulatorSystemAdd: (id, kind, path) => call("emulator_system_add", { id, kind, path }),
   skinsList: () => call("skins_list"),

@@ -2,7 +2,7 @@
 //!
 //! It's a list of what's allowed, so whatever the server learns to do later is closed to guests
 //! until it's added here. All of it only reads:
-//! * the library with its pictures, a game's files, its mods, updates and DLC
+//! * the library with its pictures, a game's files, its mods, updates and DLC, its extras
 //! * the emulators, with the files they need to start games (`system_files`)
 //!
 //! Nobody's saves go to a guest, and a guest's saves don't come here: they stay on its own PC.
@@ -19,7 +19,7 @@ pub struct Guest {
 }
 
 /// Only read, never changed.
-const READ: &[&str] = &["/snapshot", "/manifest", "/file", "/art", "/mods", "/mods/notes", "/extras", "/recomp", "/game-update", "/emulators", "/emulator-system", "/saves", "/save"];
+const READ: &[&str] = &["/snapshot", "/manifest", "/file", "/art", "/mods", "/mods/notes", "/extras", "/recomp", "/game-update", "/kept", "/kept/files", "/emulators", "/emulator-system", "/saves", "/save"];
 
 pub const NO: &str = "this PC is a guest: it can download and play games, but not change anything on the shelf";
 const NO_STEAM: &str = "Steam games aren't shared with guests: Steam does that itself (Steam Families)";
@@ -27,7 +27,7 @@ const NO_STEAM: &str = "Steam games aren't shared with guests: Steam does that i
 /// May a guest ask this? `path` as the routes have it, `id` from the query.
 pub fn may(g: &Guests, method: &Method, path: &str, id: &str) -> Result<Guest, &'static str> {
     let path = path.strip_prefix("/api").unwrap_or(path);
-    if method != Method::GET || !READ.contains(&path) || id.starts_with(kept::REMOTE) {
+    if method != Method::GET || !READ.contains(&path) || (id.starts_with(kept::REMOTE) && path != "/file") {
         return Err(NO);
     }
     if !g.steam && is_steam(id) {
@@ -37,6 +37,7 @@ pub fn may(g: &Guests, method: &Method, path: &str, id: &str) -> Result<Guest, &
 }
 
 fn is_steam(id: &str) -> bool {
+    let id = id.strip_prefix(kept::REMOTE).unwrap_or(id);
     id.strip_prefix(Kind::Steam.prefix()).is_some_and(|r| r.starts_with(':'))
 }
 
@@ -68,20 +69,21 @@ mod tests {
     #[test]
     fn a_guest_only_reads_games() {
         let g = Guests::default();
-        for (path, id) in [("/snapshot", ""), ("/manifest", "fan:Sonic/SRB2"), ("/file", "recomp:Peach"), ("/api/file", "rom:SWITCH/Mario"), ("/art", "nonsteam:a/b"), ("/manifest", "emu:ryujinx:windows"), ("/manifest", "extra:WIIU/x")] {
+        for (path, id) in [("/snapshot", ""), ("/manifest", "fan:Sonic/SRB2"), ("/file", "recomp:Peach"), ("/api/file", "rom:SWITCH/Mario"), ("/art", "nonsteam:a/b"), ("/manifest", "emu:ryujinx:windows"), ("/manifest", "extra:WIIU/x"), ("/kept", "recomp:Peach"), ("/kept/files", "recomp:Peach"), ("/file", "kept:recomp:Peach")] {
             assert!(may(&g, &Method::GET, path, id).is_ok(), "{path} {id}");
         }
         // everything that changes something, also where reading is fine
-        for path in ["/file", "/art", "/save", "/mods", "/recomp", "/game-update", "/emulator-system", "/folders/delete", "/trash/delete", "/server-update", "/info"] {
+        for path in ["/file", "/art", "/save", "/mods", "/kept", "/kept/files", "/recomp", "/game-update", "/emulator-system", "/folders/delete", "/trash/delete", "/server-update", "/info"] {
             for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 assert_eq!(may(&g, &m, path, "fan:a").err(), Some(NO), "{m} {path}");
             }
         }
         // what's none of its business, and what doesn't exist yet
-        for path in ["/guests", "/devices", "/trash", "/save-history", "/kept", "/kept/files", "/jobs", "/library", "/folders/left", "/page-images", "/something-new", "/file/../trash", ""] {
+        for path in ["/guests", "/devices", "/trash", "/save-history", "/kept/remove", "/kept/sort", "/jobs", "/library", "/folders/left", "/page-images", "/something-new", "/file/../trash", ""] {
             assert_eq!(may(&g, &Method::GET, path, "").err(), Some(NO), "{path}");
         }
-        assert_eq!(may(&g, &Method::GET, "/file", "kept:fan:a").err(), Some(NO));
+        assert_eq!(may(&g, &Method::GET, "/manifest", "kept:fan:a").err(), Some(NO));
+        assert_eq!(may(&g, &Method::GET, "/file", "kept:steam:220").err(), Some(NO_STEAM));
     }
 
     #[test]

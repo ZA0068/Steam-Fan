@@ -79,6 +79,25 @@
       say(`${g.name} is a ${g.system} game: it goes in ${g.system}'s folders, where its emulator is`);
       return;
     }
+    // a guest: shown in there on its own PC, no folder moves
+    if (me.guest) {
+      if (g.kind !== f.kind || g.kind === "Rom") return say(`${g.name} can't be shown in ${shownPath(f.path)}`);
+      const was = g.soft?.place ?? null;
+      const home = realFolder(g) === f.path;
+      if (shownFolder(g) === f.path) return say(`${g.name} is in ${shownPath(f.path)} already`);
+      try {
+        await api.placeSet(g.id, home && !was?.name ? null : { ...(was ?? { name: "", label: "" }), version_of: "", group: home ? "" : f.path });
+        await load();
+        say(`${g.name} is shown in ${shownPath(f.path)} now, on this PC`, async () => {
+          note = null;
+          await api.placeSet(g.id, was).catch((e) => say(String(e)));
+          await load();
+        });
+      } catch (e) {
+        say(String(e));
+      }
+      return;
+    }
     if (g.kind === f.kind && realFolder(g) === f.path && !g.soft?.place?.group) {
       say(`${g.name} is in ${shownPath(f.path)} already`);
       return;
