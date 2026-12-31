@@ -52,6 +52,8 @@ pub struct Entry {
     pub mod_of: String,
     /// One of a game's extras (`kept`): that game's name.
     pub extra_of: String,
+    /// A folder that held no games, with the other files in it (`folders::delete`).
+    pub folder: bool,
 }
 
 fn root(cfg: &Config) -> PathBuf {
@@ -269,6 +271,64 @@ pub(crate) fn put_kept(cfg: &Config, g: &Game, name: &str, at: &Path) -> Result<
     Ok(())
 }
 
+/// A folder without games (`dir`, called `path` among the folders), with what else is in it.
+pub(crate) fn put_folder(cfg: &Config, kind: Kind, path: &str, dir: &Path) -> Result<()> {
+    purge(cfg);
+    let removed = now();
+    let name = path.replace('/', " › ");
+    let from = dir.strip_prefix(cfg.shelf()).with_context(|| format!("{} isn't on the shelf", dir.display()))?.to_string_lossy().replace('\\', "/");
+    let (key, at) = new_entry(cfg, removed, path)?;
+    let e = Entry {
+        key,
+        id: format!("folder:{}/{path}", kind.folder()),
+        name: name.clone(),
+        kind: Some(kind),
+        removed,
+        until: removed + KEEP_DAYS * 86_400,
+        size: crate::transfer::dir_size(dir),
+        from,
+        folder: true,
+        ..Default::default()
+    };
+    let r = write(&at, &e).and_then(|_| library::move_path(dir, &at.join("game").join(dir.file_name().context("the folder has no name")?)));
+    if let Err(err) = r {
+        let _ = fs::remove_dir_all(&at);
+        return Err(err.context(format!("{name} was NOT removed")));
+    }
+    Ok(())
+}
+
+/// A folder goes back. When it's there again, what's in it joins; never over a file.
+fn give_folder_back(shelf: &Path, e: &Entry, item: &Path) -> Result<PathBuf> {
+    let to = shelf.join(&e.from);
+    if to.exists() {
+        let own = |p: &Path| p.file_name().is_some_and(|n| MARKERS.iter().chain(&LITTER).any(|m| n == *m));
+        for f in walkdir::WalkDir::new(item) {
+            let f = f?;
+            let rel = f.path().strip_prefix(item)?;
+            let there = to.join(rel);
+            if there.exists() && !own(rel) && !(f.file_type().is_dir() && there.is_dir()) {
+                bail!("{} is on the shelf again with its own {}: move or rename that one first", e.name, rel.display());
+            }
+        }
+        merge(item, &to);
+        if let Some(f) = item.is_dir().then(|| crate::folders::something_in(item)).flatten() {
+            bail!("{f} couldn't be put back; it's still in the trash");
+        }
+    } else {
+        let parent = to.parent().context("no folder to go back to")?;
+        // the folder it was in went too: a folder again, not a game
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+            if e.kind.is_some_and(|k| k.is_program() && parent != shelf.join(k.folder())) {
+                fs::write(parent.join(shelf::COLLECTION_MARKER), "")?;
+            }
+        }
+        library::move_path(item, &to)?;
+    }
+    Ok(to)
+}
+
 /// Remove the folders a game leaves empty, up to `stop`. Returns the markers the first one had.
 fn tidy(from: Option<&Path>, stop: &Path) -> Vec<String> {
     let mut markers = vec![];
@@ -379,6 +439,13 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         db.log(&e.id, &format!("{} was put back from the shelf's trash", e.name));
         return Ok(format!("{} is back in {}'s extras", e.name, g.map_or(e.extra_of, |g| g.full_name())));
     }
+    if e.folder && inside(&e.from) {
+        let item = fs::read_dir(dir.join("game")).into_iter().flatten().flatten().next().map(|x| x.path()).with_context(|| format!("{}'s files aren't in the trash any more", e.name))?;
+        let to = give_folder_back(&cfg.shelf(), &e, &item)?;
+        let _ = fs::remove_dir_all(&dir);
+        library::refresh_after_adding(cfg, db, &to)?;
+        return Ok(format!("The folder {} is back on the shelf", e.name));
+    }
     if !inside(&e.from) || !inside(&e.art_from) {
         bail!("{}'s place in the trash's notes isn't on the shelf", e.name);
     }
@@ -464,7 +531,7 @@ pub fn delete(cfg: &Config, key: Option<&str>) -> Result<String> {
             Ok(match all.len() {
                 0 => "The trash was empty".into(),
                 1 => format!("{} is deleted for good ({} freed)", all[0].name, human(all[0].size)),
-                n => format!("{n} {} are deleted for good ({} freed)", if all.iter().any(|e| e.taken.is_some() || !e.extra_of.is_empty()) { "things" } else { "games" }, human(all.iter().map(|e| e.size).sum())),
+                n => format!("{n} {} are deleted for good ({} freed)", if all.iter().any(|e| e.taken.is_some() || !e.extra_of.is_empty() || e.folder) { "things" } else { "games" }, human(all.iter().map(|e| e.size).sum())),
             })
         }
     }

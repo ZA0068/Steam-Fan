@@ -16,7 +16,7 @@ use steam_fan_core::archive;
 use steam_fan_core::artwork::{self, Art};
 use steam_fan_core::config::secrets;
 use steam_fan_core::steam::{self, Manifest};
-use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, steam_store, trash, transfer, Config, Db, Game, Kind, Platform};
+use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, trash, transfer, Config, Db, Game, Kind, Platform};
 use tauri::{Emitter, Manager, State};
 
 pub struct App {
@@ -1150,11 +1150,18 @@ async fn folder_rename(app: State<'_, App>, kind: Kind, path: String, name: Stri
     blocking(move || folders::rename(&cfg, &mut db()?, kind, &path, &name).map_err(err)).await
 }
 
-/// Delete a folder that holds no games.
+/// What a folder without games still holds, to ask before it's deleted.
 #[tauri::command]
-async fn folder_delete(app: State<'_, App>, kind: Kind, path: String) -> Res<String> {
+async fn folder_left(app: State<'_, App>, kind: Kind, path: String) -> Res<folders::Left> {
     let cfg = cfg(&app);
-    blocking(move || folders::delete(&cfg, &mut db()?, kind, &path).map_err(err)).await
+    blocking(move || folders::left_in(&cfg, kind, &path).map_err(err)).await
+}
+
+/// Delete a folder that holds no games. `all`: with the other files in it, into the shelf's trash.
+#[tauri::command]
+async fn folder_delete(app: State<'_, App>, kind: Kind, path: String, all: bool) -> Res<String> {
+    let cfg = cfg(&app);
+    blocking(move || folders::delete(&cfg, &mut db()?, kind, &path, all).map_err(err)).await
 }
 
 /// Place a game softly (nothing moves on the shelf): shown in another group, under another
@@ -1420,6 +1427,25 @@ fn mod_remove(handle: tauri::AppHandle, app: State<'_, App>, id: String, key: St
     let g = find(&id)?;
     Ok(app.jobs.start(&handle, &format!("Removing {name} from {}", g.full_name()), On::light("mod", Some(id)), move |ctx: Ctx| {
         Ok(mods::remove(&cfg, &Db::open_default()?, &g, &key, &mut |s| ctx.status(s))?)
+    }))
+}
+
+/// A game's earlier saves. None: this kind of game has none.
+#[tauri::command]
+async fn save_list(app: State<'_, App>, id: String) -> Res<Option<save_history::State>> {
+    let cfg = cfg(&app);
+    blocking(move || Ok(save_history::look(&cfg, &find(&id)?))).await
+}
+
+/// Go back to one, on the shelf and in this PC's copy of the game.
+#[tauri::command]
+fn save_back(handle: tauri::AppHandle, app: State<'_, App>, id: String, key: String) -> Res<u64> {
+    let cfg = cfg(&app);
+    let g = find(&id)?;
+    Ok(app.jobs.start(&handle, &format!("Going back to an earlier save of {}", g.full_name()), On::light("saves", Some(id)), move |_| {
+        let db = Db::open_default()?;
+        let at = save_history::go_back(&cfg, &db, &g, &key)?;
+        Ok(format!("{} has its save of {} again. The one it had is kept in the list, so you can undo this", g.full_name(), db.local_time(at)))
     }))
 }
 
@@ -2442,7 +2468,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
             emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
         ])

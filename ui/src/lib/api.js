@@ -62,7 +62,10 @@ export const api = {
   // folders of fan and non-Steam games: path "Sonic", or "Sonic/Classic" inside it
   folderMake: (kind, path) => call("folder_make", { kind, path }),
   folderRename: (kind, path, name) => call("folder_rename", { kind, path, name }),
-  folderDelete: (kind, path) => call("folder_delete", { kind, path }),
+  // what a folder without games still holds: { names, files, size }
+  folderLeft: (kind, path) => call("folder_left", { kind, path }),
+  // all: with the other files in it, into the shelf's trash
+  folderDelete: (kind, path, all = false) => call("folder_delete", { kind, path, all }),
   // soft placement: shown somewhere else, the folder stays (place null: back to where the folder is)
   placeSet: (id, place) => call("place_set", { id, place }),
   placeMakeReal: (id) => call("place_make_real", { id }),
@@ -82,6 +85,9 @@ export const api = {
   modsList: (id) => call("mods_list", { id }),
   modAdd: (id, source, name = "", kind = "") => call("mod_add", { id, source, name, kind }),
   modRemove: (id, key, name) => call("mod_remove", { id, key, name }),
+  // earlier saves of a game, to go back to (null: it has none, a Steam game)
+  saveList: (id) => call("save_list", { id }),
+  saveBack: (id, key) => call("save_back", { id, key }),
   // extras: files kept with a game that it doesn't use. place: "Updates", "DLC", … ("": worked out)
   keptList: (id) => call("kept_list", { id }),
   keptAdd: (id, source, place = "") => call("kept_add", { id, source, place }),

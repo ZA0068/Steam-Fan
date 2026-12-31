@@ -46,7 +46,7 @@ flowchart TB
     subgraph NAS["🗄️ NAS: the shelf (Synology)"]
         direction TB
         CMD["SteamCMD container<br/>daily archive job"]
-        FILES["steam-games share<br/>steam/ · fangames/ · nonsteam/ · recomps/ · roms/<br/>saves/ · extras/ · artwork/"]
+        FILES["steam-games share<br/>steam/ · fangames/ · nonsteam/ · recomps/ · roms/<br/>saves/ · save-history/ · extras/ · artwork/"]
         CMD --> FILES
     end
 
@@ -222,6 +222,7 @@ Open **Steam-Fan** from the app menu.
   - **About**: a description, who made it, when, the game's page (SFGHQ, itch.io...), its download link (MEGA, Google Drive, direct) and other links. Press **Edit** to write it.
   - **Files**: **Verify** works like Steam's "Verify integrity": it checks the copy on this PC against the game's fingerprints (SHA-256) and downloads damaged or missing files again from the shelf, keeping settings and saves the game changed. It never changes the shelf. A game not on this PC gets its shelf copy checked instead, patched from its download link. Games added in the app get fingerprints right away; for others the first Verify records them. **Check for update** asks the download link whether it serves a different file now. **Re-download** gets the game again from its link, either replacing a damaged shelf copy or adding the download as a new version. Download links can be direct (forum attachments like SFGHQ's, GitHub, itch.io files), **Game Jolt game pages** (the newest Windows build is picked), **GameBanana pages** like `https://gamebanana.com/mods/548177` (the newest uploaded file; a new upload counts as an update), **GitHub projects** like `https://github.com/STJr/SRB2` (the latest release's Windows game file, e.g. `SRB2-v2215-Full.zip`; a new release counts as an update), Google Drive, Dropbox or MEGA (`sudo pacman -S megatools`). A link that only works in a browser: download it there and use Re-download > Use a file I downloaded. `steam-fan link <url>` shows what a link leads to without downloading it.
   - **Mods** (fan and non-Steam games): **Add mod…** takes a file, a zip/7z/rar, a folder or a link (GameBanana, GitHub, a direct link), unpacks it and keeps it with the game on the shelf, in the folder the game loads mods from: `addons` for Sonic Robo Blast 2, the game's own `mods` folder for others (with `character`, `level`… when it sorts them: Steam-Fan asks when the mod doesn't say). A game without one gets a `Mods` folder beside its program, for you or a mod manager. The game's own files never change, with one exception: **Sonic World**. Release 7 to 10 and Ultimate only load characters and stages that their own lists (`Characters.xml`, `Stages.xml`) name, so Steam-Fan adds a line for each and takes it out again with the mod (Release 7 takes 6 characters, Release 8 to 10 26, Ultimate 165; examples make room). DX finds its mods by itself. Voice packs need a line you add by hand; Steam-Fan says which. A game kept in versions has mods per version, and **Also add it to** puts one mod in several. Empty, cut-off and web-page "downloads" are refused with the reason. The list also shows mods put there by hand, and marks empty files and ones the game can't load. Each PC gets added mods, and loses removed ones, the next time it plays; a removed mod waits in the shelf's trash for 30 days. Mods stay when the game is downloaded again, moved or renamed.
+  - **Earlier saves**: when a save is broken or was played over, **Go back to this save** brings an earlier one back. Before a game's save on the shelf is replaced, the one there is kept with its date; the last 10 stay. The save you had is kept too, so going back can be undone. Settings stay as they are. An emulator keeps the saves of all its games together: Steam-Fan finds each game's own with Cemu, Ryujinx and Dolphin, and goes back in that game only.
   - **Extras**: files kept with a game that it doesn't use as it is now: an update newer than a recomp takes, DLC, patches, the console game it was built from, a manual. **Add extras…** copies files or folders to the shelf and sorts them into Game files, Updates, DLC, Patches and Other (by a Switch file's id, else by its name; the list beside each one changes it). They're on the shelf only and never come to a PC with the game, and updating the game doesn't touch them: **Download** puts one in this PC's Downloads. They go along when the game is moved, renamed or joined with another as a version, and stay when it's taken off the shelf. **Remove** moves one to the shelf's trash (30 days).
   - **Updates and DLC** (Wii U and Switch games): what the shelf has for this game, and which of it the emulator uses. They come to each PC with the game, or before the next Play ([more](docs/EMULATORS.md#updates-and-dlc)).
   - **Screenshots**: add as many as you like (button, drop pictures onto the page, or **From a web page**: paste the SFGHQ page and pick its pictures); click one to see it large, arrow keys to flip through.
@@ -288,6 +289,7 @@ steam-fan verify "Sonic Robo Blast 2"          repair the PC copy from the shelf
 steam-fan redownload "Sonic Robo Blast 2" [--version "v2.2.14"]   get it again from its download link
 steam-fan redownload "Sonic Quantum Collision" --file ~/Downloads/sqc.zip   same, from a file you downloaded
 steam-fan mods "Sonic Robo Blast 2"             its mods; --add <file or link> [--name ...] [--to character], --remove <mod>
+steam-fan saves "New Super Mario Bros"         its earlier saves; --back <number> goes back to one
 steam-fan extras "Age of Calamity"             its extras; --add <file or folder> [--as updates], --download <name> [--to folder], --remove <name>
 steam-fan recomp "Super Mario 3D World" [--send]  a recomp: finished here, on the shelf? --send puts the finished game there
 steam-fan extras "Breath of the Wild" [--get]    an emulator game's updates and DLC, and which are used
@@ -313,6 +315,7 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 <shelf>/roms/<system>/<GAMES>/<game>/         wii, WIIU, Switch: one folder or file per game
 <shelf>/steam/<appid>/                        the Steam archive (SteamCMD on the NAS fills it)
 <shelf>/saves/                                save backups, never deleted by Steam-Fan
+<shelf>/save-history/                         the last 10 saves of each game, to go back to
 <shelf>/extras/                               files kept with a game that it doesn't use (Extras on its page)
 <shelf>/artwork/                              pictures picked or uploaded in the app
 ```
@@ -337,7 +340,7 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 - **Folders (physical):** a game's group is the folder it's in (`fangames/Sonic The Hedgehog/...`), and a folder can hold folders of its own (`Sonic The Hedgehog/Classic`), two levels in all. They're listed under **Fan games** and **Non-Steam games** in the sidebar, with how many games each holds; click one to see its games.
   - **Drag a game's cover onto a folder** to put it there. Its folder really moves on the shelf, like **Move / Rename**: its saves, pictures, its copy on this PC and its Steam entry go along. **Undo** puts it back.
   - **Drop a download from your file manager onto a folder** to add it there.
-  - **Right-click a folder** for *Add a game here*, *New folder inside*, *Rename* (its games go along) and *Delete* (only when no game is left in it). **＋ New folder** under the list makes one; right-click *Fan games* for one too.
+  - **Right-click a folder** for *Add a game here*, *New folder inside*, *Rename* (its games go along) and *Delete* (only when no game is left in it; an emulator's system too). An empty folder is gone at once; one that still holds other files goes into the shelf's trash for 30 days, after a question. A folder without games also has a **Delete folder** button beside its name. **＋ New folder** under the list makes one; right-click *Fan games* for one too.
   - A folder made in the app holds a small marker file (`.steam-fan-collection`), so it stays when its last game moves out, and one game in it isn't taken for the folder itself.
 - **Collections (soft):** names you give games, like *Favourites*, *SAGE 2025* or *Multiplayer*. Nothing moves, and a game can be in several. Add one with **＋ Collection** under a game's name; see them all under **Collections** in the sidebar. They're kept with the game's info on the shelf, so every PC and the server see them.
 
@@ -389,6 +392,7 @@ crates/core      the library: no window code, all tested
   archive.rs       Steam archive: compare versions, install from shelf, copy to shelf
   launch.rs        Play: Proton prefix saves, emulator command, backups
   saves.rs         save backup and restore
+  save_history.rs  the last 10 saves of each game, and going back to one
   unsent.rs        saves of a game that ended together with Steam-Fan (Steam's Stop): sent afterwards
   stuck.rs         closes a Ryujinx that hangs after its game was stopped
   extras.rs        an emulator game's updates and DLC: finding them, getting them, which are used

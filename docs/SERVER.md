@@ -163,7 +163,8 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `POST` | `/relocate` | `{id, kind, group, name, version?, whole?}`: move or rename a game; `group` can be a folder inside a folder (`Sonic/Classic`) → its new id |
 | `POST` | `/folders/make` | `{kind, path}`: a folder (`Sonic`) or one inside it (`Sonic/Classic`) → its path |
 | `POST` | `/folders/rename` | `{kind, path, name}`: its games, saves and pictures go along → its new path |
-| `POST` | `/folders/delete` | `{kind, path}`: only when no game is in it |
+| `GET` | `/folders/left?kind=&path=` | what a folder still holds that's no game: `{names, files, size}` |
+| `POST` | `/folders/delete` | `{kind, path, all}`: only when no game is in it (`kind` `rom`, `path` `Switch`: an emulator's system). Other files in it: refused, or with `all` into the trash with them |
 | `GET` | `/trash` | the shelf's trash; `POST` `/trash/remove` `{id, version?}`, `/trash/restore` `{key}`, `/trash/delete` `{key?}` (job) |
 | `GET` | `/extras?id=` | an emulator game's updates and DLC on the shelf; `/manifest` and `/file` take their `extra:…` ids too |
 | `GET` | `/recomp?id=` | does this game have to be built from a console game, and is it finished on the shelf → `{builds, finished, size}` |
@@ -171,6 +172,8 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `GET` | `/mods?id=` | a game's mods, and the folder they go in; `/mods/notes?id=`: only what was added and removed (a PC asks before each Play) |
 | `POST` | `/mods?id=&name=&source=` | body: a mod's files, laid out as in the game (file by file, as `/import-files`) |
 | `POST` | `/mods/remove` | `{id, key}`: into the shelf's trash |
+| `GET` | `/save-history?id=&os=` | the save now and the earlier ones kept (the last 10); `os`: the PC's system (`linux`, `windows`), as an emulator's data is kept for each |
+| `POST` | `/save-history/back` | `{id, os, key}`: back to that one; the save there was is kept → which files changed |
 | `GET` | `/kept?id=` | a game's extras (files kept with it that it doesn't use) and the room left; `/kept/files?id=&key=`: the files of one, each read with `/file?id=kept:<game id>&path=` |
 | `POST` | `/kept?id=&place=` | body: one file or folder (file by file, as `/import-files`); `place`: `Game files`, `Updates`, `DLC`, `Patches` or `Other` |
 | `POST` | `/kept/sort`, `/kept/remove` | `{id, key, place}`: sort it under something else; `{id, key}`: into the shelf's trash |
@@ -185,7 +188,7 @@ With a server address in Settings, the app works through the server:
 - **Library, details, pictures**: the library comes from `/snapshot`; pictures and screenshots are fetched when shown and kept in the cache.
 - **Install / Play**: the app reads the game's manifest and downloads only missing or changed files. Downloads resume and are checked with sha256.
 - **Several downloads**: a game's files come six at a time, over connections that stay open. When more games download, the one you started first goes first. The others get one file at a time and hold back while it has a big file on the way; when it's done, the next one goes first. Emulators and updates go before games.
-- **Saves**: they go up to the server after playing, and newer ones come down before playing. Nothing gets deleted.
+- **Saves**: they go up to the server after playing, and newer ones come down before playing. Before a save is replaced, the server keeps the one there (`save-history/` on the shelf, the last 10 of each game).
 - **Add game, Re-download, Check for update, Move, Versions**: these are requests. The server does the work and patches the shelf.
 - **Verify**: checks this PC's copy against the server's manifest and downloads the bad files again. It never changes the shelf.
 - **Archived Steam games** still use the shelf folder, so mount it for those.

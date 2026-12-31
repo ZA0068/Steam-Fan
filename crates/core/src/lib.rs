@@ -30,6 +30,7 @@ pub mod reach;
 pub mod recomp_update;
 pub mod recomps;
 pub mod remote;
+pub mod save_history;
 pub mod saves;
 pub mod shelf;
 pub mod source;

@@ -476,6 +476,44 @@ pub fn extras(what: &str, get: bool) -> i32 {
     kept.map_or(0, |k| kept_list(&g, &k))
 }
 
+/// A game's earlier saves; `back`: go back to the one with this number.
+pub fn saves(what: &str, back: Option<usize>) -> i32 {
+    use steam_fan_core::save_history;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    let Some(st) = save_history::look(&cfg, &g) else {
+        return fail(anyhow::anyhow!("Steam keeps the saves of its games itself"));
+    };
+    if !st.why.is_empty() {
+        return fail(anyhow::anyhow!("{}", st.why));
+    }
+    let items: Vec<_> = st.items.iter().filter(|i| !i.now).collect();
+    if let Some(n) = back {
+        let Some(i) = n.checked_sub(1).and_then(|n| items.get(n)) else {
+            return fail(anyhow::anyhow!("{} has no earlier save number {n}", g.full_name()));
+        };
+        return match save_history::go_back(&cfg, &db, &g, &i.key) {
+            Ok(at) => {
+                println!("{} has its save of {} again; the one it had is kept too", g.full_name(), db.local_time(at));
+                0
+            }
+            Err(e) => fail(e),
+        };
+    }
+    let line = |i: &save_history::Entry| format!("{}  {:>8}  {}{}", db.local_time(i.at), transfer::human(i.size), if i.files == 1 { "1 file".into() } else { format!("{} files", i.files) }, if i.part.is_empty() { String::new() } else { format!("  ({})", i.part) });
+    println!("{}: {}", g.full_name(), match items.len() { 0 => "no earlier saves yet".into(), 1 => "1 earlier save".to_string(), n => format!("{n} earlier saves") });
+    if let Some(now) = &st.now {
+        println!("  now  {}", line(now));
+    }
+    for (n, i) in items.iter().enumerate() {
+        println!("  {:>3}  {}", n + 1, line(i));
+    }
+    0
+}
+
 /// The files kept with a game that it doesn't use.
 fn kept_list(g: &Game, k: &steam_fan_core::kept::State) -> i32 {
     if !k.why.is_empty() {

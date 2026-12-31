@@ -60,7 +60,7 @@ pub fn kept(cfg: &Config, g: &Game) -> PathBuf {
 }
 
 /// What emulators call the saves they write beside a game.
-fn named_like_a_save(rel: &Path) -> bool {
+pub(crate) fn named_like_a_save(rel: &Path) -> bool {
     const SAVES: &[&str] = &["sav", "srm", "dsv", "sra", "eep", "fla", "mcr", "mcd", "state", "ss0", "ss1", "ml1"];
     rel.extension().is_some_and(|e| SAVES.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
@@ -95,6 +95,10 @@ pub fn backup(cfg: &Config, g: &Game) -> Result<()> {
     }
     let local = g.local_path(cfg);
     let saves = g.save_path(cfg);
+    // the ones on the shelf are kept too, to go back to (a server does that itself)
+    if !cfg.server_mode() && g.kind != Kind::Steam {
+        crate::save_history::before_backup(cfg, g);
+    }
     match g.kind {
         Kind::Fan | Kind::NonSteam | Kind::Recomp => {
             // a mod that was removed from the shelf isn't something this PC's copy has new (when
@@ -170,6 +174,50 @@ pub fn restore_game_folder(cfg: &Config, g: &Game) -> Result<u64> {
     let skip = |rel: &Path| recomp && crate::recomps::never_saves(rel);
     let n = transfer::copy_tree(&src, &g.local_path(cfg), &skip, &transfer::Cancel::default(), &mut |_| {})?;
     Ok(n.total_files)
+}
+
+/// Where a file of the save area is in the game on this PC. None: the game isn't here (or never
+/// ran here), so there's nothing to change.
+fn in_the_game(cfg: &Config, g: &Game, rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    if !p.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let local = g.local_path(cfg);
+    if g.kind == Kind::Rom {
+        if let Ok(r) = p.strip_prefix(Path::new("games").join(&g.rel)) {
+            return local.is_dir().then(|| local.join(r));
+        }
+        let (n, r) = rel.split_once('/')?;
+        let dir = cfg.emulator(&g.system).filter(|e| e.uses.is_empty())?.save_dirs.get(n.parse::<usize>().ok()?)?;
+        return Some(expand(dir)).filter(|d| d.is_dir()).map(|d| d.join(r));
+    }
+    let (top, r) = rel.split_once('/')?;
+    match top {
+        "game" => local.is_dir().then(|| local.join(r)),
+        OUTSIDE => crate::recomps::outside(cfg, g).map(|(d, _)| d.join(r)),
+        "prefix" => prefix_user_dir(&local).filter(|d| d.is_dir()).map(|d| d.join(r)),
+        _ => None,
+    }
+}
+
+/// After going back to an earlier save (`save_history`): the files that changed in the save area
+/// go into the game on this PC, and those that came after that save go away.
+pub(crate) fn put_back(cfg: &Config, g: &Game, put: &[String], gone: &[String]) -> Result<()> {
+    let area = g.save_path(cfg);
+    for rel in put {
+        if let Some(to) = in_the_game(cfg, g, rel) {
+            std::fs::create_dir_all(to.parent().unwrap())?;
+            transfer::copy_one(&area.join(rel), &to)?;
+        }
+    }
+    for rel in gone.iter().filter(|r| Path::new(r).components().all(|c| matches!(c, std::path::Component::Normal(_)))) {
+        // (also from this PC's copy of the save area, or the next backup sends it again)
+        for at in in_the_game(cfg, g, rel).into_iter().chain([area.join(rel)]) {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+    Ok(())
 }
 
 /// Before a game starts that keeps its saves outside its own folder: newer ones from the shelf.

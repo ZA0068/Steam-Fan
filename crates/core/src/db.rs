@@ -248,6 +248,11 @@ impl Db {
         Ok(())
     }
 
+    /// A moment (seconds since 1970) as this PC's clock shows it: `2026-12-30 18:23`.
+    pub fn local_time(&self, at: i64) -> String {
+        self.conn.query_row("SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime')", params![at], |r| r.get(0)).unwrap_or_default()
+    }
+
     pub fn log(&self, game: &str, msg: &str) {
         let _ = self.conn.execute("INSERT INTO events (game, msg) VALUES (?1, ?2)", params![game, msg]);
     }

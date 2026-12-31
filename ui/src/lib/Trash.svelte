@@ -57,7 +57,7 @@
 
 <section>
   <h3>Trash</h3>
-  <p class="muted">Games removed from the shelf (Remove from shelf, on a game's page), and mods and extras taken out of a game, wait here for 30 days, then they're deleted for good. Restore puts one back where it was, with its pictures; a game's saves and extras never left the shelf.</p>
+  <p class="muted">Games removed from the shelf (Remove from shelf, on a game's page), mods and extras taken out of a game, and deleted folders that still held files, wait here for 30 days, then they're deleted for good. Restore puts one back where it was, with its pictures; a game's saves and extras never left the shelf.</p>
   {#if error}<p class="bad small">{error}</p>{/if}
   {#if items === null && !error}
     <p class="faint small">Looking…</p>
@@ -67,7 +67,7 @@
     <div class="trash">
       {#each items as e (e.key)}
         <div class="name">
-          <b>{e.name}</b>{#if e.mod_of}<span class="faint"> · a mod of {e.mod_of}</span>{/if}{#if e.extra_of}<span class="faint"> · an extra of {e.extra_of}</span>{/if}{#if e.versions > 1}<span class="faint"> · {e.versions} versions</span>{/if}
+          <b>{e.name}</b>{#if e.mod_of}<span class="faint"> · a mod of {e.mod_of}</span>{/if}{#if e.extra_of}<span class="faint"> · an extra of {e.extra_of}</span>{/if}{#if e.folder}<span class="faint"> · a folder without games</span>{/if}{#if e.versions > 1}<span class="faint"> · {e.versions} versions</span>{/if}
           <div class="faint mono">{e.from}</div>
         </div>
         <div class="small">

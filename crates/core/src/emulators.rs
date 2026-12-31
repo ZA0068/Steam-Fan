@@ -1124,6 +1124,27 @@ pub fn data_here(cfg: &Config, d: &Def) -> Option<PathBuf> {
     Some(if d.id == "ryujinx" && dir.extension().is_some_and(|e| e == "home") { dir.join("Ryujinx") } else { dir })
 }
 
+/// This PC's copy of an emulator with its data, for syncing outside a game. None: it isn't here.
+pub fn here(cfg: &Config, d: &Def) -> Option<Ready> {
+    let b = d.build(this_os())?;
+    let data = data_dirs(&find_program(&local_dir(cfg, d.id), b)?, b);
+    Some(Ready { command: vec![], data })
+}
+
+/// A file of the synced data that isn't on the shelf any more (`rel`: its path in there) goes
+/// from this PC too, or it would be sent again.
+pub(crate) fn forget(cfg: &Config, d: &Def, ready: &Ready, rel: &str) {
+    if !Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return;
+    }
+    let _ = fs::remove_file(local_dir(cfg, d.id).join(".data-mirror").join(rel));
+    for (dir, name) in &ready.data {
+        if let Ok(r) = Path::new(rel).strip_prefix(name) {
+            let _ = fs::remove_file(dir.join(r));
+        }
+    }
+}
+
 /// An AppImage with a home folder of its own keeps its things in there only when nothing says
 /// another place for them.
 pub fn own_home(c: &mut std::process::Command, ready: &Ready) {
@@ -1183,6 +1204,7 @@ pub fn push_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
         }
         let dst = shelf_data(cfg, d.id, os);
         for (dir, name) in &ready.data {
+            crate::save_history::before_emulator(cfg, d.id, os, dir, name);
             n += transfer::copy_newer(dir, &dst.join(name), &not_data)?;
         }
     }

@@ -2,6 +2,7 @@
   import { api, human } from "./api.js";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
+  import DeleteFolder from "./DeleteFolder.svelte";
   import JobsLine from "./JobsLine.svelte";
   import { jobsUi, dock } from "./jobsui.svelte.js";
   import { onMount } from "svelte";
@@ -189,17 +190,17 @@
       working = false;
     }
   }
-  async function removeFolder(t) {
+  let deleting = $state(null); // { kind, path }
+  function removeFolder(t) {
     menu = null;
-    try {
-      await api.folderDelete(view, t.path);
-      await onfolderschanged?.();
-      onfolderdeleted?.(view, t.path);
-      onsay?.(`Deleted the folder ${shownPath(t.path)}`);
-    } catch (e) {
-      onsay?.(String(e));
-    }
+    deleting = { kind: view, path: t.path };
   }
+  async function deleted(kind, path) {
+    await onfolderschanged?.();
+    onfolderdeleted?.(kind, path);
+  }
+  // a folder on the shelf without games (nor any that a search or a filter hides, or shown there softly)
+  const hollow = (path) => realPaths.has(path) && !games.some((g) => g.kind === view && (within(realFolder(g), path) || within(shownFolder(g), path)));
   function focus(node) {
     node.focus();
     node.select();
@@ -331,6 +332,10 @@
           {#if isRow && roomInside(view, s.path)}
             <button class="hnew" disabled={!online} onclick={() => newFolder(s.path)} title={online ? `A new folder in ${shownPath(s.path)}` : "The shelf is offline"}>＋ New folder</button>
           {/if}
+          {#if isRow && hollow(s.path)}
+            <button class="hnew hdel" disabled={!online} onclick={() => removeFolder({ path: s.path })}
+              title={online ? `${shownPath(s.path)} has no games: take its folder off the shelf` : "The shelf is offline"}><Icon name="remove" /> Delete folder</button>
+          {/if}
         </h3>
         {#if isRow && !s.games.length && !s.tiles.length}
           <p class="faint emptyrow">Nothing in it yet: drag games onto it, or drop a download here.</p>
@@ -443,9 +448,10 @@
       {#if roomInside(view, m.t.path)}<button disabled={!online} onclick={() => newFolder(m.t.path)}>New folder inside</button>{/if}
       {#if !isSystem(view, m.t.path)}
         <button disabled={!online} onclick={() => renameFolder(m.t)}>Rename…</button>
-        <button class="del" disabled={!online || m.t.real > 0} onclick={() => removeFolder(m.t)}
-          title={m.t.real > 0 ? "Move its games out first (drag them onto another folder)" : "Only an empty folder can be deleted"}>Delete{m.t.real > 0 ? ` (holds ${m.t.real})` : ""}</button>
-      {:else}
+      {/if}
+      <button class="del" disabled={!online || m.t.real > 0} onclick={() => removeFolder(m.t)}
+        title={m.t.real > 0 ? "Move its games out first" : "Only a folder without games can be deleted"}>Delete{m.t.real > 0 ? ` (holds ${m.t.real})` : ""}</button>
+      {#if isSystem(view, m.t.path)}
         <div class="mnote">A system's emulator is set in Settings › Emulators</div>
       {/if}
     {:else}
@@ -453,6 +459,10 @@
     {/if}
     {#if !online}<div class="mnote">The shelf is offline</div>{/if}
   </div>
+{/if}
+
+{#if deleting}
+  {#key deleting}<DeleteFolder {...deleting} onclose={() => (deleting = null)} ondone={deleted} onsay={(t) => onsay?.(t)} />{/key}
 {/if}
 
 {#if naming}
@@ -577,6 +587,8 @@
   .hnew { all: unset; margin-left: 6px; font-size: 11px; letter-spacing: .3px; text-transform: none; color: var(--faint); padding: 2px 8px; border-radius: 6px; border: 1px dashed transparent; cursor: pointer; opacity: .7; }
   h3:hover .hnew { opacity: 1; border-color: var(--line-2); }
   .hnew:hover:not(:disabled) { color: var(--accent-text); border-color: var(--accent); }
+  .hdel { opacity: 1; border: 1px solid var(--line-2); color: var(--muted); }
+  .hdel:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); }
   .hnew:disabled { opacity: .35; cursor: default; }
   .emptyrow { margin: -4px 0 10px; font-size: 12.5px; }
   .list.bare, .shelf.bare, .grid.bare { display: none; }

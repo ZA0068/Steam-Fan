@@ -311,6 +311,11 @@ pub fn changed_files(local: &Path, original: &Path, exclude: Filter) -> Result<V
     Ok(out)
 }
 
+pub(crate) fn copy_one(src: &Path, dst: &Path) -> Result<()> {
+    copy_file(src, dst, &mut Progress::default(), &mut |_| {}, &Cancel::default())
+}
+
+/// Copy these files of `src` (paths in there).
 pub fn copy_listed(src: &Path, dst: &Path, files: &[PathBuf]) -> Result<()> {
     let none = Cancel::default();
     for rel in files {

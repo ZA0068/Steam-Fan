@@ -757,6 +757,23 @@ pub fn mod_file(cfg: &Config, g: &Game, f: &crate::mods::ModFile, to: &Path) -> 
     for_big(cfg)?.download(&format!("/file?id={}&path={}", q(&g.id), q(&f.path)), to, f.size, f.mtime, &Cancel::default(), &mut |_| {})
 }
 
+fn save_history_ready(cfg: &Config) -> Result<Server> {
+    if !server_can(cfg, crate::save_history::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than the save history: press Update server (Settings › Steam-Fan-Server) first");
+    }
+    require(cfg)
+}
+
+/// A game's earlier saves.
+pub fn save_history(cfg: &Config, g: &Game) -> Result<crate::save_history::State> {
+    save_history_ready(cfg)?.get_json(&format!("/save-history?id={}&os={}", q(&g.id), crate::emulators::this_os()))
+}
+
+/// Go back to one, on the server's shelf.
+pub fn save_back(cfg: &Config, g: &Game, key: &str) -> Result<crate::save_history::Changed> {
+    save_history_ready(cfg)?.post("/save-history/back", serde_json::json!({ "id": g.id, "os": crate::emulators::this_os(), "key": key }))
+}
+
 /// Can the server keep a game's extras?
 fn kept_ready(cfg: &Config) -> Result<Server> {
     if !server_can(cfg, crate::kept::FEATURE)? {
@@ -1281,6 +1298,8 @@ const BIG_SAVE: u64 = 64 << 20;
 fn push_to(s: &Server, id: &str, root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<u64> {
     let list: Vec<FileEntry> = steady(|| s.get_json(&format!("/saves?id={}", q(id))))?;
     let theirs: HashMap<String, i64> = list.into_iter().map(|f| (f.path, f.mtime)).collect();
+    // what's sent at one go is one save: the server keeps the one before it (`save_history`)
+    let batch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut send = vec![];
     for e in walkdir::WalkDir::new(root).follow_links(false) {
         let e = e?;
@@ -1303,7 +1322,7 @@ fn push_to(s: &Server, id: &str, root: &Path, skip: &dyn Fn(&str) -> bool) -> Re
     send.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
     for (_, mine, rel, path) in &send {
         let bytes = fs::read(path)?;
-        let sent = steady(|| s.put_bytes(&format!("/save?id={}&path={}&mtime={mine}", q(id), q(rel)), &bytes));
+        let sent = steady(|| s.put_bytes(&format!("/save?id={}&path={}&mtime={mine}&batch={batch}", q(id), q(rel)), &bytes));
         if bytes.len() as u64 > BIG_SAVE {
             let size = crate::transfer::human(bytes.len() as u64);
             sent.with_context(|| format!("{rel} ({size}) isn't on the shelf and is too big to be sent as a save; {} is the most", crate::transfer::human(BIG_SAVE)))?;
@@ -1467,9 +1486,22 @@ pub fn folder_rename(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: 
     Ok(done)
 }
 
-/// Delete an empty folder on the server's shelf.
-pub fn folder_delete(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: &str) -> Result<String> {
-    let gone: String = folders_ready(cfg, kind)?.post("/folders/delete", serde_json::json!({ "kind": kind.prefix(), "path": path }))?;
+/// What a folder without games still holds, on the server's shelf.
+pub fn folder_left(cfg: &Config, kind: crate::shelf::Kind, path: &str) -> Result<crate::folders::Left> {
+    let s = folders_ready(cfg, kind)?;
+    if !server_can(cfg, crate::folders::TRASH_FEATURE)? {
+        if kind == crate::shelf::Kind::Rom && !path.contains('/') {
+            bail!("Steam-Fan-Server on the NAS is too old to delete a system's folder: press Update server (Settings > Steam-Fan-Server) first");
+        }
+        // (it deletes empty folders, and says so when one isn't)
+        return Ok(Default::default());
+    }
+    s.get_json(&format!("/folders/left?kind={}&path={}", q(kind.prefix()), q(path)))
+}
+
+/// Delete a folder without games on the server's shelf (`all`: with what else is in it, into the trash).
+pub fn folder_delete(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: &str, all: bool) -> Result<String> {
+    let gone: String = folders_ready(cfg, kind)?.post("/folders/delete", serde_json::json!({ "kind": kind.prefix(), "path": path, "all": all }))?;
     refresh(cfg, db)?;
     Ok(gone)
 }

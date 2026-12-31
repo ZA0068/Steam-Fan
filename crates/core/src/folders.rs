@@ -185,7 +185,7 @@ pub fn rename(cfg: &Config, db: &mut Db, kind: Kind, path: &str, name: &str) -> 
     let k = kind.folder();
     let shelf = cfg.shelf();
     // emulator saves belong to the whole system: they stay
-    let tops: &[&str] = if kind == Kind::Rom { &["artwork", crate::kept::FOLDER] } else { &["saves", "artwork", crate::kept::FOLDER] };
+    let tops: &[&str] = if kind == Kind::Rom { &["artwork", crate::kept::FOLDER, crate::save_history::FOLDER] } else { &["saves", "artwork", crate::kept::FOLDER, crate::save_history::FOLDER] };
     let mut moves: Vec<(PathBuf, PathBuf)> = vec![(dir_of(cfg, kind, &path), dir_of(cfg, kind, &new_path))];
     moves.extend(tops.iter().map(|top| (shelf.join(top).join(k).join(&path), shelf.join(top).join(k).join(&new_path))));
     if !moves[0].0.is_dir() {
@@ -296,11 +296,64 @@ fn follow_placements(cfg: &Config, db: &Db, kind: Kind, path: &str, new_path: &s
     }
 }
 
-/// Delete a folder, when it holds no games (only what file browsers leave, and empty folders).
-pub fn delete(cfg: &Config, db: &mut Db, kind: Kind, path: &str) -> Result<String> {
-    let path = clean(kind, path)?;
+/// What a server that puts folders in the trash says it knows.
+pub const TRASH_FEATURE: &str = "folder-trash";
+
+/// What a folder still holds that's no game Steam-Fan knows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Left {
+    /// What's right in it, by name.
+    pub names: Vec<String>,
+    pub files: usize,
+    pub size: u64,
+}
+
+/// A folder's path for deleting it: an emulator's system too (`SWITCH`), which isn't made or
+/// renamed here.
+fn clean_any(kind: Kind, path: &str) -> Result<String> {
+    let system = path.trim().trim_matches('/');
+    if kind != Kind::Rom || system.contains('/') {
+        return clean(kind, path);
+    }
+    if system.is_empty() || system.starts_with('.') || shelf::safe_name(system) != system {
+        bail!("{path:?} isn't a folder of emulator games");
+    }
+    Ok(system.to_string())
+}
+
+/// What's left in a folder without games, to ask about before it goes. Empty: nothing is.
+pub fn left_in(cfg: &Config, kind: Kind, path: &str) -> Result<Left> {
+    let path = clean_any(kind, path)?;
     if cfg.server_mode() {
-        return crate::remote::folder_delete(cfg, db, kind, &path);
+        return crate::remote::folder_left(cfg, kind, &path);
+    }
+    if !cfg.shelf_online() {
+        bail!("the shelf isn't reachable");
+    }
+    let mut left = Left::default();
+    for e in fs::read_dir(dir_of(cfg, kind, &path)).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if ours_or_litter(&name) || (e.path().is_dir() && something_in(&e.path()).is_none()) {
+            continue;
+        }
+        for f in walkdir::WalkDir::new(e.path()).into_iter().flatten().filter(|f| f.file_type().is_file()) {
+            left.files += 1;
+            left.size += f.metadata().map_or(0, |m| m.len());
+        }
+        left.names.push(name);
+    }
+    left.names.sort_by_key(|n| n.to_lowercase());
+    Ok(left)
+}
+
+/// Delete a folder that holds no games. One with nothing in it (only what file browsers leave,
+/// and empty folders) is gone at once. Other files in it: with `all` it goes into the shelf's
+/// trash with them, without it stays.
+pub fn delete(cfg: &Config, db: &mut Db, kind: Kind, path: &str, all: bool) -> Result<String> {
+    let path = clean_any(kind, path)?;
+    if cfg.server_mode() {
+        return crate::remote::folder_delete(cfg, db, kind, &path, all);
     }
     if !cfg.shelf_online() {
         bail!("the shelf isn't reachable");
@@ -311,10 +364,11 @@ pub fn delete(cfg: &Config, db: &mut Db, kind: Kind, path: &str) -> Result<Strin
         bail!("{} isn't empty: it holds {n} game{}. Move them out first (drag them onto another folder)", shown(&path), if n == 1 { "" } else { "s" });
     }
     if dir.exists() {
-        if let Some(what) = something_in(&dir) {
-            bail!("{} isn't empty: it holds {what}, which isn't a game. Look at it in your file manager first", shown(&path));
+        match something_in(&dir) {
+            Some(what) if !all => bail!("{} isn't empty: it holds {what}, which isn't a game. Look at it in your file manager first", shown(&path)),
+            Some(_) => crate::trash::put_folder(cfg, kind, &path, &dir)?,
+            None => fs::remove_dir_all(&dir)?,
         }
-        fs::remove_dir_all(&dir)?;
     }
     // what's left of it elsewhere, when empty (saves are never deleted)
     let shelf = cfg.shelf();
@@ -325,12 +379,17 @@ pub fn delete(cfg: &Config, db: &mut Db, kind: Kind, path: &str) -> Result<Strin
     Ok(path)
 }
 
+/// Steam-Fan's own markers, and what file browsers leave.
+fn ours_or_litter(name: &str) -> bool {
+    [COLLECTION_MARKER, VERSIONS_MARKER].contains(&name) || crate::trash::LITTER.contains(&name)
+}
+
 /// The first thing in a folder that's more than Steam-Fan's markers, file-browser litter and
 /// empty folders.
-fn something_in(dir: &Path) -> Option<String> {
+pub(crate) fn something_in(dir: &Path) -> Option<String> {
     for e in fs::read_dir(dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if [COLLECTION_MARKER, VERSIONS_MARKER].contains(&name.as_str()) || crate::trash::LITTER.contains(&name.as_str()) {
+        if ours_or_litter(&name) {
             continue;
         }
         if e.path().is_dir() {
@@ -508,7 +567,72 @@ mod tests {
         assert!(db.games().unwrap().iter().any(|g| g.id == "rom:wii/Nintendo/Mario Kart.iso"));
         assert!(db.games().unwrap().iter().any(|g| g.id == "rom:wii/Nintendo/Zelda games/Zelda"));
         assert!(t.path().join("roms-pc/wii/Nintendo/Mario Kart.iso").is_file(), "the copy here was renamed along");
-        assert!(delete(&cfg, &mut db, Kind::Rom, "wii/Nintendo").unwrap_err().to_string().contains("holds 2 games"));
+        for all in [false, true] {
+            assert!(delete(&cfg, &mut db, Kind::Rom, "wii/Nintendo", all).unwrap_err().to_string().contains("holds 2 games"));
+            assert!(delete(&cfg, &mut db, Kind::Rom, "wii", all).unwrap_err().to_string().contains("holds 2 games"), "nor its system");
+        }
+    }
+
+    /// An emulator's system whose games all went: empty it's deleted, with other files it goes
+    /// into the trash, and comes back from there.
+    #[test]
+    fn a_system_without_games_can_go() {
+        let _env = crate::env_lock();
+        let (_t, mut cfg, mut db) = setup();
+        let emu = |system: &str| crate::config::Emulator { system: system.into(), games_dir: "Games".into(), extensions: vec!["nsp".into()], skip: vec!["Tools".into()], ..Default::default() };
+        cfg.emulators = vec![emu("Switch"), emu("wii")];
+        let s = cfg.shelf();
+        fs::create_dir_all(s.join("roms/Switch/Games")).unwrap();
+        fs::create_dir_all(s.join("roms/wii/Games/@eaDir")).unwrap();
+        touch(&s.join("roms/Switch/Tools/Keys/a.zip"));
+        touch(&s.join("roms/Switch/old emulator/run.exe"));
+        touch(&s.join("saves/emulators/Switch/0/save.dat"));
+        read(&cfg, &mut db);
+        let systems = |db: &Db| list(db).unwrap().into_iter().filter(|f| f.kind == Kind::Rom).map(|f| f.path).collect::<Vec<_>>();
+        assert_eq!(systems(&db), ["Switch", "wii"]);
+
+        assert_eq!(left_in(&cfg, Kind::Rom, "wii").unwrap(), Left::default());
+        delete(&cfg, &mut db, Kind::Rom, "wii", false).unwrap();
+        assert!(!s.join("roms/wii").exists());
+        assert!(crate::trash::list(&cfg).unwrap().is_empty(), "there was nothing to keep");
+
+        assert_eq!(left_in(&cfg, Kind::Rom, "Switch").unwrap(), Left { names: vec!["old emulator".into(), "Tools".into()], files: 2, size: 4 });
+        assert!(delete(&cfg, &mut db, Kind::Rom, "Switch", false).unwrap_err().to_string().contains("isn't empty"));
+        assert!(s.join("roms/Switch/Tools/Keys/a.zip").exists());
+        delete(&cfg, &mut db, Kind::Rom, "Switch", true).unwrap();
+        assert!(!s.join("roms/Switch").exists());
+        assert!(systems(&db).is_empty());
+        assert!(s.join("saves/emulators/Switch/0/save.dat").exists(), "saves stay");
+        let t = crate::trash::list(&cfg).unwrap();
+        assert_eq!((t.len(), t[0].name.as_str(), t[0].size, t[0].folder), (1, "Switch", 4, true));
+
+        // there again, with a file of the same name: nothing is lost, it says so
+        touch(&s.join("roms/Switch/Tools/Keys/a.zip"));
+        assert!(crate::trash::restore(&cfg, &mut db, &t[0].key).unwrap_err().to_string().contains("Tools/Keys/a.zip"));
+        fs::remove_file(s.join("roms/Switch/Tools/Keys/a.zip")).unwrap();
+        touch(&s.join("roms/Switch/Games/New.nsp"));
+        crate::trash::restore(&cfg, &mut db, &t[0].key).unwrap();
+        for f in ["Tools/Keys/a.zip", "old emulator/run.exe", "Games/New.nsp"] {
+            assert!(s.join("roms/Switch").join(f).exists(), "{f}");
+        }
+        assert!(crate::trash::list(&cfg).unwrap().is_empty());
+        assert_eq!(systems(&db), ["Switch"]);
+
+        for bad in ["", "/", "..", ".hidden", "../saves"] {
+            assert!(delete(&cfg, &mut db, Kind::Rom, bad, true).is_err(), "{bad}");
+        }
+        // (`..` counts for nothing: a folder inside the system, which isn't there)
+        let _ = delete(&cfg, &mut db, Kind::Rom, "Switch/../../saves", true);
+        assert!(s.join("saves/emulators/Switch/0/save.dat").exists() && s.join("roms/Switch").exists());
+        // the same for a folder of fan games
+        make(&cfg, &mut db, Kind::Fan, "Sonic/Classic").unwrap();
+        touch(&s.join("fangames/Sonic/Classic/notes/readme.txt"));
+        delete(&cfg, &mut db, Kind::Fan, "Sonic/Classic", true).unwrap();
+        delete(&cfg, &mut db, Kind::Fan, "Sonic", false).unwrap();
+        let key = crate::trash::list(&cfg).unwrap()[0].key.clone();
+        crate::trash::restore(&cfg, &mut db, &key).unwrap();
+        assert!(s.join("fangames/Sonic/Classic/notes/readme.txt").exists());
+        assert!(paths(&db).contains(&"Sonic/Classic".to_string()));
     }
 
     #[test]
@@ -655,9 +779,9 @@ mod tests {
         touch(&s.join("fangames/Notes/readme.txt"));
         read(&cfg, &mut db);
 
-        assert!(delete(&cfg, &mut db, Kind::Fan, "Sonic").unwrap_err().to_string().contains("holds 1 game"));
-        assert!(delete(&cfg, &mut db, Kind::Fan, "Notes").unwrap_err().to_string().contains("readme.txt"));
-        delete(&cfg, &mut db, Kind::Fan, "Kirby").unwrap();
+        assert!(delete(&cfg, &mut db, Kind::Fan, "Sonic", false).unwrap_err().to_string().contains("holds 1 game"));
+        assert!(delete(&cfg, &mut db, Kind::Fan, "Notes", false).unwrap_err().to_string().contains("readme.txt"));
+        delete(&cfg, &mut db, Kind::Fan, "Kirby", false).unwrap();
         assert!(!s.join("fangames/Kirby").exists());
         assert_eq!(paths(&db), ["Notes", "Sonic"]);
         assert!(s.join("fangames/Sonic/Spark/Spark.exe").exists());

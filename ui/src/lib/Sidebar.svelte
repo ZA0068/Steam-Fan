@@ -1,5 +1,6 @@
 <script>
   import Icon from "./Icon.svelte";
+  import DeleteFolder from "./DeleteFolder.svelte";
   import { api } from "./api.js";
   import { drag } from "./drag.svelte.js";
   import { realFolder, shownFolder, shownPath, foldered, maxParts, parentOf, roomInside, isSystem } from "./folders.js";
@@ -146,16 +147,14 @@
     if (e.key === "Enter") save();
     if (e.key === "Escape") edit = null;
   }
-  async function remove(kind, f) {
+  let deleting = $state(null); // { kind, path }
+  function remove(kind, f) {
     menu = null;
-    try {
-      await api.folderDelete(kind, f.path);
-      await onchanged();
-      ondeleted(kind, f.path);
-      onsay(`Deleted the folder ${shownPath(f.path)}`);
-    } catch (err) {
-      onsay(String(err));
-    }
+    deleting = { kind, path: f.path };
+  }
+  async function deleted(kind, path) {
+    await onchanged();
+    ondeleted(kind, path);
   }
   function focus(node) {
     node.focus();
@@ -245,14 +244,19 @@
         {#if roomInside(m.kind, m.f.path)}<button disabled={!online} onclick={() => startNew(m.kind, m.f.path)}>New folder inside</button>{/if}
         {#if !isSystem(m.kind, m.f.path)}
           <button disabled={!online} onclick={() => startRename(m.kind, m.f)}>Rename</button>
-          <button class="del" disabled={!online || m.f.real > 0} onclick={() => remove(m.kind, m.f)}
-            title={m.f.real > 0 ? "Move its games out first (drag them onto another folder)" : "Only an empty folder can be deleted"}>Delete{m.f.real > 0 ? ` (holds ${m.f.real})` : ""}</button>
-        {:else}
+        {/if}
+        <button class="del" disabled={!online || m.f.real > 0} onclick={() => remove(m.kind, m.f)}
+          title={m.f.real > 0 ? "Move its games out first" : "Only a folder without games can be deleted"}>Delete{m.f.real > 0 ? ` (holds ${m.f.real})` : ""}</button>
+        {#if isSystem(m.kind, m.f.path)}
           <div class="mnote">A system's emulator is set in Settings › Emulators</div>
         {/if}
       {/if}
       {#if !online}<div class="mnote">The shelf is offline</div>{/if}
     </div>
+  {/if}
+
+  {#if deleting}
+    {#key deleting}<DeleteFolder {...deleting} onclose={() => (deleting = null)} ondone={deleted} {onsay} />{/key}
   {/if}
 
   <div class="foot">

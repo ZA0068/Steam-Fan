@@ -7,6 +7,7 @@
   import Mods from "./Mods.svelte";
   import Extras from "./Extras.svelte";
   import Kept from "./Kept.svelte";
+  import Saves from "./Saves.svelte";
   import Recomp from "./Recomp.svelte";
   import { isProgram } from "./folders.js";
   import Icon from "./Icon.svelte";
@@ -641,6 +642,7 @@
           {#if isProgram(game.kind)}
             <Mods id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} versions={real.filter((v) => v.id !== targetId)} {jobs} {ondroptarget} held={modsWait} {waitFor} />
           {/if}
+          <Saves id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           <Kept id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} {ondroptarget} held={keptWait} {waitFor} />
         {/if}
       </div>

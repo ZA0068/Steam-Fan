@@ -48,6 +48,8 @@ const folders = [
   { kind: "Fan", path: "Super Mario Bros" },
   { kind: "NonSteam", path: "Demos" },
   { kind: "Recomp", path: "Super Mario Bros" },
+  { kind: "Rom", path: "Switch" }, // no games, but other files
+  { kind: "Rom", path: "ps2" }, // nothing at all
   { kind: "Recomp", path: "Zelda" },
   { kind: "Rom", path: "wii" },
   { kind: "Rom", path: "wii/Mario" },
@@ -148,6 +150,12 @@ const keptItem = (place, name, size, files = 1) => ({ key: `${place}/${name}`, n
 const keptOf = (id) => (kepts[id] ??= id.includes("Majora")
   ? [keptItem("Game files", "Majora's Mask (Europe).z64", 33_554_432), keptItem("Updates", "Majora's Mask Update v458752.nsp", 456_962_328), keptItem("DLC", "Expansion pass", 1_320_000_000, 3)]
   : []);
+// earlier saves: Majora's Mask has some, Sonic Mania none yet, …
+const savesOf = {};
+const saveDay = (days, h) => Math.floor(Date.now() / 1000) - days * 86400 + h * 3600;
+const mockSaves = (id) => (savesOf[id] ??= id.includes("Majora")
+  ? { now: { key: "", at: saveDay(0, -2), files: 3, size: 1_204_224, part: "" }, items: [1, 2, 4, 5, 9, 12].map((d) => ({ key: String(100 - d), at: saveDay(d, -3), files: 3, size: 1_204_224 - d * 512, now: false, part: "" })), keep: 10, why: "" }
+  : { now: { key: "", at: saveDay(0, -1), files: 1, size: 8192, part: "" }, items: [], keep: 10, why: id.includes("Kirby") ? "Steam-Fan-Server on the NAS is older than the save history: press Update server (Settings › Steam-Fan-Server) first" : "" });
 const modStates = {};
 function modsOf(id) {
   if (!/^(fan|nonsteam):/.test(id) && !/^v\d/.test(id)) return null;
@@ -214,6 +222,17 @@ export function mock(cmd, args = {}) {
       const g = games.find((x) => x.id === args.id);
       setTimeout(() => extrasHere.add(args.id), 3500);
       return mockJob(`Getting the updates and DLC of ${g?.name ?? args.id}`, "extras", args.id, 4000);
+    }
+    case "save_list":
+      return games.find((g) => g.id === args.id)?.kind === "Steam" ? null : structuredClone(mockSaves(args.id));
+    case "save_back": {
+      const s = mockSaves(args.id), i = s.items.find((x) => x.key === args.key), name = games.find((g) => g.id === args.id)?.name ?? args.id;
+      setTimeout(() => {
+        if (!s.items.some((x) => x.now)) s.items.unshift({ ...s.now, key: String(Date.now()) });
+        s.items.forEach((x) => (x.now = x === i));
+        s.now = { ...i, key: "" };
+      }, 1200);
+      return mockJob(`Going back to an earlier save of ${name}`, "saves", args.id, 1300);
     }
     // extras: Majora's Mask has some, the rest none yet
     case "kept_list": {
@@ -295,7 +314,10 @@ export function mock(cmd, args = {}) {
       }
       return to;
     }
+    case "folder_left":
+      return args.path === "Switch" ? { names: ["ryujinx-1.1.335-win_x64", "Tools"], files: 6174, size: 17_800_000_000 } : { names: [], files: 0, size: 0 };
     case "folder_delete": {
+      if (args.path === "Switch" && !args.all) throw "Switch isn't empty: it holds Tools/a.zip, which isn't a game. Look at it in your file manager first";
       const n = games.filter((g) => g.kind === args.kind && (relOf(g.id).startsWith(args.path + "/"))).length;
       if (n) throw `${args.path.replaceAll("/", " › ")} isn't empty: it holds ${n} game${n === 1 ? "" : "s"}. Move them out first (drag them onto another folder)`;
       for (let i = folders.length - 1; i >= 0; i--) if (folders[i].kind === args.kind && (folders[i].path === args.path || folders[i].path.startsWith(args.path + "/"))) folders.splice(i, 1);

@@ -160,6 +160,13 @@ enum Cmd {
     Install { game: String },
     /// Back up a game's saves to the shelf, then delete it from this PC.
     Remove { game: String },
+    /// A game's earlier saves (the last 10), to go back to when one is broken or was played over.
+    Saves {
+        game: String,
+        /// Go back to this one: its number in the list
+        #[arg(long, value_name = "NUMBER")]
+        back: Option<usize>,
+    },
     /// A game's extras: files kept with it on the shelf that it doesn't use (later updates, DLC,
     /// patches, the original game). For an emulator game also the updates and DLC its emulator uses.
     Extras {
@@ -279,6 +286,7 @@ fn main() {
             (_, _, Some(n)) => cli::extra_remove(&game, &n),
             _ => cli::extras(&game, get),
         },
+        Some(Cmd::Saves { game, back }) => cli::saves(&game, back),
         Some(Cmd::Recomp { game, send }) => cli::recomp(&game, send),
         Some(Cmd::Archive { cmd }) => match cmd {
             ArchiveCmd::List => cli::archive_list(),

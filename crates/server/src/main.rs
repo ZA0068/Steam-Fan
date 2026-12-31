@@ -36,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steam_fan_core::artwork::{self, Art, Info};
-use steam_fan_core::{emulators, extras, folders, game_updater, import, integrity, kept, launch, library, mods, recomps, source, trash, Config, Db, Game, Kind};
+use steam_fan_core::{emulators, extras, folders, game_updater, import, integrity, kept, launch, library, mods, recomps, save_history, source, trash, Config, Db, Game, Kind};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -216,7 +216,7 @@ struct Health {
 /// What this server can do, for PCs to ask before they ask for it. `emulator-sources`: it knows
 /// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds. `newest-release`: it
 /// finds the newest build in a list that isn't in date order (RPCS3's).
-const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files"];
+const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files", save_history::FEATURE, folders::TRASH_FEATURE];
 
 async fn health(State(app): State<App>) -> Res<Json<Health>> {
     let cfg = app.cfg.clone();
@@ -1639,9 +1639,13 @@ struct SavePutQ {
     /// The file's date on the PC (seconds), kept so both sides agree which is newer.
     #[serde(default)]
     mtime: i64,
+    /// The same for all files a PC sends at one go.
+    #[serde(default)]
+    batch: String,
 }
 
-/// A save file from a PC. Never deletes anything; an older copy is simply replaced.
+/// A save file from a PC. An older copy is replaced; the saves as they were stay in the game's
+/// history (`save_history`).
 async fn save_put(State(app): State<App>, Query(q): Query<SavePutQ>, body: Bytes) -> Res<Json<&'static str>> {
     let cfg = app.cfg.clone();
     blocking(move || {
@@ -1658,8 +1662,34 @@ async fn save_put(State(app): State<App>, Query(q): Query<SavePutQ>, body: Bytes
             let f = std::fs::File::options().write(true).open(&tmp)?;
             f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(q.mtime as u64))?;
         }
+        save_history::before(&cfg, &q.id, || find(&cfg, &q.id), &q.path, &q.batch);
         std::fs::rename(&tmp, &dst)?;
         Ok(Json("saved"))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    id: String,
+    /// The PC's system: an emulator's data is kept for each.
+    os: String,
+    #[serde(default)]
+    key: String,
+}
+
+/// A game's earlier saves.
+async fn history_list(State(app): State<App>, Query(q): Query<HistoryQ>) -> Res<Json<save_history::State>> {
+    blocking(move || Ok(Json(save_history::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?, &q.os)?))).await
+}
+
+/// Back to one of them. The PC then fetches what changed like any newer save.
+async fn history_back(State(app): State<App>, Json(q): Json<HistoryQ>) -> Res<Json<save_history::Changed>> {
+    blocking(move || {
+        let g = find(&app.cfg, &q.id)?;
+        let c = save_history::back_on_shelf(&app.cfg, &g, &q.os, &q.key)?;
+        Db::open_default()?.log(&g.id, "went back to an earlier save");
+        Ok(Json(c))
     })
     .await
 }
@@ -1705,6 +1735,14 @@ struct FolderReq {
     /// The new name (rename only).
     #[serde(default)]
     name: String,
+    /// Delete only: with the other files in it, into the trash.
+    #[serde(default)]
+    all: bool,
+}
+
+/// What a folder without games still holds.
+async fn folder_left(State(app): State<App>, Query(r): Query<FolderReq>) -> Res<Json<folders::Left>> {
+    blocking(move || Ok(Json(folders::left_in(&app.cfg, parse_kind(&r.kind)?, &r.path)?))).await
 }
 
 async fn folder_make(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<Json<String>> {
@@ -1719,7 +1757,7 @@ async fn folder_rename(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<
 
 async fn folder_delete(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<Json<String>> {
     let cfg = app.cfg.clone();
-    blocking(move || Ok(Json(folders::delete(&cfg, &mut Db::open_default()?, parse_kind(&r.kind)?, &r.path)?))).await
+    blocking(move || Ok(Json(folders::delete(&cfg, &mut Db::open_default()?, parse_kind(&r.kind)?, &r.path, r.all)?))).await
 }
 
 // ---------------------------------------------------------------- the shelf's trash
@@ -1840,6 +1878,8 @@ fn router(app: App) -> Router {
         .route("/entry", get(entry))
         .route("/saves", get(saves_list))
         .route("/save", get(save_get).put(save_put))
+        .route("/save-history", get(history_list))
+        .route("/save-history/back", post(history_back))
         .route("/relocate", post(relocate))
         .route("/set-separate", post(set_separate))
         .route("/emulators", get(emulators_list))
@@ -1849,6 +1889,7 @@ fn router(app: App) -> Router {
         .route("/folders/make", post(folder_make))
         .route("/folders/rename", post(folder_rename))
         .route("/folders/delete", post(folder_delete))
+        .route("/folders/left", get(folder_left))
         .route("/trash", get(trash_list))
         .route("/trash/remove", post(trash_remove))
         .route("/trash/restore", post(trash_restore))
