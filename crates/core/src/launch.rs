@@ -86,18 +86,28 @@ pub fn game_running(dir: &Path) -> bool {
 /// Start a fan or non-Steam game. `cmd` is what Steam passed as %command%.
 /// Steam passes the program its entry knew. When another version was chosen since,
 /// the program of that version (in the same games folder on this PC) is put in its place.
+/// So is a program an update gave another name (`Game-v1.3.AppImage`).
 pub fn retarget(cfg: &Config, g: &Game, cmd: &[String]) -> Vec<String> {
-    if g.version.is_empty() || g.program.is_empty() {
+    if g.program.is_empty() {
         return cmd.to_vec();
     }
-    let want = g.local_path(cfg).join(&g.program);
+    let here = g.local_path(cfg);
+    let want = here.join(&g.program);
+    let program = |a: &str| crate::shelf::is_program(&a.trim_matches('"').to_lowercase()) || crate::shelf::no_ending(a);
+    if g.version.is_empty() {
+        let renamed = |a: &String| {
+            let p = Path::new(a.trim_matches('"'));
+            p.parent() == Some(&here) && !p.exists() && want.is_file() && program(a)
+        };
+        return cmd.iter().map(|a| if renamed(a) { want.to_string_lossy().into_owned() } else { a.clone() }).collect();
+    }
     // the folder that holds every version on this PC
-    let mut versions = g.local_path(cfg);
+    let mut versions = here.clone();
     versions.pop();
     cmd.iter()
         .map(|a| {
             let p = Path::new(a.trim_matches('"'));
-            if p.starts_with(&versions) && !p.starts_with(g.local_path(cfg)) && crate::shelf::is_program(&a.to_lowercase()) {
+            if p.starts_with(&versions) && !p.starts_with(&here) && program(a) {
                 want.to_string_lossy().into_owned()
             } else {
                 a.clone()
@@ -122,6 +132,24 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         );
     }
     let local = g.local_path(cfg);
+    crate::unsent::send_first(cfg, db, g);
+    // a recomp that was set up without Steam-Fan: its things go into the game's own folder
+    match crate::recomps::move_in(cfg, db, g) {
+        Ok(Some(was)) => db.log(&g.id, &format!("its game files and saves moved from {} into its own folder", was.display())),
+        Err(e) => db.log(&g.id, &format!("its game files and saves stay where the program put them: {e:#}")),
+        Ok(None) => {}
+    }
+    // mods added (or removed) on the shelf since this PC got the game
+    match crate::mods::follow(cfg, g, true) {
+        Ok((0, 0)) => {}
+        Ok((came, went)) => db.log(&g.id, &format!("its mods are up to date with the shelf: {came} files came, {went} went")),
+        Err(e) => db.log(&g.id, &format!("its mods weren't brought up to date: {e:#}")),
+    }
+    match saves::restore_outside(cfg, g) {
+        Ok(n) if n > 0 => db.log(&g.id, &format!("{n} newer save files taken from the shelf")),
+        Err(e) => db.log(&g.id, &format!("saves not taken from the shelf: {e:#}")),
+        _ => {}
+    }
     let mut restore_after = false;
     if let Ok(compat) = std::env::var("STEAM_COMPAT_DATA_PATH") {
         std::fs::write(local.join(saves::PREFIX_FILE), &compat)?;
@@ -139,7 +167,17 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         }
     }
     // Steam's entry may still point at the version played before: start the chosen one
-    let cmd = retarget(cfg, g, cmd);
+    let mut cmd = retarget(cfg, g, cmd);
+    // a recomp says itself what it's started with; not built yet, its own launcher comes first
+    let card = crate::recomps::card(&local).filter(|c| c.program(&local).as_deref() == Some(g.program.as_str()));
+    if let Some(p) = card.as_ref().and_then(|c| c.setup(&local)) {
+        let play = local.join(&g.program);
+        for a in cmd.iter_mut().filter(|a| Path::new(a.trim_matches('"')) == play) {
+            *a = p.to_string_lossy().into_owned();
+        }
+        crate::platform::runnable(&p);
+        db.log(&g.id, "it isn't set up on this PC yet: its launcher opens");
+    }
     let cmd = &cmd[..];
     db.log(&g.id, "started");
     // Start in the program's own folder. Steam would use the shortcut's "Start in"
@@ -160,6 +198,27 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
     };
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]).current_dir(&dir);
+    if g.platform == crate::shelf::Platform::Linux {
+        crate::platform::runnable(&exe);
+    }
+    if let Some((k, v)) = seen_by_steam(g.kind, g.platform, |k| std::env::var_os(k)) {
+        command.env(k, v);
+    }
+    if g.kind == Kind::Recomp {
+        no_crash_file(&mut command);
+        // (its card, below, knows better; what the player set wins)
+        if let Some((k, v)) = crate::recomps::nx_root(&local).filter(|(k, _)| std::env::var_os(k).is_none()) {
+            command.env(k, v);
+        }
+    }
+    if let Some(card) = &card {
+        let (args, env) = card.start(&local);
+        command.args(args).envs(env);
+    }
+    if let Some((k, v)) = crate::recomps::start_env(cfg, g) {
+        command.env(k, v);
+    }
+    let unfinished = crate::recomps::unfinished(cfg, g);
     if windows_game {
         for kv in &cfg.windows_env {
             if let Some((k, v)) = kv.split_once('=') {
@@ -191,9 +250,26 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
             command.env("WINEDEBUG", "-all,err+all,+seh");
         }
     }
-    let status = command.status().with_context(|| format!("cannot start {}", cmd[0]))?;
+    let began = std::time::SystemTime::now();
+    // (a first start gets the shelf's saves afterwards: nothing to back up)
+    let playing = if restore_after { None } else { crate::unsent::begin(g, None) };
+    let status = match command.status() {
+        Ok(s) => s,
+        Err(e) => {
+            // it never ran: nothing to back up
+            if let Some(p) = playing {
+                p.sent();
+            }
+            return Err(e).with_context(|| format!("cannot start {}", cmd[0]));
+        }
+    };
     let rc = status.code().unwrap_or(1);
     db.log(&g.id, &format!("exited ({rc})"));
+    shelf_follows(cfg, db, g, &local, began);
+    if unfinished && !crate::recomps::unfinished(cfg, g) {
+        db.log(&g.id, "it's set up on this PC now: its page can put the finished game on the shelf");
+        crate::notify(&format!("{} is set up", g.name), "Its page in Steam-Fan can put the finished game on the shelf, so it never has to be set up again.");
+    }
 
     if restore_after {
         // first start on this PC: put the shelf saves into the new prefix instead of backing up empty ones
@@ -208,11 +284,90 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         }
     } else if let Err(e) = saves::backup(cfg, g) {
         db.log(&g.id, &format!("saves not backed up: {e:#}"));
-        crate::notify(&format!("{}: saves not backed up", g.name), "The shelf isn't reachable. They are copied next time you play while it's on.");
+        crate::notify(&format!("{}: saves not backed up", g.name), "The shelf isn't reachable. Steam-Fan sends them when it's back.");
     } else {
         db.log(&g.id, "saves backed up");
+        if let Some(p) = playing {
+            p.sent();
+        }
     }
     Ok(rc)
+}
+
+/// Linux: a recomp started by Steam opens an X11 window instead of a Wayland one. Steam gives the
+/// controller to the game whose window is in front, and it only sees X11 windows: with a Wayland
+/// one it switches the controller to its desktop layout seconds after the start, and the game only
+/// hears the keyboard. SDL 3 picks Wayland by itself, so it's told (Wayland stays the way out where
+/// there's no X11). What the player or the recomp itself sets wins.
+fn seen_by_steam(kind: Kind, platform: crate::shelf::Platform, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<(&'static str, &'static str)> {
+    let set = |k: &str| var(k).is_some_and(|v| !v.is_empty());
+    let wanted = crate::platform::LINUX && kind == Kind::Recomp && platform == crate::shelf::Platform::Linux;
+    (wanted && set("SteamGameId") && set("DISPLAY") && !set("SDL_VIDEO_DRIVER") && !set("SDL_VIDEODRIVER")).then_some(("SDL_VIDEO_DRIVER", "x11,wayland"))
+}
+
+/// This program is ended when Steam-Fan is (its window before a game starts).
+pub fn ends_with_us(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, only prctl is called: a plain system call
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+/// No crash file (core dump) of this program. Recomps end the moment their window is closed, while
+/// their game still draws, and some crash doing so. Linux then writes all their memory to the disk,
+/// over 10 GB: the window hung there for half a minute. The system's log still says it crashed.
+fn no_crash_file(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, only getrlimit and setrlimit are called: plain system calls
+        unsafe {
+            command.pre_exec(|| {
+                let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_CORE, &mut l) == 0 {
+                    l.rlim_cur = 0;
+                    libc::setrlimit(libc::RLIMIT_CORE, &l);
+                }
+                // (it starts without this too)
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// A game that updates itself may have done so while it ran (its updater writes into
+/// `updater/`): the shelf gets the same update, which the server downloads from the game's update
+/// server itself (nothing goes over this PC's network). It only does when there's a newer version.
+fn shelf_follows(cfg: &Config, db: &Db, g: &Game, local: &Path, began: std::time::SystemTime) {
+    if crate::game_updater::here(local).is_none() {
+        return;
+    }
+    let touched = std::fs::read_dir(local.join("updater"))
+        .map(|rd| rd.flatten().any(|e| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= began)))
+        .unwrap_or(false);
+    if !touched {
+        return;
+    }
+    if cfg.server_mode() {
+        match crate::remote::game_update_auto(cfg, g) {
+            Ok(msg) if !msg.is_empty() => db.log(&g.id, &msg),
+            Ok(_) => {}
+            Err(e) => db.log(&g.id, &format!("the shelf wasn't asked to update too: {e:#}")),
+        }
+    } else {
+        db.log(&g.id, "the game may have updated itself: press Update on its page so the shelf gets it too");
+    }
 }
 
 /// The emulator Steam-Fan keeps for a system, if the settings pick one.
@@ -301,6 +456,7 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     if let Some(why) = rom_unstartable(cfg, g) {
         bail!("{why}");
     }
+    crate::unsent::send_first(cfg, db, g);
     // an emulator Steam-Fan keeps: from the shelf, set up, its saves and settings synced
     let kept = match rom_emulator(cfg, g) {
         Some(d) => {
@@ -333,22 +489,58 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     }
     db.log(&g.id, "started");
     let local = g.local_path(cfg);
-    let status = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .current_dir(if local.is_dir() { &local } else { local.parent().unwrap_or(&local) })
-        .status()
-        .with_context(|| format!("cannot start {}. Is it installed? (settings: emulator for {})", cmd[0], g.system))?;
-    let rc = status.code().unwrap_or(1);
+    let playing = crate::unsent::begin(g, kept.as_ref().map(|(d, ready)| (*d, ready)));
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).current_dir(if local.is_dir() { &local } else { local.parent().unwrap_or(&local) });
+    if let Some((_, ready)) = &kept {
+        crate::emulators::own_home(&mut command, ready);
+    }
+    // an emulator only uses the updates and DLC it knows of
+    if let Some((d, ready)) = &kept {
+        for did in crate::extras::use_them(cfg, g, d, ready) {
+            db.log(&g.id, &did);
+        }
+    }
+    let mut learn = crate::switch_updates::Learner::new(&g.id);
+    let (status, hung) = match crate::stuck::status(command, move |line| learn.line(line)) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(p) = playing {
+                p.sent();
+            }
+            return Err(e).with_context(|| format!("cannot start {}. Is it installed? (settings: emulator for {})", cmd[0], g.system));
+        }
+    };
+    // stopped by the player, then ended by Steam-Fan: that isn't a crash
+    let rc = if hung { 0 } else { status.code().unwrap_or(1) };
+    if hung {
+        db.log(&g.id, "Ryujinx got stuck after the game was stopped, so Steam-Fan closed it");
+    }
     db.log(&g.id, &format!("exited ({rc})"));
+    let mut sent = true;
     if let Some((d, ready)) = &kept {
         match crate::emulators::push_data(cfg, d, ready) {
             Ok(n) => db.log(&g.id, &format!("{n} {} files (saves, states, settings) backed up", d.name)),
-            Err(e) => db.log(&g.id, &format!("{} data not backed up: {e:#}", d.name)),
+            Err(e) => {
+                sent = false;
+                db.log(&g.id, &format!("{} data not backed up: {e:#}", d.name));
+            }
         }
     }
     match saves::backup(cfg, g) {
         Ok(()) => db.log(&g.id, "saves backed up"),
-        Err(e) => db.log(&g.id, &format!("saves not backed up: {e:#}")),
+        Err(e) => {
+            sent = false;
+            db.log(&g.id, &format!("saves not backed up: {e:#}"));
+        }
+    }
+    // otherwise the note stays, and the app sends them later
+    if let Some(p) = playing.filter(|_| sent) {
+        p.sent();
+    }
+    if hung {
+        let how = if sent { "Your saves are backed up." } else { "Your saves are on this PC; Steam-Fan sends them to the shelf when it can." };
+        crate::notify("Ryujinx was stuck, so Steam-Fan closed it", how);
     }
     Ok(rc)
 }
@@ -357,6 +549,56 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::shelf::{Kind, Platform};
+
+    /// An update gave the program another name, and Steam still starts the old one.
+    #[test]
+    fn a_program_with_a_new_name_is_started() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = Config { recomp_local: t.path().to_string_lossy().into(), ..Default::default() };
+        let mut g = crate::shelf::Game {
+            id: "recomp:Mario/Wonder".into(), kind: Kind::Recomp, rel: "Mario/Wonder".into(), system: String::new(), name: "Wonder".into(), version: String::new(),
+            group: "Mario".into(), program: "Wonder-v1.3.0.AppImage".into(), platform: crate::shelf::Platform::Linux, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+        };
+        let here = g.local_path(&cfg);
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join(&g.program), "").unwrap();
+        let s = |n: &str| here.join(n).to_string_lossy().into_owned();
+        let cmd = |n: &str| vec!["reaper".to_string(), "--".into(), s(n), "--play".into(), s("song.txt")];
+        assert_eq!(retarget(&cfg, &g, &cmd("Wonder-v1.2.0.AppImage")), cmd("Wonder-v1.3.0.AppImage"));
+        assert_eq!(retarget(&cfg, &g, &cmd(&g.program)), cmd(&g.program));
+        // the old one is still there: that's what Steam means
+        std::fs::write(here.join("Wonder-v1.2.0.AppImage"), "").unwrap();
+        assert_eq!(retarget(&cfg, &g, &cmd("Wonder-v1.2.0.AppImage")), cmd("Wonder-v1.2.0.AppImage"));
+        g.program = String::new();
+        assert_eq!(retarget(&cfg, &g, &cmd("gone.AppImage")), cmd("gone.AppImage"));
+    }
+
+    /// A recomp that crashes while it closes is gone at once: no crash file is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_recomp_leaves_no_crash_file() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "ulimit -S -c"]);
+        no_crash_file(&mut c);
+        assert_eq!(String::from_utf8(c.output().unwrap().stdout).unwrap().trim(), "0");
+    }
+
+    /// Steam only hands the controller to a window it can see: recomps get an X11 one from it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recomp_started_by_steam_opens_a_window_steam_sees() {
+        let with = |set: &[(&str, &str)], kind| {
+            let set: Vec<(String, String)> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            seen_by_steam(kind, Platform::Linux, |k| set.iter().find(|(n, _)| n == k).map(|(_, v)| v.into()))
+        };
+        let steam = [("SteamGameId", "1"), ("DISPLAY", ":1")];
+        assert_eq!(with(&steam, Kind::Recomp), Some(("SDL_VIDEO_DRIVER", "x11,wayland")));
+        assert_eq!(with(&steam, Kind::Fan), None);
+        assert_eq!(with(&steam[1..], Kind::Recomp), None, "not started by Steam");
+        assert_eq!(with(&steam[..1], Kind::Recomp), None, "no X11 here");
+        assert_eq!(with(&[steam[0], steam[1], ("SDL_VIDEO_DRIVER", "wayland")], Kind::Recomp), None, "set by hand");
+        assert_eq!(with(&[steam[0], steam[1], ("SDL_VIDEODRIVER", "wayland")], Kind::Recomp), None, "set by hand, the old name");
+    }
 
     /// A game still packed says what to unpack instead of being copied to the PC for nothing.
     #[test]

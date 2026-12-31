@@ -5,7 +5,7 @@
   import Emulators from "./Emulators.svelte";
   import Trash from "./Trash.svelte";
 
-  let { onsaved } = $props();
+  let { games = [], onsaved } = $props();
   let s = $state(null);
   let c = $state(null);
   let keys = $state({ STEAMGRIDDB_API_KEY: "", STEAM_API_KEY: "", STEAM_ID: "" });
@@ -242,6 +242,7 @@
         <div class="grid2">
           <label class="field"><span>Fan games go to</span><input class="input" bind:value={c.fan_local} /></label>
           <label class="field"><span>Non-Steam games go to</span><input class="input" bind:value={c.nonsteam_local} /></label>
+          <label class="field"><span>Recomps go to</span><input class="input" bind:value={c.recomp_local} /></label>
           <label class="field"><span>Emulator games go to</span><input class="input" bind:value={c.rom_local} /></label>
           <label class="field"><span>Steam folder</span><input class="input" bind:value={c.steam_root} /></label>
           <label class="field"><span>Proton for Windows games (Linux)</span><input class="input" bind:value={c.proton} placeholder="empty: Steam's default" /></label>
@@ -252,7 +253,7 @@
         <p class="faint small">Game windows that stay hidden, freeze until you click elsewhere, or don't take the keyboard (Plasma or GNOME on Wayland, especially with NVIDIA): try <span class="mono">PROTON_ENABLE_WAYLAND=1</span> first (Proton 10 or newer), else gamescope.</p>
       </section>
 
-      <Emulators bind:c onerror={(e) => (error = e)} />
+      <Emulators bind:c {games} onerror={(e) => (error = e)} />
     </div>
     <footer>
       {#if error}<span class="error">{error}</span>{/if}

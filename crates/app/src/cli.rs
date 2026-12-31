@@ -125,13 +125,14 @@ pub fn list(only_installed: bool) -> i32 {
     }
 }
 
-fn bar(p: &transfer::Progress) {
-    eprint!(
-        "\r  {:>3.0}%  {} of {}   ",
-        p.fraction() * 100.0,
-        transfer::human(p.done_bytes),
-        transfer::human(p.total_bytes)
-    );
+fn bar() -> impl FnMut(&transfer::Progress) {
+    let mut speed = transfer::Speed::default();
+    move |p| {
+        let pace = transfer::pace(p, speed.follow(p));
+        let line = format!("{:>3.0}%  {} of {}  {pace}", p.fraction() * 100.0, transfer::human(p.done_bytes), transfer::human(p.total_bytes));
+        // (as wide as the longest: what was there before is gone)
+        eprint!("\r  {line:<76}");
+    }
 }
 
 pub fn install(what: &str) -> i32 {
@@ -146,7 +147,7 @@ pub fn install(what: &str) -> i32 {
     }
     let g = &games[0];
     eprintln!("Copying {} from the shelf", g.version_name());
-    match library::install(&cfg, &db, g, &transfer::Cancel::default(), &mut bar) {
+    match library::install(&cfg, &db, g, &transfer::Cancel::default(), &mut bar()) {
         Ok(()) => {
             eprintln!("\nDone: {} is on this PC.", g.name);
             0
@@ -184,7 +185,7 @@ pub fn archive_list() -> i32 {
 pub fn archive_restore(appid: u32) -> i32 {
     let Ok((cfg, _db)) = setup() else { return 2 };
     eprintln!("Installing {appid} from the shelf into Steam");
-    match archive::restore(&cfg, appid, None, &transfer::Cancel::default(), &mut bar) {
+    match archive::restore(&cfg, appid, None, &transfer::Cancel::default(), &mut bar()) {
         Ok(()) => {
             eprintln!("\nDone. Start Steam: the game shows as installed.");
             0
@@ -196,7 +197,7 @@ pub fn archive_restore(appid: u32) -> i32 {
 pub fn archive_upload(appid: u32) -> i32 {
     let Ok((cfg, _db)) = setup() else { return 2 };
     eprintln!("Copying {appid} from this PC to the shelf");
-    match archive::upload(&cfg, appid, &transfer::Cancel::default(), &mut bar) {
+    match archive::upload(&cfg, appid, &transfer::Cancel::default(), &mut bar()) {
         Ok(()) => {
             eprintln!("\nDone.");
             0
@@ -225,14 +226,31 @@ pub fn add(source: &str, kind: &str, group: &str, name: Option<&str>, version: &
         k => match Kind::from_prefix(k) {
             Some(k) => k,
             None => {
-                eprintln!("steam-fan: --kind must be fan, nonsteam or rom");
+                eprintln!("steam-fan: --kind must be fan, nonsteam, recomp or rom");
                 return 2;
             }
         },
     };
     let name = name.map(str::to_string).unwrap_or(info.name.clone());
     eprintln!("Adding {name} as {} in {group}", kind.label());
-    let res = import::place(&cfg, &src, kind, group, &name, version, &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar);
+    if cfg.server_mode() {
+        // the server puts it on its shelf (unpacked here first, on the home network)
+        let mut last = String::new();
+        let res = steam_fan_core::remote::import(&cfg, &mut db, &src, kind, group, &name, version, &transfer::Cancel::default(), &mut |s| {
+            if s != last {
+                eprintln!("\n  {s} ...");
+                last = s.to_string();
+            }
+        }, &mut bar());
+        return match res {
+            Ok(msg) => {
+                eprintln!("\n{msg}. Run `steam-fan sync` (Steam closed) to put it in Steam.");
+                0
+            }
+            Err(e) => fail(e),
+        };
+    }
+    let res = import::place(&cfg, &src, kind, group, &name, version, &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar());
     match res {
         Ok((dst, sums)) => {
             eprintln!("\nOn the shelf at {}", dst.display());
@@ -250,17 +268,115 @@ pub fn add(source: &str, kind: &str, group: &str, name: Option<&str>, version: &
 }
 
 pub fn art(again: bool) -> i32 {
-    let Ok((cfg, db)) = setup() else { return 2 };
-    let games = match db.games() {
-        Ok(g) => g,
+    let Ok((cfg, mut db)) = setup() else { return 2 };
+    let rep = match library::update_art(&cfg, &mut db, again, |s| eprintln!("  {s}")) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
-    let rep = library::refresh_art(&cfg, &db, &games, true, again, |s| eprintln!("  {s}"));
     for e in &rep.errors {
         eprintln!("  ! {e}");
     }
     println!("{} copied from the shelf, {} found on SteamGridDB, {} with nothing there", rep.copied, rep.fetched, rep.not_found);
+    println!("{} new pictures put into Steam{}", rep.in_steam, if rep.in_steam > 0 { " (it shows them when it starts next)" } else { "" });
     0
+}
+
+/// The whole game a name or id points at (a version: the game it's a version of).
+fn find_title(db: &Db, what: &str) -> anyhow::Result<library::Title> {
+    // a game kept in versions, by its own id (its versions' ids all start with it)
+    let mut all = library::titles(db.games()?);
+    if let Some(i) = all.iter().position(|t| t.id().eq_ignore_ascii_case(what.trim())) {
+        return Ok(all.swap_remove(i));
+    }
+    let g = find(db, what)?;
+    let id = g.title_id();
+    library::titles(db.games()?).into_iter().find(|t| t.id() == id).ok_or_else(|| anyhow::anyhow!("{} isn't in the library", g.name))
+}
+
+/// The server's library as it is now (the last read may be old).
+fn fresh(cfg: &Config, db: &mut Db) -> anyhow::Result<()> {
+    if cfg.server_mode() {
+        steam_fan_core::remote::refresh(cfg, db)?;
+    }
+    Ok(())
+}
+
+pub fn join(host: &str, guest: &str, name: Option<&str>, first: Option<&str>, label: Option<&str>) -> i32 {
+    let Ok((cfg, mut db)) = setup() else { return 2 };
+    if let Err(e) = fresh(&cfg, &mut db) {
+        return fail(e);
+    }
+    let (h, g) = match (find_title(&db, host), find_title(&db, guest)) {
+        (Ok(h), Ok(g)) => (h, g),
+        (Err(e), _) | (_, Err(e)) => return fail(e),
+    };
+    let name = name.map(str::to_string).unwrap_or_else(|| h.game.title_rel().rsplit('/').next().unwrap_or(&h.game.name).to_string());
+    // what the guest's name has more than the host's: "Sonic Mugen V2" joining "Sonic Mugen" is "V2"
+    let rest = g.game.name.get(h.game.name.len()..).filter(|_| g.game.name.to_lowercase().starts_with(&h.game.name.to_lowercase()));
+    let label = label.map(str::to_string).unwrap_or_else(|| {
+        rest.map(|r| r.trim_start_matches(|c: char| c.is_whitespace() || "-_:.".contains(c)).trim().to_string()).filter(|r| !r.is_empty()).unwrap_or_else(|| g.game.name.clone())
+    });
+    eprintln!("{} joins {} as {}", g.game.name, name, if g.versions.is_empty() { format!("version {label}") } else { format!("its {} versions", g.versions.len()) });
+    match library::make_versions(&cfg, &mut db, &h, &g, &name, first.unwrap_or("V1"), &label) {
+        Ok(id) => {
+            let t = library::titles(db.games().unwrap_or_default()).into_iter().find(|t| t.id() == id);
+            println!("Done: {id}, versions: {}", t.map(|t| t.versions.iter().map(|v| v.version.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default());
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn rename(what: &str, title: Option<&str>, folder: Option<&str>, versions: &[String]) -> i32 {
+    let Ok((cfg, mut db)) = setup() else { return 2 };
+    if let Err(e) = fresh(&cfg, &mut db) {
+        return fail(e);
+    }
+    let t = match find_title(&db, what) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let folder = folder.map(str::to_string).unwrap_or_else(|| t.game.title_rel().rsplit('/').next().unwrap_or(&t.game.name).to_string());
+    // no title given: the one it has of its own stays, else it's shown with the folder's name
+    let own = steam_fan_core::artwork::info(&t.game).title;
+    let title = title.map(str::to_string).unwrap_or_else(|| {
+        if own.trim().is_empty() { std::path::Path::new(&folder).file_stem().map_or(folder.clone(), |s| s.to_string_lossy().into_owned()) } else { own }
+    });
+    let mut pairs = vec![];
+    for v in versions {
+        let Some((old, new)) = v.split_once('=') else { return fail(anyhow::anyhow!("--version wants OLD=NEW, not {v}")) };
+        match t.versions.iter().find(|x| x.version == old.trim() || x.version_label() == old.trim()) {
+            Some(x) => pairs.push((x.id.clone(), new.trim().to_string())),
+            None => return fail(anyhow::anyhow!("{} has no version {old}; it has {}", t.game.name, t.versions.iter().map(|x| x.version.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    }
+    match library::rename(&cfg, &mut db, &t, &title, &folder, &pairs) {
+        Ok(id) => {
+            let now = library::titles(db.games().unwrap_or_default()).into_iter().find(|x| x.id() == id);
+            let vs = now.as_ref().map(|t| t.versions.iter().map(|v| v.version.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            println!("Done: {id}, shown as \"{}\"{}", now.as_ref().map(|t| library::title_of(&t.game)).unwrap_or(title), if vs.is_empty() { String::new() } else { format!(", versions: {vs}") });
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn separate(what: &str, separate: bool) -> i32 {
+    let Ok((cfg, mut db)) = setup() else { return 2 };
+    if let Err(e) = fresh(&cfg, &mut db) {
+        return fail(e);
+    }
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    match library::set_separate(&cfg, &mut db, &g, separate) {
+        Ok(()) => {
+            println!("Done: {}", if separate { "each one is a game of its own now" } else { "they're versions of one game now" });
+            0
+        }
+        Err(e) => fail(e),
+    }
 }
 
 pub fn verify(what: &str) -> i32 {
@@ -269,7 +385,7 @@ pub fn verify(what: &str) -> i32 {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
-    match steam_fan_core::integrity::verify(&cfg, &g, &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar) {
+    match steam_fan_core::integrity::verify(&cfg, &g, &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar()) {
         Ok(rep) => {
             eprintln!();
             println!("{}", rep.summary());
@@ -285,13 +401,236 @@ pub fn verify(what: &str) -> i32 {
     }
 }
 
+pub fn game_update(what: &str, check: bool, undo: bool) -> i32 {
+    use steam_fan_core::{game_updater, remote};
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    let server = cfg.server_mode();
+    let cancel = transfer::Cancel::default();
+    let r = if check {
+        let n = if server { remote::game_update_check(&cfg, &g) } else { game_updater::check(&g.shelf_path(&cfg), true) };
+        n.map(|n| if n.newer() && !n.notes.trim().is_empty() { format!("{}\n\n{}", n.text(), n.notes.trim()) } else { n.text() })
+    } else if undo {
+        if server { remote::game_update_undo(&cfg, &g, &cancel, &mut |s| eprintln!("  {s} ..."), &mut bar()) } else { game_updater::undo(&cfg, &g) }
+    } else if server {
+        remote::game_update(&cfg, &g, &cancel, &mut |s| eprintln!("  {s} ..."), &mut bar())
+    } else {
+        game_updater::update(&cfg, &g, false, &cancel, &mut |s| eprintln!("  {s} ..."), &mut bar())
+    };
+    match r {
+        Ok(msg) => {
+            if !server && !check {
+                db.log(&g.id, &msg);
+            }
+            eprintln!();
+            println!("{msg}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// An emulator game's updates and DLC.
+pub fn extras(what: &str, get: bool) -> i32 {
+    use steam_fan_core::extras;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    if get {
+        let mut say = |s: &str| eprintln!("  {s} ...");
+        let r = extras::missing(&cfg, &g).and_then(|want| {
+            extras::get(&cfg, &db, &g, &want, &transfer::Cancel::default(), &mut say, &mut bar())?;
+            Ok(want.len())
+        });
+        match r {
+            Ok(0) => println!("this PC has them all"),
+            Ok(n) => println!("\n{n} came from the shelf"),
+            Err(e) => return fail(e),
+        }
+    }
+    let kept = steam_fan_core::kept::look(&cfg, &g);
+    let Some(l) = extras::look(&cfg, &g) else {
+        return match kept {
+            Some(k) => kept_list(&g, &k),
+            None => fail(anyhow::anyhow!("Steam games have no extras")),
+        };
+    };
+    println!("{} (id {}): {}", g.full_name(), if l.id.is_empty() { "unknown" } else { &l.id }, if l.rows.is_empty() { "no updates or DLC found".into() } else { format!("{} found", l.rows.len()) });
+    for r in &l.rows {
+        let place = match (r.on_shelf, r.here) {
+            (true, true) => "shelf + this PC",
+            (true, false) => "shelf",
+            _ => "this PC",
+        };
+        let state = if r.state == "broken" { format!("not whole: {} files are missing", r.extra.missing) } else { r.state.to_string() };
+        println!("  {:<18} {:<10} {:>8}  {:<15}  {}  ({state})", if r.extra.what == extras::What::Inside { "in the game's file".to_string() } else { format!("{:?}", r.extra.what) }, r.extra.version, transfer::human(r.extra.size), place, r.extra.name);
+    }
+    if !l.why.is_empty() {
+        println!("  the shelf: {}", l.why);
+    }
+    kept.map_or(0, |k| kept_list(&g, &k))
+}
+
+/// The files kept with a game that it doesn't use.
+fn kept_list(g: &Game, k: &steam_fan_core::kept::State) -> i32 {
+    if !k.why.is_empty() {
+        return fail(anyhow::anyhow!("{}", k.why));
+    }
+    println!("{}: {} kept on the shelf", g.full_name(), match k.items.len() { 0 => "no extras".into(), 1 => "1 extra".to_string(), n => format!("{n} extras") });
+    for i in &k.items {
+        println!("  {:>8}  {}{}", transfer::human(i.size), i.key, if i.folder { format!("  ({} files)", i.files) } else { String::new() });
+    }
+    0
+}
+
+pub fn extra_add(what: &str, source: &str, place: Option<&str>) -> i32 {
+    use steam_fan_core::kept;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let r = find(&db, what).and_then(|g| {
+        let place = kept::Place::parse(place.unwrap_or(""))?;
+        let mut say = |s: &str| eprintln!("  {s} ...");
+        kept::add(&cfg, &db, &g, &std::path::absolute(source)?, place, &transfer::Cancel::default(), &mut say, &mut bar())
+    });
+    match r {
+        Ok(m) => {
+            println!("\n{m}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// The extra called that: `Updates/x.nsp`, or its name alone.
+fn extra(cfg: &Config, g: &Game, want: &str) -> anyhow::Result<String> {
+    let st = steam_fan_core::kept::look(cfg, g).unwrap_or_default();
+    anyhow::ensure!(st.why.is_empty(), "{}", st.why);
+    let hit = st.items.iter().find(|i| i.key == want || i.name.eq_ignore_ascii_case(want));
+    hit.map(|i| i.key.clone()).ok_or_else(|| anyhow::anyhow!("{} has no extra called {want}", g.full_name()))
+}
+
+pub fn extra_get(what: &str, name: &str, to: Option<&str>) -> i32 {
+    use steam_fan_core::kept;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let r = find(&db, what).and_then(|g| {
+        let to = to.map_or_else(|| Ok(kept::downloads()), std::path::absolute)?;
+        kept::get(&cfg, &g, &extra(&cfg, &g, name)?, &to, &transfer::Cancel::default(), &mut bar())
+    });
+    match r {
+        Ok(at) => {
+            println!("\n{}", at.display());
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn extra_remove(what: &str, name: &str) -> i32 {
+    let Ok((cfg, db)) = setup() else { return 2 };
+    match find(&db, what).and_then(|g| steam_fan_core::kept::remove(&cfg, &db, &g, &extra(&cfg, &g, name)?)) {
+        Ok(m) => {
+            println!("{m}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// A recomp: finished here, finished on the shelf; `send`: put it there.
+pub fn recomp(what: &str, send: bool) -> i32 {
+    use steam_fan_core::recomps;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    if send {
+        let mut say = |s: &str| eprintln!("  {s} ...");
+        match recomps::send(&cfg, &db, &g, &transfer::Cancel::default(), &mut say, &mut bar()) {
+            Ok(said) => println!("\n{said}"),
+            Err(e) => return fail(e),
+        }
+    }
+    let Some(l) = recomps::look(&cfg, &g) else { return fail(anyhow::anyhow!("{} isn't a game that has to be set up from a console game", g.name)) };
+    println!("{}", g.full_name());
+    println!("  this PC:   {}", if !l.on_pc { "not here" } else if l.finished { "finished, ready to play" } else { "not set up yet: its setup opens when you start it" });
+    println!("  the shelf: {}", if !l.why.is_empty() { l.why.clone() } else if l.shelf.finished { format!("has the finished game ({} built)", transfer::human(l.shelf.size)) } else { "has only the program".into() });
+    if l.files > 0 {
+        println!("  not on the shelf yet: {} files, {} (--send puts them there)", l.files, transfer::human(l.size));
+    }
+    0
+}
+
+pub fn mods(what: &str, add: Option<&str>, name: Option<&str>, to: Option<&str>, remove: Option<&str>) -> i32 {
+    use steam_fan_core::mods;
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    let mut say = |s: &str| eprintln!("  {s} ...");
+    if let Some(source) = add {
+        // a path from here, not from where the server is
+        let link = source.contains("://");
+        let source = if link { source.to_string() } else { std::path::absolute(source).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| source.into()) };
+        return match mods::add(&cfg, &db, &g, &source, name.unwrap_or(""), to.unwrap_or(""), &transfer::Cancel::default(), &mut say, &mut bar()) {
+            Ok(m) => {
+                eprintln!();
+                println!("{m}");
+                0
+            }
+            Err(e) => fail(e),
+        };
+    }
+    let st = match mods::look(&cfg, &g) {
+        Some(s) => s,
+        None => return fail(anyhow::anyhow!("mods can be added to fan games and non-Steam games")),
+    };
+    if let Some(want) = remove {
+        if !st.why.is_empty() {
+            return fail(anyhow::anyhow!("{}", st.why));
+        }
+        let hits: Vec<_> = st.mods.iter().filter(|m| m.key == want || m.name.eq_ignore_ascii_case(want)).collect();
+        return match hits[..] {
+            [] => fail(anyhow::anyhow!("{} has no mod called {want}", g.full_name())),
+            [one] => match mods::remove(&cfg, &db, &g, &one.key, &mut say) {
+                Ok(m) => {
+                    println!("{m}");
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            _ => fail(anyhow::anyhow!("which one? {}", hits.iter().map(|m| m.key.as_str()).collect::<Vec<_>>().join(", "))),
+        };
+    }
+    println!("{}: {} mod{} in {}", g.full_name(), st.mods.len(), if st.mods.len() == 1 { "" } else { "s" }, st.place.folder);
+    for m in &st.mods {
+        let state = if m.empty {
+            "  EMPTY: get it again"
+        } else if m.unusable {
+            "  the game can't load this"
+        } else {
+            ""
+        };
+        println!("  {:>8}  {}{}{state}", transfer::human(m.size), if m.kind.is_empty() { String::new() } else { format!("{}/", m.kind) }, m.name);
+    }
+    if !st.why.is_empty() {
+        println!("(can't be changed now: {})", st.why);
+    }
+    0
+}
+
 pub fn redownload(what: &str, version: Option<&str>, file: Option<&str>) -> i32 {
     let Ok((cfg, mut db)) = setup() else { return 2 };
     let g = match find(&db, what) {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
-    match library::redownload(&cfg, &mut db, &g, version, file.map(std::path::Path::new), &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar) {
+    match library::redownload(&cfg, &mut db, &g, version, file.map(std::path::Path::new), &transfer::Cancel::default(), &mut |s| eprintln!("  {s} ..."), &mut bar()) {
         Ok(dst) => {
             eprintln!("\nOn the shelf at {}", dst.display());
             0

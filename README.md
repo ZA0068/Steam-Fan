@@ -46,7 +46,7 @@ flowchart TB
     subgraph NAS["🗄️ NAS: the shelf (Synology)"]
         direction TB
         CMD["SteamCMD container<br/>daily archive job"]
-        FILES["steam-games share<br/>steam/ · fangames/ · nonsteam/ · roms/<br/>saves/ · artwork/"]
+        FILES["steam-games share<br/>steam/ · fangames/ · nonsteam/ · recomps/ · roms/<br/>saves/ · extras/ · artwork/"]
         CMD --> FILES
     end
 
@@ -127,8 +127,9 @@ flowchart TB
     B --> C{"What is it?"}
     C -->|"Fan game"| D["fangames/&lt;group&gt;/&lt;name&gt;[/&lt;version&gt;]"]
     C -->|"Non-Steam game"| E["nonsteam/&lt;group&gt;/&lt;name&gt;"]
+    C -->|"Recomp"| R["recomps/&lt;group&gt;/&lt;name&gt;"]
     C -->|"Emulator game"| F["roms/&lt;system&gt;/GAMES/&lt;name&gt;"]
-    D & E & F --> G["Unpacked onto the shelf<br/>+ checksums recorded"]
+    D & E & R & F --> G["Unpacked onto the shelf<br/>+ checksums recorded"]
     G --> H["Artwork found<br/>(SteamGridDB or its web page)"]
     H --> I["Added to Steam's library<br/>(right away if Steam is closed,<br/>else with the next Update)"]
 ```
@@ -216,16 +217,19 @@ Open **Steam-Fan** from the app menu.
 - **Library:** a cover grid of everything on the shelf, grouped by kind or by group (Sonic, Kirby, wii, ...). Search at the top; the slider at the bottom changes the cover size. "on PC" marks games copied to this PC.
 - **Getting around, like Steam:** the ‹ › arrows at the top go back and forward through where you've been (sections, games, their tabs); so do the mouse's side buttons and Alt+←/→. Next to them, the path ("Fan games › Sonic Boll (Series) › Boll Deluxe") can be clicked. A game's tags lead to their section: its kind, its group, Windows/Linux, on this PC or only on the shelf. Section titles in a list open just that group.
 - **A game's page:** a big banner with the logo, then (click the cover or logo to change it, the title to rename it):
-  - **Play** (through Steam), **Copy to this PC** / **Remove from PC** (saves go to the shelf first).
+  - **Play** (through Steam; a game Steam doesn't have yet is added first, after a question: Steam closes, opens again with the game and starts it), **Copy to this PC** / **Remove from PC** (saves go to the shelf first).
   - For Steam games: **Install from shelf** when Steam is down, **Copy to shelf** when this PC has the newer version.
   - **About**: a description, who made it, when, the game's page (SFGHQ, itch.io...), its download link (MEGA, Google Drive, direct) and other links. Press **Edit** to write it.
   - **Files**: **Verify** works like Steam's "Verify integrity": it checks the copy on this PC against the game's fingerprints (SHA-256) and downloads damaged or missing files again from the shelf, keeping settings and saves the game changed. It never changes the shelf. A game not on this PC gets its shelf copy checked instead, patched from its download link. Games added in the app get fingerprints right away; for others the first Verify records them. **Check for update** asks the download link whether it serves a different file now. **Re-download** gets the game again from its link, either replacing a damaged shelf copy or adding the download as a new version. Download links can be direct (forum attachments like SFGHQ's, GitHub, itch.io files), **Game Jolt game pages** (the newest Windows build is picked), **GameBanana pages** like `https://gamebanana.com/mods/548177` (the newest uploaded file; a new upload counts as an update), **GitHub projects** like `https://github.com/STJr/SRB2` (the latest release's Windows game file, e.g. `SRB2-v2215-Full.zip`; a new release counts as an update), Google Drive, Dropbox or MEGA (`sudo pacman -S megatools`). A link that only works in a browser: download it there and use Re-download > Use a file I downloaded. `steam-fan link <url>` shows what a link leads to without downloading it.
+  - **Mods** (fan and non-Steam games): **Add mod…** takes a file, a zip/7z/rar, a folder or a link (GameBanana, GitHub, a direct link), unpacks it and keeps it with the game on the shelf, in the folder the game loads mods from: `addons` for Sonic Robo Blast 2, the game's own `mods` folder for others (with `character`, `level`… when it sorts them: Steam-Fan asks when the mod doesn't say). A game without one gets a `Mods` folder beside its program, for you or a mod manager. The game's own files never change, with one exception: **Sonic World**. Release 7 to 10 and Ultimate only load characters and stages that their own lists (`Characters.xml`, `Stages.xml`) name, so Steam-Fan adds a line for each and takes it out again with the mod (Release 7 takes 6 characters, Release 8 to 10 26, Ultimate 165; examples make room). DX finds its mods by itself. Voice packs need a line you add by hand; Steam-Fan says which. A game kept in versions has mods per version, and **Also add it to** puts one mod in several. Empty, cut-off and web-page "downloads" are refused with the reason. The list also shows mods put there by hand, and marks empty files and ones the game can't load. Each PC gets added mods, and loses removed ones, the next time it plays; a removed mod waits in the shelf's trash for 30 days. Mods stay when the game is downloaded again, moved or renamed.
+  - **Extras**: files kept with a game that it doesn't use as it is now: an update newer than a recomp takes, DLC, patches, the console game it was built from, a manual. **Add extras…** copies files or folders to the shelf and sorts them into Game files, Updates, DLC, Patches and Other (by a Switch file's id, else by its name; the list beside each one changes it). They're on the shelf only and never come to a PC with the game, and updating the game doesn't touch them: **Download** puts one in this PC's Downloads. They go along when the game is moved, renamed or joined with another as a version, and stay when it's taken off the shelf. **Remove** moves one to the shelf's trash (30 days).
+  - **Updates and DLC** (Wii U and Switch games): what the shelf has for this game, and which of it the emulator uses. They come to each PC with the game, or before the next Play ([more](docs/EMULATORS.md#updates-and-dlc)).
   - **Screenshots**: add as many as you like (button, drop pictures onto the page, or **From a web page**: paste the SFGHQ page and pick its pictures); click one to see it large, arrow keys to flip through.
-  - **Move / Rename**: move it to another group (or between fan and non-Steam games), or rename it. Saves, artwork, screenshots, history and the copy on this PC go with it, and Steam keeps the same entry with its play time.
+  - **Move / Rename**: move it to another group (or between fan games, non-Steam games and recomps), or rename it. Saves, artwork, screenshots, history and the copy on this PC go with it, and Steam keeps the same entry with its play time.
   - **Remove from shelf**: takes the game (or just the version shown) off the shelf, out of the library, this PC and Steam. It waits in the shelf's trash (`.steam-fan-trash/` on the shelf) for 30 days; **Settings > Trash** puts it back with its pictures, or deletes it for good sooner to free the space. Its saves stay on the shelf, so a game added again later has its progress.
   - **Artwork** tab: cover, banner, logo, icon. For each, **Change** lets you pick from a web page (the game's SFGHQ page), from SteamGridDB, upload a file, drop a picture onto the window, or paste a link. Automatic artwork only uses SteamGridDB results whose name really matches, so a fan game without an entry there gets no picture rather than a wrong one.
 - **Add game:** drop a download (zip, 7z, rar), a folder or a ROM onto the window, or press **Add game**. Pick **Fan game / Non-Steam game / Emulator game**, the group or system, and the name. It's unpacked straight onto the shelf, gets artwork, and goes into Steam if Steam is closed.
-- **Read shelf** looks for new or changed games, then fills in missing artwork. **Artwork** does only the artwork. **Update Steam library** adds, updates and removes Steam entries. When Steam is running, the button becomes **Restart Steam & update**: it quits Steam, updates the library and starts Steam again (Steam rewrites its library when it quits, so it can't stay open).
+- **Read shelf** looks for new or changed games, then fills in missing artwork. **Artwork** does only the artwork: new pictures come to this PC and go straight into Steam, which shows them when it starts next (it can stay open). **Update Steam library** adds, updates and removes Steam entries. When Steam is running, the button becomes **Restart Steam & update**: it quits Steam, updates the library and starts Steam again (Steam rewrites its library when it quits, so it can't stay open).
 - **Settings:** where the shelf is (the NAS, or any folder on this PC), API keys, where games go on this PC, Proton, emulators.
 
 ### Appearance
@@ -256,7 +260,9 @@ If a look goes wrong, there are four ways back:
 
 ### Artwork
 
-Pictures you pick or upload are saved **on the shelf** in `artwork/<game>/` (with `info.toml` for the About text and `screenshots/`), so every PC gets them and they survive with the games. Pictures you put inside a game's own folder also count: `cover.*`, `folder.*`, `boxart.*`, `hero.*`, `logo.*`, `icon.*`. Missing covers are fetched from SteamGridDB automatically, once per game.
+Pictures you pick or upload are saved **on the shelf** in `artwork/<game>/` (with `info.toml` for the About text and `screenshots/`), so every PC gets them and they survive with the games. Pictures you put inside a game's own folder also count: `cover.*`, `folder.*`, `boxart.*`, `hero.*`, `logo.*`, `icon.*`. Missing covers are fetched from SteamGridDB automatically, once per game, with the SteamGridDB key in this PC's **Settings** (with a server: the server's own key if it has one, else this PC's).
+
+**Steam's own games** show Steam's pictures: the cover, banner and logo Steam keeps on this PC, so they're there without internet too. Their About text (what the game is, who made it, when it came out) comes from the game's public store page; it's asked once per game, slowly in the background or when you open the game, and kept on this PC with a sharper cover. **Edit** and the **Artwork** tab work for these games as well: what you set yourself wins, and goes to the shelf. **Use Steam's own** takes a picture back out, also from Steam. A game Steam doesn't sell any more may have neither.
 
 A copy of each picture is kept on this PC, and the pictures are also copied into **Steam's own artwork folder**. Steam's library then shows the same covers, banners, logos and icons. Steam reads new artwork when it starts.
 
@@ -276,11 +282,15 @@ Set them in **Settings** or edit the file. An environment variable with the same
 
 ```text
 steam-fan                    open the library window
-steam-fan add <zip|folder|rom> --group "Sonic The Hedgehog" [--kind fan|nonsteam|rom] [--name ...]
+steam-fan add <zip|folder|rom> --group "Sonic The Hedgehog" [--kind fan|nonsteam|recomp|rom] [--name ...]
 steam-fan art [--again]      artwork: copy from the shelf, fetch missing ones, update Steam's
 steam-fan verify "Sonic Robo Blast 2"          repair the PC copy from the shelf (like Steam's Verify integrity)
 steam-fan redownload "Sonic Robo Blast 2" [--version "v2.2.14"]   get it again from its download link
 steam-fan redownload "Sonic Quantum Collision" --file ~/Downloads/sqc.zip   same, from a file you downloaded
+steam-fan mods "Sonic Robo Blast 2"             its mods; --add <file or link> [--name ...] [--to character], --remove <mod>
+steam-fan extras "Age of Calamity"             its extras; --add <file or folder> [--as updates], --download <name> [--to folder], --remove <name>
+steam-fan recomp "Super Mario 3D World" [--send]  a recomp: finished here, on the shelf? --send puts the finished game there
+steam-fan extras "Breath of the Wild" [--get]    an emulator game's updates and DLC, and which are used
 steam-fan link "https://gamejolt.com/games/ChaosShards/415280"          what a download link leads to (file, size, version)
 steam-fan link "https://github.com/STJr/SRB2"                           the latest GitHub release and the file it would download
 steam-fan sync [--dry-run] [--only "Mario 63"] [--rescan]
@@ -297,11 +307,13 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 ```text
 <shelf>/fangames/<group>/<game>/              Sonic The Hedgehog/Sonic Mania Plus, ...
 <shelf>/fangames/<group>/<game>/<version>/    Sonic World/Sonic World Release 10, ...: one game, several versions
-<shelf>/fangames/<group>/<collection>/<game>/ Sonic - Infinity Engine/...: different games (marked)
+<shelf>/fangames/<group>/<collection>/<game>/ Sonic - Infinity Engine/..., Classic/...: a folder of games (marked)
 <shelf>/nonsteam/<group>/<game>/              Demos/..., same rules as fangames
+<shelf>/recomps/<group>/<game>/               console games made into PC programs; data/ holds the finished game
 <shelf>/roms/<system>/<GAMES>/<game>/         wii, WIIU, Switch: one folder or file per game
 <shelf>/steam/<appid>/                        the Steam archive (SteamCMD on the NAS fills it)
 <shelf>/saves/                                save backups, never deleted by Steam-Fan
+<shelf>/extras/                               files kept with a game that it doesn't use (Extras on its page)
 <shelf>/artwork/                              pictures picked or uploaded in the app
 ```
 
@@ -322,14 +334,30 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 - **＋ Add version** on a game's page adds a version (Sonic Boll 0.0.1, then 3.2.1…) from a zip, a folder or its own download link. A game that isn't kept in versions yet becomes one: you name the version you already have, and both end up under one entry.
 
 **Two kinds of groups.**
-- **Folders (physical):** a game's group is the folder it's in (`fangames/Sonic The Hedgehog/...`). **Move / Rename** really moves the folder on the shelf.
+- **Folders (physical):** a game's group is the folder it's in (`fangames/Sonic The Hedgehog/...`), and a folder can hold folders of its own (`Sonic The Hedgehog/Classic`), two levels in all. They're listed under **Fan games** and **Non-Steam games** in the sidebar, with how many games each holds; click one to see its games.
+  - **Drag a game's cover onto a folder** to put it there. Its folder really moves on the shelf, like **Move / Rename**: its saves, pictures, its copy on this PC and its Steam entry go along. **Undo** puts it back.
+  - **Drop a download from your file manager onto a folder** to add it there.
+  - **Right-click a folder** for *Add a game here*, *New folder inside*, *Rename* (its games go along) and *Delete* (only when no game is left in it). **＋ New folder** under the list makes one; right-click *Fan games* for one too.
+  - A folder made in the app holds a small marker file (`.steam-fan-collection`), so it stays when its last game moves out, and one game in it isn't taken for the folder itself.
 - **Collections (soft):** names you give games, like *Favourites*, *SAGE 2025* or *Multiplayer*. Nothing moves, and a game can be in several. Add one with **＋ Collection** under a game's name; see them all under **Collections** in the sidebar. They're kept with the game's info on the shelf, so every PC and the server see them.
 
 **Folders of different games.** A folder of *different* games (`Sonic - Infinity Engine/`, `Sonic Adventure/` with Blast, Remix, SX...) is marked as a collection: each game is its own entry, and the folder is shown as their group. Switch between the two on a game's page ("Different games?" / "Versions of one game?"). That writes a small marker file into the folder: `.steam-fan-collection`, or `.steam-fan-versions` for a folder with just one version so far.
 
 **Names.** Windows file sharing can't pass on `:` in a name: such a folder shows up on the PC as an empty folder plus a garbled copy (`S6G8TJ~9`). Steam-Fan never makes such names: `Sonic: Codename Backstreet` becomes `Sonic - Codename Backstreet`.
 
-**Emulator systems.** Each system folder in `roms/` needs an entry under **Settings > Emulators**, with the emulator that plays it: Dolphin (`wii`), Cemu (`WIIU`) and Ryujinx (`Switch`) are set up already. **Get** puts each emulator on the shelf, and Steam-Fan tells you when there's a newer one (see [docs/EMULATORS.md](docs/EMULATORS.md)). Systems without an entry, like `Nintendo 64` and `XBOX 360`, which hold source code right now, are shown in the sidebar and skipped. Wii U update and DLC folders are skipped too. Install those into Cemu itself.
+**Recompiled console games ("recomps").** Programs like SMM2Recomp and Super3D have their own section, **Recomps**: add the download, copy it, press Play. They build what they need from your own copy of the console game the first time; their own window asks for its files.
+- **The finished game can go to the shelf too.** Once it's set up on a PC, its page has **Put the finished game on the shelf**. After that it plays right after it's copied to a PC, without the setup, your game files or keys, also when you removed it from this PC. It goes into the game's `data` folder on the shelf; only what the shelf lacks is sent.
+- What's only right on one PC stays there: logs, and what was prepared for its graphics card.
+- One that comes with a `recomplauncher.json` (Super3D) is started the way that file says. Until it's set up on a PC, Play opens its launcher.
+- After playing, only its saves, settings and mods go to the shelf, never the gigabytes it built. That includes SMM2Recomp's. Its 100 Mario runs and won costumes count as saves; what it can download again (its offline course pack, its server's cache) stays on the PC. What any recomp prepares for your graphics card (hundreds of megabytes), its logs and updates it got itself aren't saves either, so Steam stops showing the game as running a moment after it's closed. With a server, this PC also remembers what the server has of a game, because asking after every game took it up to a minute for one with tens of thousands of files.
+- **Controllers (Linux):** started from Steam, a recomp opens a window Steam can see (X11). In a Wayland window Steam takes the controller away from the game after a few seconds. Turn the controller on before you press Play.
+- **Closing one (Linux):** some recomps crash the moment you close their window with X. Steam-Fan starts them so that Linux writes no crash file (over 10 GB) then: the window goes away at once instead of hanging for half a minute. On the first start after a download some prepare their graphics for a minute or two (3D World). They only close once that's done.
+- **A new version:** put the project's GitHub page in About > Edit as the download link. **Check for update** then says when there's a new release, and **Update…** puts it on the shelf: the Linux file for a Linux recomp, checked against GitHub's checksum. What was set up from your console game stays, with saves, settings and mods, and this PC's copy gets only the files that changed. A file you downloaded yourself works too. The program itself may still rebuild its game code on the next start, when the new version needs it.
+- **Wonder** keeps a note outside its folder of where its game files are, which is wrong after it has been to the shelf and back ("Game files not set up"). Steam-Fan tells it at every start (`NX_DATA_ROOT`).
+- **All of a game is in its own folder.** SMM2Recomp normally puts its game files and saves in `~/.local/share/smm2recomp`; started from Steam or Steam-Fan it uses the `data` folder in the game's own folder. Was it set up without Steam-Fan before, they move there at the next start (not while another copy of it on this PC uses them). Start it from Steam or Steam-Fan: started by hand, the program looks in its usual place and asks for the game again.
+- Linux programs don't need a file ending: Steam-Fan looks inside the file. It also makes the programs in a Linux game runnable when it copies them.
+
+**Emulator systems.** Each system folder in `roms/` needs an entry under **Settings > Emulators**, with the emulator that plays it: Dolphin (`wii`), Cemu (`WIIU`) and Ryujinx (`Switch`) are set up already. **Get** puts each emulator on the shelf, and Steam-Fan tells you when there's a newer one (see [docs/EMULATORS.md](docs/EMULATORS.md)). Systems without an entry, like `Nintendo 64` and `XBOX 360`, which hold source code right now, are shown in the sidebar and skipped. Wii U update and DLC folders aren't games of their own: they're used with their game (see [Updates and DLC](docs/EMULATORS.md#updates-and-dlc)).
 
 ## Where things are on the PC
 
@@ -341,6 +369,7 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 | API keys | `~/.config/steam-fan/secrets.env` |
 | Fan games | `~/Games/NonSteam/<group>/<game>` (the same place the old scripts used, so games you already have count as installed) |
 | Non-Steam games | `~/Games/NonSteam/Non-Steam Games/...` |
+| Recomps | `~/Games/Recomps/<group>/<game>` |
 | Emulator games | `~/Games/Emulation/<system>/<game>` |
 | Steam's files | Steam-Fan backs up `shortcuts.vdf` and `config.vdf` (`*.bak-<date>`) every time it changes them |
 
@@ -353,13 +382,25 @@ crates/core      the library: no window code, all tested
   db.rs            SQLite index: what was found, which program starts each game, artwork lookups, history
   library.rs       refresh, install, remove, upload, artwork pass, keeping Steam in step
   artwork.rs       pictures on the shelf and on this PC, SteamGridDB, Steam's grid folder
+  steam_store.rs   Steam's own pictures and store text for Steam's games
   import.rs        adding games from zip / 7z / rar / folders
   steam.rs         Steam's library (shortcuts.vdf), Proton per game (config.vdf), manifests
   vdf.rs           Steam's binary and text file formats
   archive.rs       Steam archive: compare versions, install from shelf, copy to shelf
   launch.rs        Play: Proton prefix saves, emulator command, backups
   saves.rs         save backup and restore
+  unsent.rs        saves of a game that ended together with Steam-Fan (Steam's Stop): sent afterwards
+  stuck.rs         closes a Ryujinx that hangs after its game was stopped
+  extras.rs        an emulator game's updates and DLC: finding them, getting them, which are used
+  extras/          wiiu.rs (Cemu), switch.rs (Ryujinx)
+  switch_updates.rs  puts a Switch game's newest update on Ryujinx's list
+  recomps.rs       recompiled console games: how they start, which of their files are saves, the finished game on the shelf
+  recomp_update.rs a newer version of a recomp takes the old one's place, and what was set up stays
+  kept.rs          a game's Extras: files kept with it on the shelf that it doesn't use
+  mods.rs          mods kept with their game: where they go, checking them, adding, removing, each PC's copy
+  mods/            sonic_world.rs: what each Sonic World version loads, and its lists
   transfer.rs      copying that resumes and skips identical files
+  downloads.rs     a game's files from the server: several at once, and which game goes first
   icons.rs         icons from .exe / .ico / .png / Wii U meta
 crates/server   steam-fan-server: the shelf as a service in Docker on the NAS (catalog, downloads, updates, file streaming). See docs/SERVER.md
 crates/desktop   steam-fan-app: the Tauri window; commands the interface calls, background jobs, art:// pictures

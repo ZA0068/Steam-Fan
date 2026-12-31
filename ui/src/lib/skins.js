@@ -9,12 +9,12 @@
 const svg = (body) =>
   `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
-export const ICON_NAMES = ["library", "pc", "tags", "fan", "nonsteam", "rom", "steam", "settings", "add", "play", "search", "refresh", "artwork", "update", "download", "remove", "edit", "grid", "list", "shelves"];
+export const ICON_NAMES = ["library", "pc", "tags", "fan", "nonsteam", "recomp", "rom", "steam", "settings", "add", "play", "search", "refresh", "artwork", "update", "download", "remove", "edit", "grid", "list", "shelves", "folder"];
 
 export const ICON_SETS = {
   glyph: {
-    library: "▦", pc: "⬇", tags: "🏷", fan: "★", nonsteam: "◆", rom: "◉", steam: "▲", settings: "⚙", add: "＋", play: "▶",
-    search: "⌕", refresh: "⟳", artwork: "🖼", update: "⇪", download: "⬇", remove: "🗑", edit: "✎", grid: "▦", list: "☰", shelves: "▤",
+    library: "▦", pc: "⬇", tags: "🏷", fan: "★", nonsteam: "◆", recomp: "⚒", rom: "◉", steam: "▲", settings: "⚙", add: "＋", play: "▶",
+    search: "⌕", refresh: "⟳", artwork: "🖼", update: "⇪", download: "⬇", remove: "🗑", edit: "✎", grid: "▦", list: "☰", shelves: "▤", folder: "📁",
   },
   line: {
     library: svg('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
@@ -22,6 +22,7 @@ export const ICON_SETS = {
     tags: svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.3"/>'),
     fan: svg('<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/>'),
     nonsteam: svg('<rect x="2" y="7" width="20" height="10" rx="5"/><path d="M7 10v4M5 12h4"/><circle cx="16" cy="11" r=".8"/><circle cx="18" cy="13" r=".8"/>'),
+    recomp: svg('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10.5 9.5l4 2.5-4 2.5zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>'),
     rom: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>'),
     steam: svg('<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>'),
     settings: svg('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
@@ -37,6 +38,7 @@ export const ICON_SETS = {
     grid: svg('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
     list: svg('<path d="M9 6h12M9 12h12M9 18h12"/><path d="M4 6h1M4 12h1M4 18h1"/>'),
     shelves: svg('<rect x="3" y="5" width="5" height="8" rx="1"/><rect x="10" y="5" width="5" height="8" rx="1"/><rect x="17" y="5" width="4" height="8" rx="1"/><path d="M3 18h18"/>'),
+    folder: svg('<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/>'),
   },
 };
 

@@ -102,7 +102,17 @@ pub fn refresh_after_adding(cfg: &Config, db: &mut Db, path: &Path) -> Result<Re
             db.save_groups(&cached)?;
         }
     }
-    refresh(cfg, db, false, |_| {})
+    let rep = refresh(cfg, db, false, |_| {})?;
+    if !cfg.server_mode() {
+        // an earlier copy with this name may have had another program, or none: look again
+        for g in db.games()?.iter().filter(|g| g.kind != Kind::Steam) {
+            let p = g.shelf_path(cfg);
+            if p.starts_with(path) && (g.program.is_empty() || !(p.is_file() || p.join(&g.program).exists())) {
+                db.forget_program(&g.id)?;
+            }
+        }
+    }
+    Ok(rep)
 }
 
 // ---------------------------------------------------------------- soft placement
@@ -119,6 +129,88 @@ pub fn shown_group(g: &Game) -> String {
         Some(p) if !p.shown_group().is_empty() => p.shown_group().to_string(),
         _ => g.group.clone(),
     }
+}
+
+/// The name a game is shown with, in Steam-Fan and Steam: the title it was given, else its
+/// folder's name.
+pub fn title_of(g: &Game) -> String {
+    let t = crate::artwork::info(g).title;
+    if t.trim().is_empty() { g.name.clone() } else { t.trim().to_string() }
+}
+
+/// Give a game a title of its own (shown in Steam-Fan and Steam; its folder keeps its name).
+/// Its folder's name, or nothing: no title of its own any more. It takes the place of a name
+/// it was placed softly under.
+pub fn set_title(cfg: &Config, t: &Title, title: &str) -> Result<()> {
+    if t.game.kind == Kind::Steam {
+        bail!("Steam games are named by Steam");
+    }
+    let title = title.trim();
+    let own = if title == t.game.name { "" } else { title };
+    titles_kept(cfg, own)?;
+    let mut info = crate::artwork::info(&t.game);
+    if info.title == own && info.place.name.is_empty() {
+        return Ok(());
+    }
+    info.title = own.to_string();
+    info.place.name.clear();
+    crate::artwork::save_info(cfg, &t.game, &info)
+}
+
+/// A server older than titles drops them: shown on this PC for a moment, then gone. Refused.
+fn titles_kept(cfg: &Config, own: &str) -> Result<()> {
+    if !own.is_empty() && cfg.server_mode() && !crate::remote::server_can(cfg, "titles")? {
+        bail!("Steam-Fan-Server is too old to keep a title that isn't the folder's name: update it first (Settings › Update server, or: steam-fan server update). Renaming the folder works now: give it the same name as the title");
+    }
+    Ok(())
+}
+
+/// Rename a game where it is: its versions' folders (`versions`: version id → new folder
+/// name), its own folder, and its title. Nothing moves to another group. Returns its new id.
+pub fn rename(cfg: &Config, db: &mut Db, t: &Title, title: &str, folder: &str, versions: &[(String, String)]) -> Result<String> {
+    if t.game.kind == Kind::Steam {
+        bail!("Steam games can't be renamed");
+    }
+    let folder = folder.trim();
+    if folder.is_empty() {
+        bail!("give its folder a name");
+    }
+    // before anything moves: a title the server can't keep stops it all
+    let stem = |s: &str| std::path::Path::new(s).file_stem().map_or(s.to_string(), |x| x.to_string_lossy().into_owned());
+    titles_kept(cfg, if title.trim() == folder || title.trim() == stem(folder) { "" } else { title.trim() })?;
+    // where it is: its group (an emulator game: its system, and the folder in it)
+    let rel = t.game.title_rel();
+    let (parent, current) = match rel.rsplit_once('/') {
+        Some((p, c)) => (p.to_string(), c.to_string()),
+        None => (String::new(), rel.clone()),
+    };
+    let group = match t.game.kind {
+        Kind::Rom if parent.is_empty() => t.game.system.clone(),
+        Kind::Rom => format!("{}/{parent}", t.game.system),
+        _ => parent,
+    };
+    // the versions first, while their ids still hold
+    for (vid, new) in versions {
+        let new = new.trim();
+        let Some(v) = t.versions.iter().find(|v| &v.id == vid) else { bail!("{vid} isn't a version of {}", t.game.name) };
+        if new.is_empty() {
+            bail!("give each version a name");
+        }
+        if new != v.version {
+            relocate(cfg, db, v, v.kind, &group, &current, new)?;
+        }
+    }
+    // a single program file keeps its file type: compare without it
+    let same_folder = folder == current || (t.game.shelf_path(cfg).is_file() && stem(folder) == stem(&current));
+    let id = if same_folder {
+        t.id()
+    } else {
+        let fresh = titles(db.games()?).into_iter().find(|x| x.id() == t.id()).context("the game can't be found any more")?;
+        relocate_title(cfg, db, &fresh, t.game.kind, &group, folder)?
+    };
+    let now = titles(db.games()?).into_iter().find(|x| x.id() == id || x.versions.iter().any(|v| v.id == id)).context("the renamed game can't be found")?;
+    set_title(cfg, &now, title)?;
+    Ok(now.id())
 }
 
 /// Place a game softly (nothing moves on the shelf), or take the placement away (`None`).
@@ -146,11 +238,13 @@ pub fn make_place_real(cfg: &Config, db: &mut Db, t: &Title) -> Result<String> {
     let p = placement(&t.game).context("it isn't placed anywhere softly")?;
     let kind = t.game.kind;
     let new_id = if !p.version_of.is_empty() {
-        // into the other game's folder, as one of its versions
-        let host_rel = p.version_of.split_once(':').map(|(_, r)| r).unwrap_or(&p.version_of);
-        let (group, name) = host_rel.rsplit_once('/').with_context(|| format!("{} isn't a game in a group", p.version_of))?;
+        // into the other game's folder, as one of its versions (a single game becomes the first)
+        let host = titles(db.games()?).into_iter().find(|x| x.id() == p.version_of).with_context(|| format!("{} isn't in the library", p.version_of))?;
         let label = if p.label.is_empty() { t.game.name.clone() } else { p.label.clone() };
-        relocate(cfg, db, &t.game, kind, group, name, &crate::shelf::safe_name(&label))?
+        let numbered = label.trim().strip_prefix(['v', 'V']).map_or(false, |r| r.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+        let host_name = host.game.title_rel().rsplit('/').next().unwrap_or(&host.game.name).to_string();
+        // make_versions takes the placement away
+        return make_versions(cfg, db, &host, t, &host_name, if numbered { "V1" } else { "Original" }, &label);
     } else {
         let name = if p.name.is_empty() { t.game.title_rel().rsplit('/').next().unwrap_or(&t.game.name).to_string() } else { p.name.clone() };
         relocate_title(cfg, db, t, kind, &p.group, &name)?
@@ -373,7 +467,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
     match g.kind {
         Kind::Rom => Some(Wanted {
             id: g.title_id(),
-            name: g.name.clone(),
+            name: title_of(g),
             exe: bin.to_string_lossy().into_owned(),
             start_dir: local.to_string_lossy().into_owned(),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
@@ -384,7 +478,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
         // Windows and macOS: Steam runs Steam-Fan, which starts the program (on a Mac through Wine)
         _ if !crate::platform::LINUX => Some(Wanted {
             id: g.title_id(),
-            name: g.name.clone(),
+            name: title_of(g),
             exe: bin.to_string_lossy().into_owned(),
             start_dir: local.to_string_lossy().into_owned(),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
@@ -397,7 +491,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             // one Steam entry per game: switching versions keeps its playtime and artwork
             Some(Wanted {
                 id: g.title_id(),
-                name: g.name.clone(),
+                name: title_of(g),
                 exe: exe.to_string_lossy().into_owned(),
                 start_dir: exe.parent().unwrap_or(&local).to_string_lossy().into_owned(),
                 launch_options: steam::launch_options(&bin, &g.title_id(), true),
@@ -428,6 +522,19 @@ pub fn sync_to_steam(
     if !dry_run && steam::running() {
         bail!("Steam is running. Quit Steam (Steam > Exit) first, then try again.");
     }
+    // one at a time: games added side by side each end with a sync, and Steam's shortcut
+    // list is read, changed and written whole (a second one at once would undo the first)
+    static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = if dry_run { None } else { Some(SYNCING.lock().unwrap_or_else(|e| e.into_inner())) };
+    // and one Steam-Fan program at a time: the window, `steam-fan steam` from Steam's menu
+    // entry, install.sh's sync (each its own program; the lock goes when the file closes)
+    let _across = if dry_run {
+        None
+    } else {
+        let dir = crate::config::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("steam-sync.lock")).ok().filter(|f| f.lock().is_ok())
+    };
     let refresh = refresh(cfg, db, again, |k| status(&format!("reading {k}")))?;
     let mut games = db.games()?;
     find_programs(cfg, db, &mut games, only, again, |g| status(&format!("looking for the program in {}", g.name)))?;
@@ -462,13 +569,7 @@ pub fn sync_to_steam(
         let _ = db.clear_renames();
     }
     if !dry_run {
-        // the pictures go into Steam's artwork folder too (Steam reads them when it starts)
-        let ids = steam::shortcut_ids(cfg);
-        for g in games.iter().filter(|g| matches(g, only)) {
-            if let Some(appid) = if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.title_id()).copied() } {
-                let _ = crate::artwork::apply_to_steam(cfg, g, appid);
-            }
-        }
+        art_into_steam(cfg, games.iter().filter(|g| matches(g, only)));
         for id in &report.added {
             db.log(id, "added to Steam");
         }
@@ -485,8 +586,8 @@ pub fn set_separate(cfg: &Config, db: &mut Db, g: &Game, separate: bool) -> Resu
     if cfg.server_mode() {
         return crate::remote::set_separate(cfg, db, g, separate);
     }
-    if !matches!(g.kind, Kind::Fan | Kind::NonSteam) {
-        bail!("only fan and non-Steam games can be kept in versions");
+    if !g.kind.is_program() {
+        bail!("emulator and Steam games are not kept in versions");
     }
     if !cfg.shelf_online() {
         bail!("the shelf isn't reachable");
@@ -498,6 +599,11 @@ pub fn set_separate(cfg: &Config, db: &mut Db, g: &Game, separate: bool) -> Resu
     let (put, drop) = if separate { (shelf::COLLECTION_MARKER, shelf::VERSIONS_MARKER) } else { (shelf::VERSIONS_MARKER, shelf::COLLECTION_MARKER) };
     let _ = fs::remove_file(folder.join(drop));
     fs::write(folder.join(put), "")?;
+    // each one's pictures go where they're read from now
+    let names: Vec<String> = shelf::listing(&folder)?.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect();
+    let art = artwork::shelf_dir(cfg, g);
+    let art = if g.version.is_empty() { art.parent().map(Path::to_path_buf).unwrap_or(art) } else { art };
+    artwork::split_art(&art, &names, separate)?;
     let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     db.log(&g.id, &if separate { format!("{name}: its folders are separate games") } else { format!("{name}: its folders are versions of one game") });
     reread(cfg, db, &[g])?;
@@ -565,8 +671,14 @@ pub fn relocate_title(cfg: &Config, db: &mut Db, t: &Title, kind: Kind, group: &
             bail!("{} seems to be running; close it first", v.full_name());
         }
     }
+    crate::folders::ready(cfg, kind, &new.shelf_path(cfg).parent().unwrap().to_path_buf())?;
     move_path(&old.shelf_path(cfg), &new.shelf_path(cfg))?;
+    if group.contains('/') {
+        // inside a folder of games, a folder of versions says so
+        fs::write(new.shelf_path(cfg).join(shelf::VERSIONS_MARKER), "")?;
+    }
     move_path(&old.save_path(cfg), &new.save_path(cfg))?;
+    crate::kept::carry(cfg, &old, &new)?;
     move_path(&artwork::shelf_dir(cfg, &old), &artwork::shelf_dir(cfg, &new))?;
     let _ = move_path(&artwork::cache_dir(&old), &artwork::cache_dir(&new));
     let local_old = old.local_path(cfg);
@@ -584,8 +696,85 @@ pub fn relocate_title(cfg: &Config, db: &mut Db, t: &Title, kind: Kind, group: &
     Ok(new.id)
 }
 
+/// Two games become one game in versions, in `host`'s place: `name` is the game's name. A host
+/// that is a single game becomes its first version (`host_label`); a single `guest` becomes the
+/// version `guest_label`, a guest in versions brings them along with their names. Saves, pictures
+/// and the copies on this PC go with each version. The host's Steam entry stays (it's the
+/// game's, play time and all); the guest's is removed the next time Steam's library is updated.
+/// Returns the game's id.
+pub fn make_versions(cfg: &Config, db: &mut Db, host: &Title, guest: &Title, name: &str, host_label: &str, guest_label: &str) -> Result<String> {
+    if cfg.server_mode() && !crate::remote::server_can(cfg, "make-versions")? {
+        bail!("Steam-Fan-Server on the NAS is older than this: press Update server (Settings > Steam-Fan-Server) first");
+    }
+    let kind = host.game.kind;
+    if !kind.is_program() || !guest.game.kind.is_program() {
+        bail!("emulator and Steam games are not kept in versions");
+    }
+    if host.id() == guest.id() {
+        bail!("that's the same game");
+    }
+    let tid = host.game.title_rel();
+    let Some((group, folder)) = tid.rsplit_once('/') else { bail!("{} isn't in a folder", host.game.name) };
+    let (group, folder) = (group.to_string(), folder.to_string());
+    let name = match shelf::safe_name(name.trim()).replace('/', "-") {
+        n if n.is_empty() => folder.clone(),
+        n => n,
+    };
+    let label = |l: &str| shelf::safe_name(l.trim()).replace('/', "-");
+    if host.versions.is_empty() && label(host_label).is_empty() {
+        bail!("give {} a version name", host.game.name);
+    }
+    if guest.versions.is_empty() && label(guest_label).is_empty() {
+        bail!("give {} a version name", guest.game.name);
+    }
+    // shown softly as a version somewhere: not any more, it's a real one now
+    let mut info = artwork::info(&guest.game);
+    if info.place != artwork::Place::default() {
+        info.place = artwork::Place::default();
+        artwork::save_info(cfg, &guest.game, &info)?;
+    }
+    let host_old = host.id();
+    let title = if host.versions.is_empty() {
+        // a single game becomes the first version of itself
+        relocate(cfg, db, &host.game, kind, &group, &name, &label(host_label))?;
+        let title = Game::make_id(kind, "", &format!("{group}/{name}"));
+        // Steam's entry is the game's, not its first version's
+        db.point_rename(&host_old, &title)?;
+        title
+    } else if name != folder {
+        relocate_title(cfg, db, host, kind, &group, &name)?
+    } else {
+        host_old.clone()
+    };
+    let moving: Vec<(Game, String)> = if guest.versions.is_empty() {
+        vec![(guest.game.clone(), label(guest_label))]
+    } else {
+        guest.versions.iter().map(|v| (v.clone(), v.version.clone())).collect()
+    };
+    for (v, wanted) in moving {
+        // a version name the game has already gets a number
+        let taken: Vec<String> = titles(db.games()?).into_iter().find(|t| t.id() == title).map(|t| t.versions.iter().map(|x| x.version.to_lowercase()).collect()).unwrap_or_default();
+        let mut l = wanted.clone();
+        let mut n = 2;
+        while taken.contains(&l.to_lowercase()) {
+            l = format!("{wanted} ({n})");
+            n += 1;
+        }
+        let now = resolve(&db.games()?, &v.id).unwrap_or(v);
+        relocate(cfg, db, &now, kind, &group, &name, &l)?;
+    }
+    db.log(&title, &format!("{} joined as {}", guest.game.name, if guest.versions.is_empty() { "a version" } else { "versions" }));
+    Ok(title)
+}
+
 /// Copy a game from the shelf to this PC and put its saves back.
 pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    install_game(cfg, db, g, cancel, cb)?;
+    crate::extras::with_game(cfg, db, g, cancel, cb);
+    Ok(())
+}
+
+fn install_game(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
     if cfg.server_mode() && g.kind != Kind::Steam {
         return crate::remote::install(cfg, db, g, cancel, cb);
     }
@@ -628,7 +817,8 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
         }
         db.log(&g.id, "copy checked against its checksums");
     }
-    if matches!(g.kind, Kind::Fan | Kind::NonSteam | Kind::Rom) {
+    if g.kind != Kind::Steam {
+        crate::mods::fresh_copy(cfg, g)?;
         let n = saves::restore_game_folder(cfg, g)?;
         if n > 0 {
             db.log(&g.id, &format!("{n} saved files restored"));
@@ -652,7 +842,9 @@ pub fn remove(cfg: &Config, db: &Db, g: &Game) -> Result<()> {
         bail!("{} seems to be running (or a program is open in its folder); close it first", g.name);
     }
     saves::backup(cfg, g).with_context(|| format!("{} was NOT removed", g.name))?;
+    let id = crate::extras::title_id(cfg, g);
     std::fs::remove_dir_all(&local)?;
+    crate::extras::forget(cfg, g, id);
     db.log(&g.id, "removed from this PC (saves on the shelf)");
     Ok(())
 }
@@ -667,7 +859,7 @@ pub fn upload(cfg: &Config, db: &Db, folder: &Path, kind: Kind, group: &str, can
     }
     let name = folder.file_name().context("pick a folder")?;
     let base = match kind {
-        Kind::Fan | Kind::NonSteam => cfg.shelf().join(kind.folder()).join(group),
+        Kind::Fan | Kind::NonSteam | Kind::Recomp => cfg.shelf().join(kind.folder()).join(group),
         Kind::Rom => shelf::rom_games_root(&cfg.shelf().join("roms").join(group), cfg.emulator(group)),
         Kind::Steam => bail!("Steam games are archived by the NAS"),
     };
@@ -679,27 +871,63 @@ pub fn upload(cfg: &Config, db: &Db, folder: &Path, kind: Kind, group: &str, can
 
 #[derive(Debug, Default, Clone)]
 pub struct ArtReport {
+    /// Games whose pictures were copied to this PC.
     pub copied: usize,
     pub fetched: usize,
     pub not_found: usize,
+    /// Pictures that were new in Steam's artwork folder.
+    pub in_steam: usize,
     pub errors: Vec<String>,
 }
 
-/// Bring artwork up to date: copy pictures from the shelf to this PC, fetch
+/// Put the pictures on this PC into Steam's artwork folder, each game's under its entry in
+/// Steam's library (one for all its versions). Steam reads them when it starts. Returns how
+/// many were new there.
+fn art_into_steam<'a>(cfg: &Config, games: impl IntoIterator<Item = &'a Game>) -> usize {
+    let ids = steam::shortcut_ids(cfg);
+    let appid = |g: &Game| if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.title_id()).copied() };
+    games.into_iter().filter_map(|g| crate::artwork::apply_to_steam(cfg, g, appid(g)?).ok()).sum()
+}
+
+/// "Artwork" and `steam-fan art`: every game's artwork, up to and including Steam's folder. With
+/// a server, it's first asked which pictures it has by now (some may come from another PC).
+pub fn update_art(cfg: &Config, db: &mut Db, again: bool, mut status: impl FnMut(&str)) -> Result<ArtReport> {
+    if cfg.server_mode() {
+        if let Err(e) = refresh(cfg, db, false, |k| status(&format!("reading {k}"))) {
+            // the server is away: what's on this PC already can still go into Steam
+            let games: Vec<Game> = titles(db.games()?).into_iter().map(|t| t.game).collect();
+            return Ok(ArtReport { in_steam: art_into_steam(cfg, &games), errors: vec![format!("{e:#}")], ..Default::default() });
+        }
+    }
+    let games = db.games()?;
+    Ok(refresh_art(cfg, db, &games, true, again, status))
+}
+
+/// Bring artwork up to date: copy pictures from the shelf (or the server) to this PC, fetch
 /// missing ones from SteamGridDB (each game is looked up once; `again` looks up
 /// again), and copy them into Steam's artwork folder.
 pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bool, mut status: impl FnMut(&str)) -> ArtReport {
-    use crate::artwork::{self, Art};
+    use crate::artwork;
     if cfg.server_mode() {
         let mut rep = ArtReport::default();
-        for t in titles(games.to_vec()) {
-            match crate::remote::fetch_art(cfg, &t.game) {
-                Ok(true) => rep.copied += 1,
-                Ok(false) => {}
-                Err(e) => rep.errors.push(format!("{}: {e:#}", t.game.name)),
+        status("artwork from the server");
+        let games: Vec<Game> = titles(games.to_vec()).into_iter().map(|t| t.game).collect();
+        let mut in_step = vec![];
+        for g in &games {
+            match crate::remote::fetch_art(cfg, g) {
+                Ok(new) => {
+                    rep.copied += new as usize;
+                    in_step.push(g);
+                }
+                Err(e) => rep.errors.push(format!("{}: {e:#}", g.name)),
             }
         }
-        status("artwork from the server");
+        // the server looks pictures up only when it has a SteamGridDB key itself; what's
+        // missing then is found with this PC's, and goes to the server for every PC
+        if fetch && !artwork::sgdb_key().is_empty() && crate::remote::active(cfg).is_some() {
+            look_up_art(cfg, db, in_step, again, &mut rep, &mut status);
+        }
+        rep.in_steam = art_into_steam(cfg, &games);
         return rep;
     }
     let mut rep = ArtReport::default();
@@ -720,7 +948,6 @@ pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bo
     let games: Vec<Game> = ts.into_iter().map(|t| t.game).collect();
     let games = &games[..];
     let can_fetch = fetch && online && !artwork::sgdb_key().is_empty();
-    let ids = steam::shortcut_ids(cfg);
     // copying from the shelf waits on the network, not the CPU: do 8 games at a time
     if online {
         status("copying artwork from the shelf");
@@ -740,39 +967,59 @@ pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bo
         });
         rep.copied = copied.into_inner();
     }
+    if can_fetch {
+        look_up_art(cfg, db, games, again, &mut rep, &mut status);
+    }
+    rep.in_steam = art_into_steam(cfg, games);
+    rep
+}
+
+/// Look the games without a cover up on SteamGridDB, with this program's key, and keep what's
+/// found on the shelf (each game once; `again`: also those looked up before).
+fn look_up_art<'a>(cfg: &Config, db: &Db, games: impl IntoIterator<Item = &'a Game>, again: bool, rep: &mut ArtReport, status: &mut dyn FnMut(&str)) {
+    use crate::artwork::{self, Art};
     for g in games {
-        if can_fetch && g.kind != Kind::Steam && artwork::local(g, Art::Cover).is_none() {
-            let known = db.art_lookup(&g.title_id());
-            if again || known.is_none() {
-                status(&format!("looking up {} on SteamGridDB", g.name));
-                match artwork::auto_fill(cfg, g, known.flatten()) {
-                    Ok((id, added)) => {
-                        let _ = db.set_art_lookup(&g.title_id(), id);
-                        if added.is_empty() {
-                            rep.not_found += 1;
-                        } else {
-                            rep.fetched += 1;
-                            db.log(&g.id, &format!("artwork from SteamGridDB: {}", added.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        // a bad key or no connection: stop asking for every game
-                        let fatal = msg.contains("API key") || msg.contains("cannot reach");
-                        rep.errors.push(format!("{}: {msg}", g.name));
-                        if fatal {
-                            break;
-                        }
-                    }
+        // (a change made here that waits to be sent may be that its cover was taken away)
+        let id = g.title_id();
+        if g.kind == Kind::Steam || crate::pending::waiting(&id) {
+            continue;
+        }
+        let missing = artwork::local(g, Art::Cover).is_none() && (again || db.art_lookup(&id).is_none());
+        if !missing && !db.art_unfinished(&id) {
+            continue;
+        }
+        status(&format!("looking up {} on SteamGridDB", g.name));
+        // (again: by its name again; what was found long ago may be another game, from when
+        // the first result was taken whatever its name)
+        match artwork::auto_fill(cfg, g) {
+            Ok(done) => {
+                let _ = if done.unfinished { db.set_art_unfinished(&id, done.sgdb) } else { db.set_art_lookup(&id, done.sgdb) };
+                if done.unfinished {
+                    rep.errors.push(format!("{}: not every picture got here; Artwork tries the rest again", g.name));
+                }
+                if done.added.is_empty() {
+                    rep.not_found += !done.unfinished as usize;
+                } else {
+                    rep.fetched += 1;
+                    db.log(&g.id, &format!("artwork from SteamGridDB: {}", done.added.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")));
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                // a bad key or no connection: stop asking for every game
+                let gone = msg.contains("cannot reach");
+                let fatal = gone || msg.contains("API key");
+                if gone {
+                    // (its cover may have got here already)
+                    let _ = db.set_art_unfinished(&id, None);
+                }
+                rep.errors.push(format!("{}: {msg}", g.name));
+                if fatal {
+                    break;
                 }
             }
         }
-        let appid = if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.id).copied() };
-        if let Some(appid) = appid {
-            let _ = artwork::apply_to_steam(cfg, g, appid);
-        }
     }
-    rep
 }
 
 
@@ -813,7 +1060,11 @@ pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: Kind, group: &str, na
     }
     let version = clean(version).replace('/', "-");
     let (rel, system) = match kind {
-        Kind::Rom => (name.clone(), group.clone()),
+        // the system, and maybe a folder in it: SWITCH/Mario
+        Kind::Rom => match group.split_once('/') {
+            Some((system, sub)) => (format!("{sub}/{name}"), system.to_string()),
+            None => (name.clone(), group.clone()),
+        },
         _ if !version.is_empty() => (format!("{group}/{name}/{version}"), String::new()),
         _ => (format!("{group}/{name}"), String::new()),
     };
@@ -839,16 +1090,29 @@ pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: Kind, group: &str, na
     if !ng.version.is_empty() {
         crate::import::check_version_parent(&new_shelf.parent().unwrap(), Some(&old_shelf))?;
     }
+    // where its pictures go: a version of a game that's already there gets them as its own
+    let title_there = !ng.version.is_empty()
+        && new_shelf.parent().map_or(false, |p| p.exists() && p != old_shelf.as_path() && !old_shelf.starts_with(p));
+    let last = !g.version.is_empty()
+        && old_shelf.parent().map_or(true, |p| shelf::listing(p).map_or(true, |l| l.iter().filter(|e| e.is_dir && e.name != g.version).count() == 0));
+    match (kind, group.split_once('/')) {
+        (Kind::Rom, Some((system, sub))) => crate::folders::ready_rom(cfg, system, sub)?,
+        (Kind::Rom, None) => {}
+        _ => crate::folders::ready(cfg, kind, &cfg.shelf().join(kind.folder()).join(&group))?,
+    }
     mv(&old_shelf, &new_shelf)?;
     if !ng.version.is_empty() {
         let _ = fs::write(new_shelf.parent().unwrap().join(crate::shelf::VERSIONS_MARKER), "");
     }
-    // emulator saves belong to the whole system, so they stay where they are
-    if kind != Kind::Rom {
+    // emulator saves belong to the whole system, so they stay where they are; what it kept in its
+    // own folder is the game's
+    if kind == Kind::Rom {
+        mv(&saves::kept(cfg, g), &saves::kept(cfg, &ng))?;
+    } else {
         mv(&g.save_path(cfg), &ng.save_path(cfg))?;
     }
-    mv(&artwork::shelf_dir(cfg, g), &artwork::shelf_dir(cfg, &ng))?;
-    let _ = mv(&artwork::cache_dir(g), &artwork::cache_dir(&ng));
+    crate::kept::carry(cfg, g, &ng)?;
+    artwork::carry(cfg, g, &ng, title_there, last)?;
     if local_old.exists() {
         mv(&local_old, &ng.local_path(cfg))?;
     }
@@ -885,7 +1149,7 @@ pub fn redownload(
     if cfg.server_mode() {
         return crate::remote::redownload(cfg, db, g, as_version, file, cancel, status, cb);
     }
-    use crate::{artwork, import, integrity, source};
+    use crate::{artwork, import, integrity, recomp_update, source};
     use std::fs;
     if g.kind == Kind::Steam {
         bail!("Steam games are updated by Steam and the NAS");
@@ -908,7 +1172,7 @@ pub fn redownload(
                 bail!("no download link: add it under About > Edit, or use a file you downloaded");
             }
             status("downloading");
-            source::fetch(&url, cancel, cb)?
+            source::fetch_game(&url, g, cancel, cb)?
         }
     };
     let result = (|| -> Result<PathBuf> {
@@ -938,16 +1202,44 @@ pub fn redownload(
         if shelf.is_file() {
             bail!("this game is a single program file; download it by hand and replace it");
         }
+        // a recomp: what it built, saves and mods stay (`recomp_update`)
+        let update = g.kind == Kind::Recomp;
+        let mut before = None;
         if is_installed(cfg, g) {
-            status("backing up saves");
-            remove(cfg, db, g)?;
+            if update {
+                if crate::launch::game_running(&g.local_path(cfg)) {
+                    bail!("{} is running: close it first", g.name);
+                }
+                before = Some(recomp_update::list(&shelf)?);
+            } else {
+                status("backing up saves");
+                remove(cfg, db, g)?;
+            }
         }
         let aside = shelf.with_file_name(format!("{}.steam-fan-old", shelf.file_name().unwrap().to_string_lossy()));
+        if update {
+            recomp_update::heal(&shelf, &aside)?;
+        }
         let _ = fs::remove_dir_all(&aside);
         fs::rename(&shelf, &aside).context("cannot move the old copy aside")?;
-        match import::place_at(&file, &shelf, cancel, status, cb) {
-            Ok(m) => {
+        let placed = import::place_at(cfg, &file, &shelf, cancel, status, cb).and_then(|mut m| {
+            if update {
+                recomp_update::fits(g, &aside, &shelf)?;
+            }
+            let mods = crate::mods::carry_over(cfg, g, &aside, &mut m).context("its mods couldn't be put into the new copy")?;
+            // (the last step: after it nothing puts the old copy back)
+            if update {
+                let had = integrity::read(&integrity::manifest_path(cfg, g));
+                recomp_update::keep(&aside, &shelf, &g.program, &mut m, had.as_ref()).context("what was set up couldn't be put into the new copy")?;
+            }
+            Ok((m, mods))
+        });
+        match placed {
+            Ok((m, mods)) => {
                 let _ = fs::remove_dir_all(&aside);
+                if mods > 0 {
+                    db.log(&g.id, &format!("its mods came along ({mods} files)"));
+                }
                 integrity::write(&integrity::manifest_path(cfg, g), &m)?;
                 if from_link {
                     source::save_stamp(cfg, g, &mut info);
@@ -958,6 +1250,15 @@ pub fn redownload(
                 let mut v = vec![g.clone()];
                 find_programs(cfg, db, &mut v, &[], true, |_| {})?;
                 reread(cfg, db, &[g])?;
+                if let Some(before) = before {
+                    status("updating the copy on this PC");
+                    let here = g.local_path(cfg);
+                    let p = recomp_update::plan(&here, &before, &recomp_update::list(&shelf)?)?;
+                    let waiting = recomp_update::waiting(&here)?;
+                    let files: Vec<PathBuf> = p.get.iter().map(|f| PathBuf::from(&f.path)).collect();
+                    transfer::copy_listed(&shelf, &waiting, &files)?;
+                    recomp_update::finish(&here, &waiting, &p)?;
+                }
                 Ok(shelf)
             }
             Err(e) => {
@@ -1066,6 +1367,360 @@ mod tests {
         assert!(db.renames().unwrap().is_empty());
     }
 
+    /// Updating artwork goes all the way: a picture that came to the shelf from elsewhere is in
+    /// Steam's folder afterwards, under the game's one entry (this game is kept in versions).
+    /// With the server away, what's on this PC still gets there.
+    #[test]
+    fn updated_artwork_is_in_steam() {
+        use crate::vdf::{binary_dump, BMap, BValue};
+        use std::io::{BufRead, BufReader, Write};
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().to_path_buf();
+        std::env::set_var("XDG_DATA_HOME", r.join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", r.join("config"));
+        let s = |p: &str| r.join(p).to_string_lossy().into_owned();
+        for v in ["V1", "V2"] {
+            fs::create_dir_all(r.join("shelf/fangames/Sonic/World").join(v)).unwrap();
+            fs::write(r.join("shelf/fangames/Sonic/World").join(v).join("sw.exe"), b"MZ").unwrap();
+        }
+        fs::write(r.join("shelf/fangames/Sonic/World").join(shelf::VERSIONS_MARKER), "").unwrap();
+        // Steam has the game, and an entry a version once had for itself
+        let mut list = BMap::default();
+        for (n, id) in [(7, "fan:Sonic/World"), (8, "fan:Sonic/World/V2")] {
+            let mut e = BMap::default();
+            e.set("appid", BValue::I32(n));
+            e.set("LaunchOptions", BValue::Str(steam::launch_options(Path::new("/bin/steam-fan"), id, true)));
+            list.set(&n.to_string(), BValue::Map(e));
+        }
+        let mut all = BMap::default();
+        *all.map_mut("shortcuts") = list;
+        fs::create_dir_all(r.join("steam/userdata/7/config")).unwrap();
+        fs::write(r.join("steam/userdata/7/config/shortcuts.vdf"), binary_dump(&all)).unwrap();
+        let grid = r.join("steam/userdata/7/config/grid");
+        let in_grid = || {
+            let mut l: Vec<String> = fs::read_dir(&grid).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            l.sort();
+            l
+        };
+        let png = {
+            let mut b = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(2, 3).write_to(&mut b, image::ImageFormat::Png).unwrap();
+            b.into_inner()
+        };
+
+        // a shelf folder
+        let folder = Config { shelf: s("shelf"), fan_local: s("pc"), steam_root: s("steam"), ..Default::default() };
+        let mut db = Db::in_memory().unwrap();
+        refresh(&folder, &mut db, false, |_| {}).unwrap();
+        let games = db.games().unwrap();
+        assert_eq!(games.len(), 2);
+        fs::create_dir_all(r.join("shelf/artwork/fangames/Sonic/World")).unwrap();
+        fs::write(r.join("shelf/artwork/fangames/Sonic/World/hero.png"), &png).unwrap();
+        assert_eq!(update_art(&folder, &mut db, false, |_| {}).unwrap().in_steam, 1);
+        assert_eq!(in_grid(), ["7_hero.png"]);
+        assert_eq!(update_art(&folder, &mut db, false, |_| {}).unwrap().in_steam, 0, "it's there already");
+
+        // a server: this PC last heard of no pictures, then one was added from another PC
+        fs::remove_dir_all(&grid).unwrap();
+        std::env::set_var("XDG_DATA_HOME", r.join("data2"));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (now, pic) = (added.clone(), png.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let art = if now.load(std::sync::atomic::Ordering::SeqCst) { serde_json::json!({ "fan:Sonic/World": [["cover", 1_700_000_000]] }) } else { serde_json::json!({}) };
+                let body = if first.contains("/api/health") {
+                    b"Steam-Fan-Server".to_vec()
+                } else if first.contains("/api/snapshot") {
+                    serde_json::json!({ "games": games, "art": art }).to_string().into_bytes()
+                } else {
+                    assert!(first.contains("/api/art?id=fan%3ASonic%2FWorld&kind=cover"), "{first}");
+                    pic.clone()
+                };
+                write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                c.write_all(&body).unwrap();
+            }
+        });
+        let server = Config { shelf: s("none"), servers: vec![base], ..folder.clone() };
+        let mut db = Db::in_memory().unwrap();
+        let rep = update_art(&server, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.copied, rep.in_steam, rep.errors), (0, 0, vec![]));
+        added.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rep = update_art(&server, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.copied, rep.in_steam, rep.errors), (1, 1, vec![]));
+        assert_eq!(in_grid(), ["7p.png"]);
+        assert_eq!(fs::read(grid.join("7p.png")).unwrap(), png);
+
+        // the server is away: said, and the pictures here go into Steam all the same
+        fs::remove_dir_all(&grid).unwrap();
+        let away = Config { servers: vec!["http://127.0.0.1:9".into()], ..server };
+        let rep = update_art(&away, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.in_steam, rep.errors.len()), (1, 1));
+        assert_eq!(in_grid(), ["7p.png"]);
+        std::env::remove_var("XDG_DATA_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    /// A server without a SteamGridDB key: this PC looks up what's missing with its own, and
+    /// gives it to the server.
+    #[test]
+    fn missing_pictures_are_found_with_this_pcs_key() {
+        use crate::artwork::{self, Art};
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Arc, Mutex};
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().to_path_buf();
+        std::env::set_var("XDG_DATA_HOME", r.join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", r.join("config"));
+        fs::create_dir_all(r.join("config/steam-fan")).unwrap();
+        fs::write(r.join("config/steam-fan/secrets.env"), "STEAMGRIDDB_API_KEY=test\n").unwrap();
+        let png = {
+            let mut b = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(2, 3).write_to(&mut b, image::ImageFormat::Png).unwrap();
+            b.into_inner()
+        };
+        let game = |name: &str| Game {
+            id: format!("fan:Sonic/{name}"), kind: Kind::Fan, rel: format!("Sonic/{name}"), system: String::new(), name: name.into(), version: String::new(),
+            group: "Sonic".into(), program: String::new(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+        };
+
+        // the server and SteamGridDB in one: what the server has, and everything that was asked
+        type Has = BTreeMap<String, Vec<(Art, i64)>>;
+        let games = Arc::new(Mutex::new(vec![game("World"), game("Unknown"), game("Covered")]));
+        let has = Arc::new(Mutex::new(Has::from([
+            ("fan:Sonic/World".to_string(), vec![(Art::Hero, 1_700_000_000)]), // picked by hand
+            ("fan:Sonic/Covered".to_string(), vec![(Art::Cover, 1_700_000_000)]),
+        ])));
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::env::set_var("SF_TEST_SGDB", format!("{base}/sgdb"));
+        // SteamGridDB's next answers that never come (Wi-Fi)
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        // the banner's picture never gets here
+        let weak = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let weak2 = weak.clone();
+        let (games2, has2, asked2, lost2, pic, at) = (games.clone(), has.clone(), asked.clone(), lost.clone(), png.clone(), base.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut line, mut size) = (String::new(), String::new(), 0);
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut sent = vec![0; size];
+                r.read_exact(&mut sent).unwrap();
+                let what = first.rsplit_once(' ').unwrap().0.to_string();
+                asked2.lock().unwrap().push(what.clone());
+                if what.contains("/sgdb/") && lost2.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    lost2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+                // (one that's there but can't be had: the next one is taken)
+                if what.contains("/gone.png") || what.contains("/hero.png") && weak2.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let mut has = has2.lock().unwrap();
+                let id = what.split("id=").nth(1).map(|q| q.split('&').next().unwrap().replace("%3A", ":").replace("%2F", "/")).unwrap_or_default();
+                let found = |d: serde_json::Value| serde_json::json!({ "success": true, "data": d }).to_string().into_bytes();
+                let body = if what.contains("/api/health") {
+                    b"Steam-Fan-Server".to_vec()
+                } else if what.contains("/api/snapshot") {
+                    serde_json::json!({ "games": *games2.lock().unwrap(), "art": *has }).to_string().into_bytes()
+                } else if what.contains("/api/entry") {
+                    serde_json::json!({ "info": crate::artwork::Info::default(), "art": has.get(&id).cloned().unwrap_or_default(), "screenshots": [] }).to_string().into_bytes()
+                } else if what.starts_with("PUT /api/art") {
+                    assert_eq!(sent, pic);
+                    let kind = Art::all().into_iter().find(|a| what.ends_with(&format!("kind={}", a.name()))).unwrap();
+                    has.entry(id).or_default().push((kind, 1_700_000_001));
+                    vec![]
+                } else if what.starts_with("DELETE /api/art") {
+                    has.entry(id).or_default().retain(|(k, _)| !what.ends_with(&format!("kind={}", k.name())));
+                    vec![]
+                } else if what.starts_with("GET /api/art") || what.ends_with("/pic.png") || what.ends_with("/hero.png") {
+                    pic.clone()
+                } else if what.contains("/sgdb/search/autocomplete/Unknown") {
+                    found(serde_json::json!([]))
+                } else if what.contains("/sgdb/search/autocomplete/") {
+                    let name = what.rsplit('/').next().unwrap();
+                    found(serde_json::json!([{ "id": 5, "name": name }]))
+                } else {
+                    assert!(what.contains("/game/5"), "{what}");
+                    let one = |name: &str, width: u32| serde_json::json!({ "id": 1, "url": format!("{at}/{name}.png"), "thumb": "", "width": width });
+                    found(if what.contains("/heroes/") { serde_json::json!([one("hero", 3840)]) } else { serde_json::json!([one("huge", 7858), one("gone", 600), one("pic", 600)]) })
+                };
+                drop(has);
+                write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                c.write_all(&body).unwrap();
+            }
+        });
+        let asks = |part: &str| {
+            let l = asked.lock().unwrap().iter().filter(|a| a.contains(part)).cloned().collect::<Vec<_>>();
+            asked.lock().unwrap().clear();
+            l
+        };
+        // the shelf's folder isn't on this PC: only the server knows which pictures there are
+        let s = |p: &str| r.join(p).to_string_lossy().into_owned();
+        let cfg = Config { shelf: s("none"), fan_local: s("pc"), steam_root: s("steam"), servers: vec![base], ..Default::default() };
+        let mut db = Db::in_memory().unwrap();
+
+        let rep = update_art(&cfg, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.not_found, rep.errors), (1, 1, vec![]));
+        let mut sent = asks("PUT ");
+        sent.sort();
+        let put = |k: &str| format!("PUT /api/art?id=fan%3ASonic%2FWorld&kind={k}");
+        assert_eq!(sent, [put("cover"), put("icon"), put("logo"), put("wide")], "the banner that was picked stays");
+        assert_eq!(fs::read(artwork::local(&game("World"), Art::Cover).unwrap()).unwrap(), png);
+
+        // each game is looked up once, unless it's asked for again
+        let rep = update_art(&cfg, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.not_found, asks("/sgdb/")), (0, 0, vec![]));
+        // (then by its name: a match kept from before may be another game)
+        db.set_art_lookup("fan:Sonic/Unknown", Some(5)).unwrap();
+        update_art(&cfg, &mut db, true, |_| {}).unwrap();
+        assert_eq!(asks("/sgdb/"), ["GET /sgdb/search/autocomplete/Unknown"]);
+
+        // no connection at all: said, and asked no more; the game isn't put down as looked up
+        lost.store(3, std::sync::atomic::Ordering::SeqCst);
+        games.lock().unwrap().push(game("Later"));
+        let rep = update_art(&cfg, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.errors.len(), db.art_lookup("fan:Sonic/Later"), db.art_unfinished("fan:Sonic/Later")), (0, 1, None, true));
+        assert_eq!(asks("/sgdb/").len(), 3);
+        assert_eq!(update_art(&cfg, &mut db, false, |_| {}).unwrap().fetched, 1);
+        asks("");
+
+        // one picture didn't get here: the game has a cover then, but the rest is still fetched
+        weak.store(true, std::sync::atomic::Ordering::SeqCst);
+        games.lock().unwrap().push(game("Weak"));
+        let rep = update_art(&cfg, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.errors.len(), has.lock().unwrap()["fan:Sonic/Weak"].len()), (1, 1, 4));
+        weak.store(false, std::sync::atomic::Ordering::SeqCst);
+        asks("");
+        let rep = update_art(&cfg, &mut db, false, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.errors, asks("PUT ")), (1, vec![], vec!["PUT /api/art?id=fan%3ASonic%2FWeak&kind=hero".to_string()]));
+        assert_eq!((update_art(&cfg, &mut db, false, |_| {}).unwrap().fetched, asks("/sgdb/")), (0, vec![]));
+
+        // a cover taken away here, still waiting to be sent, isn't found again meanwhile
+        has.lock().unwrap().remove("fan:Sonic/World");
+        fs::remove_dir_all(artwork::cache_dir(&game("World"))).unwrap();
+        crate::pending::add(crate::pending::Change::Art { id: "fan:Sonic/World".into(), own: false, art: Art::Cover }).unwrap();
+        refresh_art(&cfg, &db, &[game("World")], true, true, |_| {});
+        assert_eq!(asks("/sgdb/"), Vec::<String>::new());
+
+        // a game added to the server gets its pictures right away, and only that one is looked up
+        games.lock().unwrap().push(game("Added"));
+        let mut said = vec![];
+        crate::remote::read_added(&cfg, &mut db, &mut |s| said.push(s.to_string())).unwrap();
+        assert!(asks("/sgdb/search").iter().all(|a| a.ends_with("/Added")));
+        assert_eq!(has.lock().unwrap()["fan:Sonic/Added"].len(), 5);
+        assert!(said.contains(&"looking up Added on SteamGridDB".to_string()), "{said:?}");
+
+        // no key on this PC: nobody is asked
+        fs::remove_file(r.join("config/steam-fan/secrets.env")).unwrap();
+        has.lock().unwrap().remove("fan:Sonic/Covered");
+        let rep = update_art(&cfg, &mut db, true, |_| {}).unwrap();
+        assert_eq!((rep.fetched, rep.not_found, asks("/sgdb/")), (0, 0, vec![]));
+
+        for v in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "SF_TEST_SGDB"] {
+            std::env::remove_var(v);
+        }
+    }
+
+    #[test]
+    fn steam_syncs_take_turns_across_programs() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::env::set_var("XDG_DATA_HOME", r.join("data"));
+        let s = |p: &str| r.join(p).to_string_lossy().into_owned();
+        fs::create_dir_all(r.join("shelf/fangames/Mario/SM63")).unwrap();
+        fs::write(r.join("shelf/fangames/Mario/SM63/sm63.exe"), b"MZ").unwrap();
+        fs::create_dir_all(r.join("steam/userdata/7/config")).unwrap();
+        let cfg = Config { shelf: s("shelf"), fan_local: s("pc"), steam_root: s("steam"), ..Default::default() };
+        // another Steam-Fan program is syncing: it holds the lock a moment longer
+        let dir = crate::config::data_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let other = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("steam-sync.lock")).unwrap();
+        other.lock().unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(other);
+        });
+        let start = std::time::Instant::now();
+        let mut db = Db::in_memory().unwrap();
+        let out = sync_to_steam(&cfg, &mut db, &[], false, false, |_| {}).unwrap();
+        assert!(start.elapsed() >= std::time::Duration::from_millis(350), "it waited for the other one");
+        assert_eq!(out.steam.added, ["fan:Mario/SM63"]);
+        held.join().unwrap();
+        std::env::remove_var("XDG_DATA_HOME");
+    }
+
+    #[test]
+    fn rename_title_folder_and_versions_keeps_the_steam_entry() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::env::set_var("XDG_DATA_HOME", r.join("data"));
+        let s = |p: &str| r.join(p).to_string_lossy().into_owned();
+        for v in ["0.0.1", "V2"] {
+            fs::create_dir_all(r.join(format!("shelf/fangames/Sonic/Sonic Battle HD/{v}"))).unwrap();
+            fs::write(r.join(format!("shelf/fangames/Sonic/Sonic Battle HD/{v}/sb.exe")), b"MZ").unwrap();
+        }
+        fs::write(r.join("shelf/fangames/Sonic/Sonic Battle HD").join(shelf::VERSIONS_MARKER), "").unwrap();
+        fs::create_dir_all(r.join("steam/userdata/7/config")).unwrap();
+        let cfg = Config { shelf: s("shelf"), fan_local: s("pc/NonSteam"), steam_root: s("steam"), ..Default::default() };
+        let mut db = Db::in_memory().unwrap();
+        let out = sync_to_steam(&cfg, &mut db, &[], false, false, |_| {}).unwrap();
+        assert_eq!(out.steam.added, ["fan:Sonic/Sonic Battle HD"]);
+        let before = steam::shortcut_ids(&cfg)["fan:Sonic/Sonic Battle HD"];
+        let title = |db: &Db, id: &str| titles(db.games().unwrap()).into_iter().find(|x| x.id() == id).unwrap();
+
+        // all at once: a version's name, the folder's, and a title that isn't the folder's name
+        let t0 = title(&db, "fan:Sonic/Sonic Battle HD");
+        let first = t0.versions.iter().find(|v| v.version == "0.0.1").unwrap().id.clone();
+        let id = rename(&cfg, &mut db, &t0, "Sonic Battle HD: Team Versus", "Sonic Battle", &[(first, "V1".into())]).unwrap();
+        assert_eq!(id, "fan:Sonic/Sonic Battle");
+        assert!(r.join("shelf/fangames/Sonic/Sonic Battle/V1/sb.exe").exists());
+        assert!(r.join("shelf/fangames/Sonic/Sonic Battle/V2/sb.exe").exists());
+        assert!(!r.join("shelf/fangames/Sonic/Sonic Battle HD").exists());
+        let t1 = title(&db, &id);
+        assert_eq!(t1.game.name, "Sonic Battle", "the folder's name");
+        assert_eq!(title_of(&t1.game), "Sonic Battle HD: Team Versus", "shown with its title");
+
+        // Steam: the same entry (play time stays), named with the title
+        let out = sync_to_steam(&cfg, &mut db, &[], false, false, |_| {}).unwrap();
+        assert!(out.steam.added.is_empty() && out.steam.removed.is_empty(), "{out:?}");
+        assert_eq!(steam::shortcut_ids(&cfg)[&id], before);
+        let mut g = t1.game.clone();
+        g.program = "sb.exe".into();
+        assert_eq!(wanted(&cfg, &g, None).unwrap().name, "Sonic Battle HD: Team Versus");
+
+        // a title that's the folder's name again: no title of its own; nothing moves
+        let id2 = rename(&cfg, &mut db, &t1, "Sonic Battle", "Sonic Battle", &[]).unwrap();
+        assert_eq!(id2, id);
+        let t2 = title(&db, &id);
+        assert_eq!(crate::artwork::info(&t2.game).title, "");
+        assert_eq!(title_of(&t2.game), "Sonic Battle");
+        assert!(rename(&cfg, &mut db, &t2, "x", " ", &[]).is_err(), "a folder needs a name");
+        std::env::remove_var("XDG_DATA_HOME");
+    }
+
     #[test]
     fn game_becomes_one_of_its_versions() {
         let _env = crate::env_lock();
@@ -1083,6 +1738,32 @@ mod tests {
         assert!(r.join("shelf/fangames/Sonic/Sonic Network Land/v96/snl.exe").exists());
         let g = db.games().unwrap().pop().unwrap();
         assert_eq!((g.name.as_str(), g.version.as_str()), ("Sonic Network Land", "v96"));
+    }
+
+    /// A game taken off the shelf and added again under the same name: what was remembered of the
+    /// old copy (no program, or another one) doesn't count for the new one.
+    #[test]
+    fn a_new_copy_gets_its_own_program() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::env::set_var("XDG_DATA_HOME", r.join("data"));
+        let s = |p: &str| r.join(p).to_string_lossy().into_owned();
+        let cfg = Config { shelf: s("shelf"), fan_local: s("pc"), recomp_local: s("rec"), nonsteam_local: s("non"), rom_local: s("rom"), steam_root: s("steam"), ..Default::default() };
+        let dir = r.join("shelf/fangames/Sonic/Solo");
+        let mut db = Db::in_memory().unwrap();
+        let mut put = |file: &str| {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), b"MZ").unwrap();
+            refresh_after_adding(&cfg, &mut db, &dir).unwrap();
+            let mut games = db.games().unwrap();
+            find_programs(&cfg, &db, &mut games, &[], false, |_| {}).unwrap();
+            db.games().unwrap()[0].program.clone()
+        };
+        assert_eq!(put("readme.txt"), "");
+        assert_eq!(put("solo.exe"), "solo.exe", "nothing was found in the old copy");
+        assert_eq!(put("solo2.exe"), "solo2.exe", "the old copy's program is gone");
     }
 
     #[test]

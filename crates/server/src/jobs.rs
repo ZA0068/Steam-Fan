@@ -1,10 +1,13 @@
 //! Long work (downloads, unpacking, reading the shelf, checksums) runs on its own
 //! thread. Clients see it through `GET /api/jobs` and can stop it.
+//!
+//! Heavy work waits in line (`queue`): a few at once, the rest start when one finishes.
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use steam_fan_core::queue::{self, Line};
 use steam_fan_core::transfer::{Cancel, Progress};
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -13,6 +16,8 @@ pub struct JobView {
     pub title: String,
     /// The game it works on, if any: one job per game at a time.
     pub game: Option<String>,
+    /// In line: not started yet.
+    pub waiting: bool,
     pub status: String,
     pub done_bytes: u64,
     pub total_bytes: u64,
@@ -25,11 +30,17 @@ pub struct JobView {
     pub finished: Option<u64>,
 }
 
-#[derive(Default)]
 pub struct Jobs {
     next: AtomicU64,
     list: Arc<Mutex<Vec<JobView>>>,
     cancels: Arc<Mutex<HashMap<u64, Cancel>>>,
+    line: Arc<Line>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Jobs { next: AtomicU64::new(0), list: Arc::default(), cancels: Arc::default(), line: Line::new(queue::AT_ONCE) }
+    }
 }
 
 /// Handed to the work: report progress, check for Stop.
@@ -68,11 +79,31 @@ impl Ctx {
 }
 
 impl Jobs {
-    /// Start work on its own thread. Refused if a job for the same game is still running.
+    /// Start work on its own thread now. Refused if a job for the same game is still running.
     pub fn spawn(
         &self,
         title: &str,
         game: Option<&str>,
+        work: impl FnOnce(Ctx) -> anyhow::Result<String> + Send + 'static,
+    ) -> anyhow::Result<u64> {
+        self.start(title, game, false, work)
+    }
+
+    /// Heavy work: it waits in line for its turn.
+    pub fn queue(
+        &self,
+        title: &str,
+        game: Option<&str>,
+        work: impl FnOnce(Ctx) -> anyhow::Result<String> + Send + 'static,
+    ) -> anyhow::Result<u64> {
+        self.start(title, game, true, work)
+    }
+
+    fn start(
+        &self,
+        title: &str,
+        game: Option<&str>,
+        heavy: bool,
         work: impl FnOnce(Ctx) -> anyhow::Result<String> + Send + 'static,
     ) -> anyhow::Result<u64> {
         let mut list = self.list.lock().unwrap();
@@ -82,7 +113,8 @@ impl Jobs {
             }
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        list.push(JobView { id, title: title.into(), game: game.map(String::from), status: "starting".into(), started: now(), ..Default::default() });
+        let status = if heavy { "waiting in line" } else { "starting" };
+        list.push(JobView { id, title: title.into(), game: game.map(String::from), waiting: heavy, status: status.into(), started: now(), ..Default::default() });
         // keep the 50 newest finished jobs
         let finished: Vec<u64> = list.iter().filter(|j| j.done).map(|j| j.id).collect();
         if finished.len() > 50 {
@@ -96,9 +128,28 @@ impl Jobs {
         let cancels = self.cancels.clone();
         let title = title.to_string();
         eprintln!("[job {id}] {title}");
+        let line = heavy.then(|| self.line.clone());
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(ctx.clone())))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the job crashed")));
+            let turn = match &line {
+                Some(line) => match line.wait(id, &ctx.cancel, |ahead| ctx.status(&queue::waiting_text(ahead))) {
+                    Some(t) => {
+                        ctx.update(|j| {
+                            j.waiting = false;
+                            j.status = "starting".into();
+                        });
+                        Some(t)
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            let res = if line.is_some() && turn.is_none() {
+                Err(anyhow::anyhow!("stopped before it started"))
+            } else {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(ctx.clone()))).unwrap_or_else(|_| Err(anyhow::anyhow!("the job crashed")))
+            };
+            // the next one in line starts now
+            drop(turn);
             let stopped = ctx.cancel.is_cancelled();
             match &res {
                 Ok(m) => eprintln!("[job {id}] done: {m}"),
@@ -106,6 +157,7 @@ impl Jobs {
             }
             ctx.update(|j| {
                 j.done = true;
+                j.waiting = false;
                 j.finished = Some(now());
                 match res {
                     Ok(m) => {

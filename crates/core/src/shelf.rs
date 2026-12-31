@@ -3,6 +3,7 @@
 //! ```text
 //! <shelf>/fangames/<group>/<game>              fan games (group = Sonic, Kirby, ...)
 //! <shelf>/fangames/<group>/<subgroup>/<game>
+//! <shelf>/recomps/<group>/<game>               console games made into PC programs
 //! <shelf>/nonsteam/<group>/<game>              other non-Steam games, same layout
 //! <shelf>/roms/<system>/<games_dir>/<game>     emulator games (system = wii, WIIU, Switch, ...)
 //! <shelf>/steam/<appid>/                       Steam games archived by SteamCMD on the NAS
@@ -24,6 +25,8 @@ use std::sync::OnceLock;
 pub enum Kind {
     Fan,
     NonSteam,
+    /// A console game made into a PC program (`recomps`).
+    Recomp,
     Rom,
     Steam,
 }
@@ -33,6 +36,7 @@ impl Kind {
         match self {
             Kind::Fan => "fan",
             Kind::NonSteam => "nonsteam",
+            Kind::Recomp => "recomp",
             Kind::Rom => "rom",
             Kind::Steam => "steam",
         }
@@ -41,6 +45,7 @@ impl Kind {
         match self {
             Kind::Fan => "fangames",
             Kind::NonSteam => "nonsteam",
+            Kind::Recomp => "recomps",
             Kind::Rom => "roms",
             Kind::Steam => "steam",
         }
@@ -49,12 +54,19 @@ impl Kind {
         match self {
             Kind::Fan => "Fan games",
             Kind::NonSteam => "Non-Steam games",
+            Kind::Recomp => "Recomps",
             Kind::Rom => "Emulator games",
             Kind::Steam => "Steam archive",
         }
     }
-    pub fn all() -> [Kind; 4] {
-        [Kind::Fan, Kind::NonSteam, Kind::Rom, Kind::Steam]
+    pub fn all() -> [Kind; 5] {
+        [Kind::Fan, Kind::NonSteam, Kind::Recomp, Kind::Rom, Kind::Steam]
+    }
+    /// Kinds whose games are programs of their own, kept as `<folder>/<group>/<game>` and maybe in
+    /// versions: not an emulator's games, and not Steam's.
+    pub const PROGRAMS: [Kind; 3] = [Kind::Fan, Kind::NonSteam, Kind::Recomp];
+    pub fn is_program(self) -> bool {
+        Kind::PROGRAMS.contains(&self)
     }
     pub fn from_prefix(s: &str) -> Option<Kind> {
         Kind::all().into_iter().find(|k| k.prefix() == s)
@@ -161,7 +173,7 @@ impl Game {
     pub fn shelf_path(&self, cfg: &Config) -> PathBuf {
         let root = cfg.shelf();
         match self.kind {
-            Kind::Fan | Kind::NonSteam => root.join(self.kind.folder()).join(&self.rel),
+            Kind::Fan | Kind::NonSteam | Kind::Recomp => root.join(self.kind.folder()).join(&self.rel),
             Kind::Rom => rom_games_root(&root.join("roms").join(&self.system), cfg.emulator(&self.system))
                 .join(&self.rel),
             Kind::Steam => root.join("steam").join(self.appid.to_string()),
@@ -174,6 +186,7 @@ impl Game {
         match self.kind {
             Kind::Fan => expand(&cfg.fan_local).join(&self.rel),
             Kind::NonSteam => expand(&cfg.nonsteam_local).join(&self.rel),
+            Kind::Recomp => expand(&cfg.recomp_local).join(&self.rel),
             Kind::Rom => expand(&cfg.rom_local).join(&self.system).join(&self.rel),
             Kind::Steam => PathBuf::new(),
         }
@@ -183,8 +196,7 @@ impl Game {
     pub fn save_path(&self, cfg: &Config) -> PathBuf {
         let s = cfg.saves_root();
         match self.kind {
-            Kind::Fan => s.join("fangames").join(&self.rel),
-            Kind::NonSteam => s.join("nonsteam").join(&self.rel),
+            Kind::Fan | Kind::NonSteam | Kind::Recomp => s.join(self.kind.folder()).join(&self.rel),
             Kind::Rom => s.join("emulators").join(&self.system),
             Kind::Steam => s.join("steam").join(self.appid.to_string()),
         }
@@ -271,9 +283,14 @@ fn ignore_re() -> &'static Regex {
 fn bad_words() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)launcher|config|setting|setup|install|editor|server|dedicated|crash|update|patch|tool|debug")
+        Regex::new(r"(?i)launcher|config|setting|setup|install|editor|server|dedicated|crash|update|patch|tool|debug|benchmark")
             .unwrap()
     })
+}
+
+/// Named like something that belongs to a game (its launcher, an editor), not the game.
+pub fn is_helper(name: &str) -> bool {
+    bad_words().is_match(name)
 }
 
 pub fn is_windows_program(name: &str) -> bool {
@@ -287,6 +304,31 @@ pub fn is_program(name: &str) -> bool {
     is_windows_program(name) || is_linux_program(name)
 }
 
+/// Many Linux programs have no file ending (`smm2recomp`, `Super3D`); a version number isn't one
+/// (but `libz.so.1` is a library).
+pub fn no_ending(name: &str) -> bool {
+    !name.contains(".so.") && Path::new(name).extension().is_none_or(|x| x.to_string_lossy().starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Is this file a Linux program, whatever it's called?
+pub fn is_native(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"\x7fELF"
+}
+
+/// The Linux programs without a file ending right inside a folder.
+fn natives(path: &Path, items: &[Entry]) -> Vec<PathBuf> {
+    items.iter().filter(|e| e.is_file && no_ending(&e.name)).map(|e| path.join(&e.name)).filter(|p| is_native(p)).collect()
+}
+
+/// Does this folder have a program right inside?
+pub fn top_program(path: &Path, items: &[Entry]) -> bool {
+    items.iter().any(|e| e.is_file && is_program(&e.name)) || !natives(path, items).is_empty()
+}
+
+/// (Only programs known by their name: a game with Linux builds in folders of their own stays the
+/// one game it is.)
 fn has_top_program(path: &Path) -> bool {
     listing(path).map(|l| l.iter().any(|e| e.is_file && is_program(&e.name))).unwrap_or(false)
 }
@@ -300,7 +342,7 @@ const BUILD_DIRS: [&str; 14] = [
 /// A game: a program sits directly inside, or the programs inside are all in
 /// build folders like `bin/`, or fewer than two subfolders have programs.
 pub fn is_game_folder(path: &Path, items: &[Entry]) -> bool {
-    if items.iter().any(|e| e.is_file && is_program(&e.name)) {
+    if top_program(path, items) {
         return true;
     }
     // Unreal games: Binaries/ + Engine/ + <Name>Game/ (UDK), or Engine/ + <Name>/Binaries/ (UE4)
@@ -557,7 +599,28 @@ pub fn pick_program(game_path: &Path, game_name: &str) -> Option<(String, Platfo
             None
         };
     }
-    let all = programs_in(game_path);
+    // a recomp says itself what to start
+    if let Some(p) = crate::recomps::card(game_path).and_then(|c| c.program(game_path)) {
+        let plat = if is_windows_program(&p) { Platform::Windows } else { Platform::Linux };
+        return Some((p, plat));
+    }
+    let mut all = programs_in(game_path);
+    // Linux programs without a file ending count when nothing else is right inside: a program
+    // deeper down is then a helper's (Python brings some for Windows)
+    let native = !all.iter().any(|(p, _)| p.parent() == Some(game_path));
+    if native {
+        let items = listing(game_path).unwrap_or_default();
+        let mut top = natives(game_path, &items);
+        // nothing at all: in the one folder it has (`game_linux/game`)
+        let mut dirs = items.iter().filter(|e| e.is_dir);
+        if let (true, true, Some(d), None) = (top.is_empty(), all.is_empty(), dirs.next(), dirs.next()) {
+            let d = game_path.join(&d.name);
+            top = natives(&d, &listing(&d).unwrap_or_default());
+        }
+        if !top.is_empty() {
+            all = top.into_iter().map(|p| (fs::metadata(&p).map(|m| m.len()).unwrap_or(0), p)).map(|(n, p)| (p, n)).collect();
+        }
+    }
     if all.is_empty() {
         return None;
     }
@@ -579,7 +642,7 @@ pub fn pick_program(game_path: &Path, game_name: &str) -> Option<(String, Platfo
     };
     let best = pool.iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
     let rel = best.0.strip_prefix(game_path).ok()?.to_string_lossy().into_owned();
-    let plat = if is_linux_program(&rel) { Platform::Linux } else { Platform::Windows };
+    let plat = if is_windows_program(&rel) { Platform::Windows } else { Platform::Linux };
     Some((rel, plat))
 }
 
@@ -616,6 +679,10 @@ pub struct GroupScan {
     /// Subfolders that are groups themselves (name, date).
     pub subgroups: Vec<(String, i64)>,
     pub games: Vec<Game>,
+    /// The folders games can be put in (`fangames/Sonic`, `fangames/Sonic/Classic`), relative
+    /// to the shelf, empty ones too.
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 impl GroupScan {
@@ -652,12 +719,19 @@ fn stem_name(file: &str) -> String {
     Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| file.to_string())
 }
 
-/// Read one group folder of `fangames/` or `nonsteam/`.
+/// Read one group folder of `fangames/`, `nonsteam/` or `recomps/`.
 pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Result<GroupScan> {
     let gpath = shelf.join(kind.folder()).join(group);
     let mut games = Vec::new();
     let mut subgroups = Vec::new();
-    for e in listing(&gpath)? {
+    let mut folders = vec![format!("{}/{group}", kind.folder())];
+    let items = listing(&gpath)?;
+    // a recomp put right in `recomps/` by hand, without a group
+    if kind == Kind::Recomp && top_program(&gpath, &items) {
+        let games = vec![blank(kind, "", group.into(), group.into(), kind.label().into())];
+        return Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders: vec![] });
+    }
+    for e in items {
         let epath = gpath.join(&e.name);
         if e.is_file {
             if is_program(&e.name) {
@@ -670,6 +744,37 @@ pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Res
         }
         let items = listing(&epath)?;
         let marked = |m: &str| items.iter().any(|x| x.is_file && x.name == m);
+        if marked(COLLECTION_MARKER) && !marked(VERSIONS_MARKER) && !top_program(&epath, &items) {
+            // a folder of different games (Sonic - Infinity Engine), or one made in the app:
+            // a folder even with one game in it, or none yet
+            subgroups.push((e.name.clone(), mtime(&epath)));
+            folders.push(format!("{}/{group}/{}", kind.folder(), e.name));
+            let sub = format!("{group}/{}", e.name);
+            for g in &items {
+                if g.is_file {
+                    if is_program(&g.name) {
+                        games.push(blank(kind, "", format!("{sub}/{}", g.name), stem_name(&g.name), e.name.clone()));
+                    }
+                    continue;
+                }
+                if !g.is_dir {
+                    continue;
+                }
+                let gp = epath.join(&g.name);
+                // one game in versions only when it says so: an unmarked folder here is one game
+                if gp.join(VERSIONS_MARKER).is_file() {
+                    subgroups.push((format!("{}/{}", e.name, g.name), mtime(&gp)));
+                    for v in listing(&gp)?.iter().filter(|v| v.is_dir && !NOT_VERSIONS.contains(&v.name.to_lowercase().as_str())) {
+                        let mut x = blank(kind, "", format!("{sub}/{}/{}", g.name, v.name), g.name.clone(), e.name.clone());
+                        x.version = v.name.clone();
+                        games.push(x);
+                    }
+                } else {
+                    games.push(blank(kind, "", format!("{sub}/{}", g.name), g.name.clone(), e.name.clone()));
+                }
+            }
+            continue;
+        }
         let versions = marked(VERSIONS_MARKER) || (!marked(COLLECTION_MARKER) && !is_game_folder(&epath, &items));
         if versions {
             // Sonic World/{Release 1 ... Release 10, DX 1.2.4}: one game, several versions
@@ -679,40 +784,60 @@ pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Res
                 g.version = v.name.clone();
                 games.push(g);
             }
-        } else if is_game_folder(&epath, &items) {
-            games.push(blank(kind, "", format!("{group}/{}", e.name), e.name.clone(), group.into()));
         } else {
-            subgroups.push((e.name.clone(), mtime(&epath)));
-            for g in items {
-                if g.is_dir || (g.is_file && is_program(&g.name)) {
-                    let name = if g.is_file { stem_name(&g.name) } else { g.name.clone() };
-                    games.push(blank(kind, "", format!("{group}/{}/{}", e.name, g.name), name, e.name.clone()));
-                }
-            }
+            // a game (also one marked as a folder of games that has a program of its own)
+            games.push(blank(kind, "", format!("{group}/{}", e.name), e.name.clone(), group.into()));
         }
     }
-    Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games })
+    Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders })
 }
 
 /// Read one system folder of `roms/`.
 pub fn read_rom_system(shelf: &Path, system: &str, emu: &Emulator) -> std::io::Result<GroupScan> {
     let sdir = shelf.join("roms").join(system);
     let root = rom_games_root(&sdir, Some(emu));
-    let mut games = Vec::new();
     let exts: Vec<String> = emu.extensions.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect();
-    for e in listing(&root)? {
+    let mut scan = GroupScan {
+        path: root.strip_prefix(shelf).unwrap_or(&root).to_string_lossy().into_owned(),
+        mtime: mtime(&root),
+        subgroups: vec![],
+        games: vec![],
+        folders: vec![format!("roms/{system}")],
+    };
+    read_rom_folder(&root, "", system, emu, &exts, &mut scan)?;
+    Ok(scan)
+}
+
+/// The games in a system's games folder, or in a folder made inside it (`Mario`, `Mario/3D`):
+/// a folder holding the marker is a folder of games, any other folder is a game.
+fn read_rom_folder(dir: &Path, sub: &str, system: &str, emu: &Emulator, exts: &[String], scan: &mut GroupScan) -> std::io::Result<()> {
+    let rel = |name: &str| if sub.is_empty() { name.to_string() } else { format!("{sub}/{name}") };
+    for e in listing(dir)? {
         if emu.skip.iter().any(|s| !s.is_empty() && e.name.contains(s.as_str())) {
             continue;
         }
         let is_rom_file = e.is_file
             && Path::new(&e.name).extension().map_or(false, |x| exts.contains(&x.to_string_lossy().to_lowercase()));
-        if e.is_dir || is_rom_file {
-            let name = if e.is_file { stem_name(&e.name) } else { e.name.clone() };
-            games.push(blank(Kind::Rom, system, e.name.clone(), name, system.to_string()));
+        if e.is_dir {
+            let p = dir.join(&e.name);
+            // two folders deep inside a system at most, like fan games
+            if sub.matches('/').count() < 1 && p.join(COLLECTION_MARKER).is_file() {
+                let path = rel(&e.name);
+                scan.subgroups.push((path.clone(), mtime(&p)));
+                scan.folders.push(format!("roms/{system}/{path}"));
+                read_rom_folder(&p, &path, system, emu, exts, scan)?;
+                continue;
+            }
+            // an update or DLC without that in its name: it says so itself
+            if emu.uses == "cemu" && crate::extras::wiiu::is_extra(&p) {
+                continue;
+            }
+            scan.games.push(blank(Kind::Rom, system, rel(&e.name), e.name.clone(), system.to_string()));
+        } else if is_rom_file {
+            scan.games.push(blank(Kind::Rom, system, rel(&e.name), stem_name(&e.name), system.to_string()));
         }
     }
-    let rel_root = root.strip_prefix(shelf).unwrap_or(&root).to_string_lossy().into_owned();
-    Ok(GroupScan { path: rel_root, mtime: mtime(&root), subgroups: vec![], games })
+    Ok(())
 }
 
 /// Read `steam/`: one manifest per archived game.
@@ -739,7 +864,7 @@ pub fn read_steam_archive(shelf: &Path) -> std::io::Result<GroupScan> {
             (p, t)
         })
         .collect();
-    Ok(GroupScan { path: "steam".into(), mtime: mtime(&root), subgroups, games })
+    Ok(GroupScan { path: "steam".into(), mtime: mtime(&root), subgroups, games, folders: vec![] })
 }
 
 /// Systems in `roms/` that have no emulator in the settings.
@@ -772,7 +897,7 @@ impl Source {
 pub fn sources(cfg: &Config) -> std::io::Result<Vec<Source>> {
     let shelf = cfg.shelf();
     let mut out = Vec::new();
-    for kind in [Kind::Fan, Kind::NonSteam] {
+    for kind in Kind::PROGRAMS {
         if let Ok(l) = listing(&shelf.join(kind.folder())) {
             out.extend(l.into_iter().filter(|e| e.is_dir).map(|e| Source::Group(kind, e.name)));
         }

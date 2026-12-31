@@ -68,10 +68,15 @@ pub fn icon_for(cfg: &crate::config::Config, g: &Game) -> Option<PathBuf> {
     if out.exists() {
         return Some(out);
     }
-    let src = g.shelf_path(cfg);
+    // with a server the shelf folder isn't used (the server sends its icons): looking there
+    // anyway took minutes when it's a mount that fails, a few seconds for each game
+    let src = if cfg.server_mode() { g.local_path(cfg) } else { g.shelf_path(cfg) };
+    if !src.exists() {
+        return None;
+    }
     let dir = if src.is_file() { src.parent()?.to_path_buf() } else { src.clone() };
     let mut img = None;
-    if matches!(g.kind, Kind::Fan | Kind::NonSteam) && g.program.to_lowercase().ends_with(".exe") {
+    if g.kind.is_program() && g.program.to_lowercase().ends_with(".exe") {
         let exe = if src.is_file() { src.clone() } else { src.join(&g.program) };
         img = exe_icon(&exe).ok();
     }

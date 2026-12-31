@@ -104,6 +104,131 @@ pub fn cache_dir(g: &Game) -> PathBuf {
     crate::config::data_dir().join("art").join(format!("{:08x}", crc32fast::hash(g.title_id().as_bytes())))
 }
 
+/// Move what's in `src` into `dst`: its files (pictures, info) and its screenshots, each only
+/// where `dst` has none of that name yet; `skip` names stay. `src` is removed when it's left empty.
+pub(crate) fn merge_into(src: &Path, dst: &Path, skip: &[&str]) -> Result<()> {
+    let Ok(items) = listing(src) else { return Ok(()) };
+    for e in items.iter().filter(|e| !skip.contains(&e.name.as_str())) {
+        let (a, b) = (src.join(&e.name), dst.join(&e.name));
+        if e.is_file {
+            if !b.exists() {
+                fs::create_dir_all(dst)?;
+                fs::rename(&a, &b).with_context(|| format!("cannot move {} to {}", a.display(), b.display()))?;
+            }
+        } else if e.is_dir && e.name == "screenshots" {
+            if b.exists() {
+                merge_into(&a, &b, &[])?;
+            } else {
+                fs::create_dir_all(dst)?;
+                fs::rename(&a, &b).with_context(|| format!("cannot move {} to {}", a.display(), b.display()))?;
+            }
+        }
+    }
+    let _ = fs::remove_dir(src);
+    Ok(())
+}
+
+/// The game's checksums and the notes about its mods: they stay with the version they're about.
+const OF_THE_FILES: [&str; 2] = [crate::integrity::FILE, crate::mods::NOTES];
+
+fn move_notes(from: &Path, to: &Path) {
+    for f in OF_THE_FILES {
+        move_file(&from.join(f), &to.join(f));
+    }
+}
+
+fn move_file(a: &Path, b: &Path) {
+    if a.is_file() && !b.exists() && b.parent().map_or(false, |p| fs::create_dir_all(p).is_ok()) {
+        let _ = fs::rename(a, b);
+    }
+}
+
+/// A game moved (`g` became `ng`, `library::relocate`): its pictures, info, screenshots and
+/// checksums follow, to where they belong now.
+/// * `title_there`: `ng` is a version of a game that was already there (its pictures stay the game's)
+/// * `last`: `g` was the last version of its game
+pub(crate) fn carry(cfg: &Config, g: &Game, ng: &Game, title_there: bool, last: bool) -> Result<()> {
+    use crate::library::move_path;
+    use crate::own;
+    let (old_t, new_t) = (shelf_dir(cfg, g), shelf_dir(cfg, ng));
+    match (g.version.is_empty(), ng.version.is_empty()) {
+        // a game, moved or renamed
+        (true, true) => {
+            move_path(&old_t, &new_t)?;
+            let _ = move_path(&cache_dir(g), &cache_dir(ng));
+        }
+        // a game becoming a version
+        (true, false) => {
+            if old_t == new_t {
+                // of itself: its pictures stay the game's, its checksums are the version's
+                move_notes(&old_t, &version_dir(cfg, ng));
+            } else if title_there {
+                // of another game: what it had becomes the version's own
+                move_notes(&old_t, &version_dir(cfg, ng));
+                merge_into(&old_t, &own::dir(cfg, ng), &[])?;
+                let _ = move_path(&cache_dir(g), &own::cache(ng));
+            } else {
+                // the first version of a new game: its pictures become the game's
+                move_path(&old_t, &new_t)?;
+                move_notes(&new_t, &version_dir(cfg, ng));
+                let _ = move_path(&cache_dir(g), &cache_dir(ng));
+            }
+        }
+        // a version becoming a game of its own: its own pictures become the game's
+        (false, true) => {
+            let vd = version_dir(cfg, g);
+            move_notes(&vd, &new_t);
+            merge_into(&own::dir(cfg, g), &new_t, &[])?;
+            if last {
+                merge_into(&old_t, &new_t, &[])?;
+            }
+            let _ = fs::remove_dir(&vd);
+            let _ = fs::remove_dir(&old_t);
+            let _ = move_path(&own::cache(g), &cache_dir(ng));
+        }
+        // a version moving to another game (or its game renamed)
+        (false, false) => {
+            let (vd, nvd) = (version_dir(cfg, g), version_dir(cfg, ng));
+            if nvd != vd {
+                move_path(&vd, &nvd)?;
+            }
+            if last && old_t != new_t {
+                if title_there {
+                    merge_into(&old_t, &own::dir(cfg, ng), &[])?;
+                } else {
+                    merge_into(&old_t, &new_t, &[])?;
+                }
+            }
+            let _ = fs::remove_dir(&old_t);
+            let _ = move_path(&own::cache(g), &own::cache(ng));
+        }
+    }
+    Ok(())
+}
+
+/// A folder of versions told it holds different games (`separate`), or the other way round:
+/// each one's pictures, info and screenshots go where they're read from now. Games that had
+/// none of their own keep showing the pictures they showed until now (the old game's).
+/// `art` is the folder's artwork folder; `names` its game folders.
+pub(crate) fn split_art(art: &Path, names: &[String], separate: bool) -> Result<()> {
+    let shared = pictures_in(art);
+    for n in names {
+        let d = art.join(n);
+        if separate {
+            merge_into(&d.join("own"), &d, &[])?;
+            if pictures_in(&d).is_empty() && !shared.is_empty() {
+                fs::create_dir_all(&d)?;
+                for (_, p) in &shared {
+                    let _ = fs::copy(p, d.join(p.file_name().unwrap()));
+                }
+            }
+        } else {
+            merge_into(&d, &d.join("own"), &["own", OF_THE_FILES[0], OF_THE_FILES[1]])?;
+        }
+    }
+    Ok(())
+}
+
 /// Pictures and info that were set on one version (before versions were shown as one game)
 /// become the whole game's, when it has none yet. Returns whether anything was taken.
 pub fn adopt_version_art(cfg: &Config, title: &Game, versions: &[Game]) -> bool {
@@ -340,10 +465,11 @@ pub fn apply_to_steam(cfg: &Config, g: &Game, appid: u32) -> Result<usize> {
     let grid = crate::steam::user_config_dir(&cfg.steam_root())?.join("grid");
     fs::create_dir_all(&grid)?;
     let mut n = 0;
+    let chosen = (g.kind == Kind::Steam).then(|| chosen(cfg, g));
     for art in Art::all() {
         let Some(src) = local(g, art) else { continue };
         // a real Steam game keeps Steam's own art unless you picked something on purpose
-        if g.kind == Kind::Steam && on_shelf(cfg, g, art).is_none() {
+        if chosen.as_ref().is_some_and(|c| !c.contains(&art)) {
             continue;
         }
         let ext = match is_image(&src.to_string_lossy()) {
@@ -365,6 +491,41 @@ pub fn apply_to_steam(cfg: &Config, g: &Game, appid: u32) -> Result<usize> {
     Ok(n)
 }
 
+/// Which of a game's pictures were chosen in the app (those can be taken away again).
+pub fn chosen(cfg: &Config, g: &Game) -> Vec<Art> {
+    let mut v = if crate::pending::waiting(&g.title_id()) {
+        // changed on this PC, not on the shelf yet: what's here
+        Art::all().into_iter().filter(|a| local(g, *a).is_some()).collect()
+    } else if let Some(k) = (!cfg.servers.is_empty()).then(|| crate::remote::art_kinds(g)).flatten() {
+        // with a server: what it said it has (asking again would wait for the network)
+        k
+    } else if cfg.shelf_online() {
+        shelf_pictures(cfg, g).into_iter().map(|(a, _)| a).collect()
+    } else {
+        vec![]
+    };
+    // a Steam game's icon was found in its program: nobody chose it
+    if g.kind == Kind::Steam {
+        v.retain(|a| *a != Art::Icon);
+    }
+    v
+}
+
+/// A picture chosen for a real Steam game was taken away: Steam shows its own again. Only when
+/// the one in Steam's folder is that very picture (`was`), not one set in Steam itself.
+pub fn take_from_steam(cfg: &Config, appid: u32, art: Art, was: &[u8]) -> Result<bool> {
+    let grid = crate::steam::user_config_dir(&cfg.steam_root())?.join("grid");
+    let mut gone = false;
+    for e in EXTS {
+        let p = grid.join(format!("{}.{e}", art.steam_name(appid)));
+        if fs::read(&p).is_ok_and(|b| b == was) {
+            fs::remove_file(&p)?;
+            gone = true;
+        }
+    }
+    Ok(gone)
+}
+
 // ---------------------------------------------------------------- SteamGridDB
 
 fn none<T>() -> Option<T> {
@@ -372,6 +533,14 @@ fn none<T>() -> Option<T> {
 }
 
 const SGDB: &str = "https://www.steamgriddb.com/api/v2";
+
+fn sgdb_url() -> String {
+    #[cfg(test)]
+    if let Ok(u) = std::env::var("SF_TEST_SGDB") {
+        return u;
+    }
+    SGDB.into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SgdbGame {
@@ -415,17 +584,24 @@ fn sgdb_get<T: for<'de> Deserialize<'de>>(path: &str, query: &[(&str, &str)]) ->
     if key.is_empty() {
         bail!("no SteamGridDB API key: add it in Settings (it's kept in {})", secrets::path().display());
     }
-    let mut req = ureq::get(&format!("{SGDB}{path}"))
+    let mut req = ureq::get(&format!("{}{path}", sgdb_url()))
         .set("Authorization", &format!("Bearer {key}"))
         .timeout(std::time::Duration::from_secs(20));
     for (k, v) in query {
         req = req.query(k, v);
     }
-    let r: Resp<T> = match req.call() {
-        Ok(r) => r.into_json()?,
-        Err(ureq::Error::Status(401, _)) => bail!("SteamGridDB refused the API key"),
-        Err(ureq::Error::Status(404, _)) => bail!("not found on SteamGridDB"),
-        Err(_) => bail!("cannot reach SteamGridDB (is the internet connection up?)"),
+    // Wi-Fi drops a connection now and then: a look at every game mustn't end there
+    let mut waits = [1, 3].into_iter();
+    let r: Resp<T> = loop {
+        match req.clone().call() {
+            Ok(r) => break r.into_json()?,
+            Err(ureq::Error::Status(401, _)) => bail!("SteamGridDB refused the API key"),
+            Err(ureq::Error::Status(404, _)) => bail!("not found on SteamGridDB"),
+            Err(_) => match waits.next() {
+                Some(s) => std::thread::sleep(std::time::Duration::from_secs(s)),
+                None => bail!("cannot reach SteamGridDB (is the internet connection up?)"),
+            },
+        }
     };
     if !r.success {
         bail!("SteamGridDB: {}", r.errors.join(", "));
@@ -534,11 +710,43 @@ pub fn find_sgdb(g: &Game) -> Result<Option<SgdbGame>> {
     // SteamGridDB, and the closest name is then a different game ("Adventure Pack Season 2
     // Demo" found a Taiko no Tatsujin pack). Better no picture than a wrong one; the user
     // can still pick any result by hand in the artwork picker.
-    Ok(hits.into_iter().find(|h| same_title(&h.name, &term)))
+    if let Some(hit) = best_hit(hits, &term, &g.group) {
+        return Ok(Some(hit));
+    }
+    match other_and(&term) {
+        Some(other) => Ok(best_hit(sgdb_search(&other)?, &term, &g.group)),
+        None => Ok(None),
+    }
+}
+
+/// The name with "&" for "and", or the other way round: SteamGridDB's search takes them for
+/// different words ("Mario and Luigi" doesn't find "Mario & Luigi").
+fn other_and(term: &str) -> Option<String> {
+    let mut changed = false;
+    let words: Vec<&str> = term
+        .split_whitespace()
+        .map(|w| match w {
+            "&" => (changed = true, "and").1,
+            w if w.eq_ignore_ascii_case("and") => (changed = true, "&").1,
+            w => w,
+        })
+        .collect();
+    changed.then(|| words.join(" "))
+}
+
+/// The result that is this game. "Breath of the Wild" in the group "Legend of Zelda" is there with
+/// its series in front.
+fn best_hit(hits: Vec<SgdbGame>, term: &str, group: &str) -> Option<SgdbGame> {
+    let full = format!("{group} {term}");
+    let at = hits.iter().position(|h| same_title(&h.name, term)).or_else(|| hits.iter().position(|h| !group.is_empty() && squash(&h.name) == squash(&full)))?;
+    hits.into_iter().nth(at)
 }
 
 fn squash(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    // "Mario & Luigi" is also "Mario and Luigi"
+    let s = s.trim().to_lowercase().replace('&', " and ");
+    // "The Legend of Zelda" is also written without its "The"
+    s.strip_prefix("the ").unwrap_or(&s).chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// "Sonic 3 A.I.R." ~ "Sonic 3: Angel Island Revisited"? No. "Sonic Robo Blast 2" ~ "Sonic Robo Blast 2"? Yes.
@@ -555,38 +763,58 @@ pub fn same_title(a: &str, b: &str) -> bool {
     long.contains(short.as_str()) && short.len() * 10 >= long.len() * 9
 }
 
-/// Fill in the pictures a game is missing from SteamGridDB. Returns what was added.
-pub fn auto_fill(cfg: &Config, g: &Game, sgdb_id: Option<u64>) -> Result<(Option<u64>, Vec<Art>)> {
-    let have: Vec<Art> = shelf_pictures(cfg, g).into_iter().map(|(a, _)| a).collect();
+/// What `auto_fill` did.
+#[derive(Debug, Default)]
+pub struct Filled {
+    /// SteamGridDB's entry for the game
+    pub sgdb: Option<u64>,
+    pub added: Vec<Art>,
+    /// A picture that's there didn't get here (a weak connection): to be tried again
+    pub unfinished: bool,
+}
+
+/// Fill in the pictures a game is missing from SteamGridDB, from the entry with its name.
+pub fn auto_fill(cfg: &Config, g: &Game) -> Result<Filled> {
+    let have: Vec<Art> = if cfg.server_mode() {
+        // what the server says it has: its shelf's folder needn't be on this PC, and then every
+        // picture would seem to be missing, and one picked by hand would be replaced
+        crate::remote::art_kinds(g).context("the server hasn't said yet which pictures it has")?
+    } else {
+        shelf_pictures(cfg, g).into_iter().map(|(a, _)| a).collect()
+    };
     let missing: Vec<Art> = Art::all().into_iter().filter(|a| !have.contains(a)).collect();
     // Steam games already have Steam's art
     if g.kind == Kind::Steam || missing.is_empty() {
-        return Ok((sgdb_id, vec![]));
+        return Ok(Filled::default());
     }
-    let id = match sgdb_id {
-        Some(i) => i,
-        None => match find_sgdb(g)? {
-            Some(s) => s.id,
-            None => return Ok((None, vec![])),
-        },
-    };
-    let mut added = vec![];
+    let Some(id) = find_sgdb(g)?.map(|s| s.id) else { return Ok(Filled::default()) };
+    let mut done = Filled { sgdb: Some(id), ..Default::default() };
+    // adding a game waits for this: with a connection this slow, the rest comes another time
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     for art in missing {
         // the program's own icon is good enough when there is one
         if art == Art::Icon && crate::icons::icon_for(cfg, g).is_some() {
             continue;
         }
-        if let Ok(list) = sgdb_images(id, art) {
-            if let Some(img) = list.first() {
-                if let Ok(bytes) = download(&img.url) {
-                    if store(cfg, g, art, &bytes).is_ok() {
-                        added.push(art);
-                    }
-                }
-            }
+        let list = match sgdb_images(id, art) {
+            Ok(l) => l,
+            // no connection: this game isn't done, so it's looked up again next time
+            Err(e) if e.to_string().contains("cannot reach") => return Err(e),
+            Err(_) => continue,
+        };
+        // the best one of a usual size (some logos are 7858 pixels wide, 10 MB); when it
+        // doesn't get here, the next
+        let (usual, huge): (Vec<_>, Vec<_>) = list.iter().partition(|i| i.width <= 4096);
+        let got = usual.into_iter().chain(huge).take(3).any(|img| {
+            std::time::Instant::now() < until && download(&img.url).and_then(|b| store(cfg, g, art, &b)).is_ok()
+        });
+        if got {
+            done.added.push(art);
+        } else if !list.is_empty() {
+            done.unfinished = true;
         }
     }
-    Ok((Some(id), added))
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -623,6 +851,24 @@ mod tests {
         assert!(same_title("Sonic Robo Blast 2", "sonic robo-blast 2"));
         assert!(!same_title("Taiko no Tatsujin: Rhythmic Adventure Pack", "Adventure Pack Season 2 Demo"));
         assert!(!same_title("Super Mario 63 Remake", "Super Mario 63"));
+        assert!(same_title("The Legend of Zelda: Ocarina of Time", "Legend of Zelda: Ocarina of Time"));
+        assert!(!same_title("Sonic Advance", "Sonic Flow 2: Next Dimension"));
+        assert!(same_title("Mario & Luigi: Brothership", "Mario and Luigi Brothership"));
+        assert_eq!(other_and("Mario and Luigi Brothership").as_deref(), Some("Mario & Luigi Brothership"));
+        assert_eq!(other_and("Sonic 3 & Knuckles").as_deref(), Some("Sonic 3 and Knuckles"));
+        assert_eq!(other_and("Super Mario Land"), None);
+    }
+
+    #[test]
+    fn a_game_is_found_with_its_series_in_front() {
+        let hits = || -> Vec<SgdbGame> {
+            serde_json::from_str(
+                r#"[{"id":1,"name":"Breath of the Wild Manager"},{"id":2,"name":"The Legend of Zelda: Breath of the Wild"},{"id":3,"name":"The Legend of Zelda: Breath of the Wild - Second Wind"}]"#,
+            )
+            .unwrap()
+        };
+        let found = |group: &str| best_hit(hits(), "Breath of the Wild", group).map(|h| h.id);
+        assert_eq!((found("Legend of Zelda"), found("Kirby"), found("")), (Some(2), None, None));
     }
 
     #[test]
@@ -647,6 +893,46 @@ mod tests {
         img.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
         store(&cfg, &g, Art::Cover, &bmp.into_inner()).unwrap();
         assert!(on_shelf(&cfg, &g, Art::Cover).unwrap().ends_with("artwork/fangames/G/Game/cover.png"));
+    }
+
+    #[test]
+    fn a_picture_chosen_for_a_steam_game_goes_into_steam_and_back_out() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", t.path());
+        std::env::set_var("XDG_DATA_HOME", t.path().join("data"));
+        let shelf = t.path().join("shelf");
+        fs::create_dir_all(shelf.join("steam/620")).unwrap();
+        let config = t.path().join("steam/userdata/7/config");
+        fs::create_dir_all(&config).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let cfg = Config { shelf: s(shelf.clone()), steam_root: s(t.path().join("steam")), ..Default::default() };
+        let g = Game { id: "steam:620".into(), kind: Kind::Steam, rel: "620".into(), appid: 620, ..game("Portal 2") };
+        let png = |c: u8| {
+            let mut o = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(4, 6, image::Rgba([c, 0, 0, 255])).write_to(&mut o, image::ImageFormat::Png).unwrap();
+            o.into_inner()
+        };
+        let grid = config.join("grid");
+        // an icon found in its program isn't a choice: Steam keeps its own art
+        fs::create_dir_all(cache_dir(&g)).unwrap();
+        fs::write(cache_dir(&g).join("icon.png"), png(9)).unwrap();
+        assert_eq!((chosen(&cfg, &g), apply_to_steam(&cfg, &g, 620).unwrap()), (vec![], 0));
+        // a cover chosen in Steam-Fan: Steam shows it too
+        store(&cfg, &g, Art::Cover, &png(1)).unwrap();
+        assert_eq!((chosen(&cfg, &g), apply_to_steam(&cfg, &g, 620).unwrap()), (vec![Art::Cover], 1));
+        assert_eq!(fs::read(grid.join("620p.png")).unwrap(), png(1));
+        assert!(!grid.join("620_icon.png").exists());
+        // taken away: Steam's own again, but not a picture that was set in Steam itself
+        fs::write(grid.join("620_hero.png"), png(5)).unwrap();
+        assert!(take_from_steam(&cfg, 620, Art::Cover, &png(1)).unwrap());
+        assert!(!take_from_steam(&cfg, 620, Art::Hero, &png(1)).unwrap());
+        assert!(!grid.join("620p.png").exists() && grid.join("620_hero.png").is_file());
+        // with a server: what it says it has, its icon aside
+        let server = Config { servers: vec!["http://127.0.0.1:9".into()], ..cfg };
+        fs::write(cache_dir(&g).join("server-art.json"), r#"[["icon",5],["logo",6]]"#).unwrap();
+        assert_eq!(chosen(&server, &g), [Art::Logo]);
+        assert_eq!(chosen(&server, &game("Other")), []);
     }
 }
 
@@ -820,6 +1106,9 @@ pub struct Info {
     /// Placed softly somewhere else: shown there, its folder stays where it is.
     #[serde(default, skip_serializing_if = "Place::is_empty")]
     pub place: Place,
+    /// The name it's shown with, in Steam-Fan and in Steam, when that isn't its folder's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 /// Where a game is shown when it's placed softly (nothing moves on the shelf).

@@ -1,6 +1,7 @@
 const mockTheme = { now: "", prev: "" };
+const storeAsked = new Set(); // Steam games whose store page the demo "read"
 // A demo library for working on the design in a plain browser (npm run dev).
-const kinds = { fan: "Fan games", nonsteam: "Non-Steam games", rom: "Emulator games", steam: "Steam archive" };
+const kinds = { fan: "Fan games", nonsteam: "Non-Steam games", recomp: "Recomps", rom: "Emulator games", steam: "Steam archive" };
 const mk = (kind, group, name, extra = {}) => ({
   id: `${kind}:${group}/${name}`, name, kind: kind[0].toUpperCase() + kind.slice(1), kind_label: kinds[kind],
   group, system: kind === "rom" ? group : "", platform: kind === "rom" ? "Emulator" : "Windows",
@@ -23,16 +24,300 @@ const games = [
       { id: "fan:Sonic The Hedgehog/Sonic World Battle", folder: "", label: "Sonic World Battle", on_pc: false, playable: true, built: 0, old: false, soft: true, art: { cover: null, hero: null, logo: null, icon: null }, own_art: [], own_info: false },
     ],
   }),
+  mk("fan", "Sonic The Hedgehog/Classic", "Sonic 1 Forever", { group: "Classic" }),
+  mk("fan", "Sonic The Hedgehog", "Sonic Mugen"),
+  mk("fan", "Sonic The Hedgehog", "Sonic Mugen V2"),
   mk("nonsteam", "Demos", "Rog and Roll"),
+  mk("recomp", "Super Mario Bros", "Super Mario 3D World + Bowser's Fury", { on_pc: true, platform: "Linux", program: "Super3D" }),
+  mk("recomp", "Super Mario Bros", "Super Mario Maker 2", { platform: "Linux", program: "smm2recomp" }),
+  mk("recomp", "Zelda", "Majora's Mask", { on_pc: true, platform: "Linux", program: "Zelda64Recompiled" }),
   mk("rom", "wii", "Super Mario Galaxy [VBKP]"),
+  mk("rom", "wii/Mario", "Mario Kart Wii [RMCP]", { system: "wii", group: "wii" }),
   mk("rom", "WIIU", "SUPER MARIO 3D WORLD [ARDP]", { program: "" }),
-  mk("steam", "Steam", "Portal 2", { fresh: "up to date", fresh_code: "Same", on_pc: true, size: 12e9, appid: 620 }),
+  mk("rom", "switch", "Captain Toad"),
+  mk("steam", "Steam", "Portal 2", { fresh: "up to date", fresh_code: "Same", on_pc: true, size: 12e9, appid: 620, steam_id: 620, art: { cover: "https://picsum.photos/id/1015/600/900", thumb: "https://picsum.photos/id/1015/300/450", hero: "https://picsum.photos/id/1015/1920/620", logo: "/logo.svg", icon: null } }),
+  mk("steam", "Steam", "Commander: Conquest of the Americas Gold", { fresh: "on shelf", fresh_code: "OnlyShelf", size: 2e9, appid: 254020, steam_id: 254020 }),
 ];
+// folders on the demo shelf, empty ones too
+const folders = [
+  { kind: "Fan", path: "Kirby" },
+  { kind: "Fan", path: "Multiplayer" },
+  { kind: "Fan", path: "Sonic The Hedgehog" },
+  { kind: "Fan", path: "Sonic The Hedgehog/Classic" },
+  { kind: "Fan", path: "Sonic The Hedgehog/Fan remakes" },
+  { kind: "Fan", path: "Super Mario Bros" },
+  { kind: "NonSteam", path: "Demos" },
+  { kind: "Recomp", path: "Super Mario Bros" },
+  { kind: "Recomp", path: "Zelda" },
+  { kind: "Rom", path: "wii" },
+  { kind: "Rom", path: "wii/Mario" },
+  { kind: "Rom", path: "WIIU" },
+];
+const relOf = (id) => id.slice(id.indexOf(":") + 1);
+// updates and DLC of the demo emulator games
+const extrasHere = new Set();
+const recompSent = new Set();
+function extrasOf(id) {
+  const g = games.find((x) => x.id === id);
+  if (g?.kind !== "Rom" || !["wiiu", "switch"].includes(g.system.toLowerCase())) return null;
+  const row = (what, version, name, extra = {}) => ({ what, id: "0005000e1010ec00", name, path: name, number: 1, version, size: 501e6, mtime: 0, missing: 0, titles: 1, on_shelf: true, here: false, state: "used", ...extra });
+  if (g.system === "WIIU") {
+    return { emulator: "Cemu", id: "000500001010ec00", on_pc: g.on_pc, place: "/mnt/nas-games/roms/WIIU/GAMES", form: "folder", why: "", rows: [
+      row("update", "v64", "SUPER MARIO 3D WORLD (UPDATE DATA) (v64) (EUR) (unpacked)"),
+      row("update", "v16", "SUPER MARIO 3D WORLD (UPDATE DATA) (v16)", { state: "older" }),
+      row("update", "v208", "The Legend of Zelda Breath of the Wild [0005000E101C9500] (v208)", { state: "broken", missing: 56 }),
+      row("dlc", "v80", "SUPER MARIO 3D WORLD (DLC) (640,582 MB)", { size: 640e6 }),
+    ] };
+  }
+  const here = extrasHere.has(id);
+  return { emulator: "Ryujinx", id: "01009bf0072d4000", on_pc: true, place: "/mnt/nas-games/roms/Switch/Games/Captain Toad", form: "file", why: "", rows: [
+    row("update", "3.0.3", "Captain Toad v3.0.3 Update.nsp", { here }),
+    row("update", "v393216", "Captain Toad [01009BF0072D4800][v393216].nsp", { state: "older", here: true }),
+    row("dlc", "v0", "Captain Toad DLC 1 [01009BF0072D5001][v0].nsp", { here, size: 1.2e9 }),
+    row("dlc", "v0", "Captain Toad DLC 2 [01009BF0072D5002][v0].nsp", { here: true, state: "off", size: 30e6 }),
+    row("inside", "1.6.0", "Captain Toad [01009BF0072D4000][v1.6.0+2DLC].xci", { here: true, state: "opens", titles: 3 }),
+  ] };
+}
+/** Move a demo game: its id and group follow, like on the shelf. */
+function mockMove(id, kind, group, name) {
+  const g = games.find((x) => x.id === id || x.version_id === id);
+  if (!g) throw `${id} isn't in the demo library`;
+  const pre = { Fan: "fan", NonSteam: "nonsteam", Recomp: "recomp", Rom: "rom" }[kind];
+  const old = g.id;
+  g.id = `${pre}:${group}/${name}`;
+  g.kind = kind;
+  g.group = kind === "Rom" ? group.split("/")[0] : group.split("/").at(-1);
+  if (kind === "Rom") g.system = group.split("/")[0];
+  if (g.version_id) g.version_id = g.version_id.replace(relOf(old), relOf(g.id));
+  for (const v of g.versions ?? []) if (v.id.startsWith(old + "/")) v.id = g.id + v.id.slice(old.length);
+  if (!folders.some((f) => f.kind === kind && f.path === group)) folders.push({ kind, path: group });
+  return g.id;
+}
+// Jobs as the app runs them: a few at once, the rest wait in line; the window hears of changes.
+const AT_ONCE = 3;
+const mockJobs = [];
+const heard = {};
+export function mockListen(event, fn) {
+  (heard[event] ??= []).push(fn);
+  return () => heard[event].splice(heard[event].indexOf(fn), 1);
+}
+const tell = (event, payload) => (heard[event] ?? []).forEach((f) => f(payload));
+const jobList = () => mockJobs.map(({ ms, cancelled, ...j }) => ({ ...j }));
+let lastJob = 0;
+const ownUp = { version: "1.0.9", seq: 10, date: "2026-12-06 01:51 UTC", undo_to: null, held: false };
+function mockJob(title, what, game, ms = 9000) {
+  mockJobs.push({ id: ++lastJob, title, what, game, waiting: true, status: "waiting in line", done_bytes: 0, total_bytes: 0, speed: null, time_left: null, fraction: null, done: false, error: null, result: null, ms, cancelled: false });
+  pump();
+  return lastJob;
+}
+function pump() {
+  let running = mockJobs.filter((j) => !j.done && !j.waiting).length;
+  let ahead = 0;
+  for (const j of mockJobs.filter((j) => !j.done && j.waiting)) {
+    if (running < AT_ONCE && ahead === 0) {
+      j.waiting = false;
+      running++;
+      runJob(j);
+    } else {
+      j.status = ahead ? `waiting: ${ahead} ahead of it` : "waiting: it's next";
+      ahead++;
+    }
+  }
+  tell("jobs", jobList());
+}
+function runJob(j) {
+  const start = Date.now();
+  j.total_bytes = 1_800_000_000;
+  const t = setInterval(() => {
+    const f = Math.min(1, (Date.now() - start) / j.ms);
+    if (j.cancelled || f >= 1) {
+      clearInterval(t);
+      j.done = true;
+      if (j.cancelled) j.error = "stopped";
+      else j.result = j.what === "add" ? `${j.title.replace(/^Adding /, "").replace(/ to the shelf$/, "")} is on the shelf` : "done";
+      if (!j.cancelled) tell("library-changed");
+      return pump();
+    }
+    Object.assign(j, { fraction: f, done_bytes: Math.round(j.total_bytes * f), speed: f < 0.1 ? null : Math.round((j.total_bytes / j.ms) * 1000), time_left: f < 0.1 ? null : Math.ceil(((1 - f) * j.ms) / 1000), status: j.what !== "add" ? "copying" : f < 0.5 ? "unpacking on this PC" : "sending the files to the server" });
+    tell("jobs", jobList());
+  }, 250);
+}
+const PLACES = ["Game files", "Updates", "DLC", "Patches", "Other"];
+const kepts = {};
+const keptItem = (place, name, size, files = 1) => ({ key: `${place}/${name}`, name, size, files, folder: files > 1 });
+const keptOf = (id) => (kepts[id] ??= id.includes("Majora")
+  ? [keptItem("Game files", "Majora's Mask (Europe).z64", 33_554_432), keptItem("Updates", "Majora's Mask Update v458752.nsp", 456_962_328), keptItem("DLC", "Expansion pass", 1_320_000_000, 3)]
+  : []);
+const modStates = {};
+function modsOf(id) {
+  if (!/^(fan|nonsteam):/.test(id) && !/^v\d/.test(id)) return null;
+  const m = (name, extra = {}) => ({ key: `addons/${name}`, name, kind: "", files: 1, size: 3_100_000, empty: false, unusable: false, added: 0, source: "", ...extra });
+  return (modStates[id] ??= id.includes("Robo Blast")
+    ? { place: { folder: "addons", made: false, kinds: [], loads: ["pk3", "wad", "soc", "lua", "kart", "cfg"] }, why: "", here: "/home/you/Games/Sonic Robo Blast 2/addons",
+        mods: [m("CL_ModernSonic-V5.12", { key: "mod:a", added: 1766600000, source: "https://gamebanana.com/mods/1" }), m("CL_Tails.pk3", { empty: true, size: 0 }), m("ML_Hills.zip", { unusable: true }), ...Array.from({ length: 9 }, (_, i) => m(`KL_Level-v${i + 1}.pk3`))] }
+    : id.includes("Sonic World")
+      ? { place: { folder: "Mods", made: false, kinds: [], loads: [], world: { finds: true, stages: "", slots: 64, theme: "" } }, why: "", here: "", mods: [m("Shadow Android", { key: "mod:Shadow Android", files: 52, added: 1766600000, source: "https://gamebanana.com/mods/2" })] }
+    : id === "v2"
+      ? { place: { folder: "Mods", made: false, kinds: ["Characters", "Stages"], loads: [], world: { finds: false, stages: "Mods/Stages", slots: 26, theme: "CustomTheme2" } }, why: "", here: "", mods: Array.from({ length: 6 }, (_, i) => m(`ori${i + 1}`, { key: `Mods/Characters/ori${i + 1}`, kind: "Characters", files: 44 })) }
+    : id === "v3"
+      ? { place: { folder: "Mods", made: false, kinds: ["Characters", "Voices"], loads: [], world: { finds: false, stages: "Stages", slots: 6, theme: "CustomTheme2" } }, why: "", here: "", mods: [] }
+      : { place: { folder: "Mods", made: true, kinds: [], loads: [] }, why: id.includes("Kirby") ? "Steam-Fan-Server on the NAS is older than mods: press Update server (Settings › Steam-Fan-Server) first, then mods can be added and removed here" : "", here: "", mods: [] });
+}
+const base = (p) => p.split(/[\\/]/).pop();
+
 export function mock(cmd, args = {}) {
   switch (cmd) {
-    case "library": return { games, shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
-    case "status": case "shelf_check": return { shelf_online: false, steam_running: false, via: "nothing: the server isn't answering and the shelf folder isn't mounted", pending: 2 };
+    case "jobs": return jobList();
+    case "job_cancel": {
+      const j = mockJobs.find((x) => x.id === args.id && !x.done);
+      if (j?.waiting) Object.assign(j, { done: true, waiting: false, error: "stopped before it started" });
+      else if (j) j.cancelled = true;
+      return pump();
+    }
+    case "import_inspect": {
+      const n = base(args.path);
+      const archive = /\.(zip|7z|rar)$/i.test(n);
+      return { source: args.path, is_archive: archive, name: n.replace(/\.(zip|7z|rar)$/i, ""), kind: "Fan", system: "", found: n.includes("Docs") ? [] : ["Game.exe"], files: 140 + n.length, size: 1_000_000_000 + n.length * 37_000_000, inner: "" };
+    }
+    case "import_place": return mockJob(`Adding ${[args.name, args.version].filter(Boolean).join(" ")} to the shelf`, "add", [`${args.kind === "NonSteam" ? "nonsteam" : args.kind.toLowerCase()}:${args.group}`, args.name, args.version].filter(Boolean).join("/"));
+    case "add_version": return mockJob(`Adding ${games.find((g) => g.id === args.id)?.name ?? ""} ${args.version}`, "add", `${args.id}/${args.version}`);
+    case "install": return mockJob(`Copying ${games.find((g) => g.id === args.id || g.versions?.some((v) => v.id === args.id))?.name ?? args.id} to this PC`, "copy", args.id, 6000);
+    case "verify": return mockJob(`Verifying ${args.id}`, "verify", args.id, 5000);
+    // the first demo game updates itself (like BEYOND JUMP ULTIMATE STARS)
+    case "own_updater": return args.id === games[0].id ? { ...ownUp } : null;
+    case "own_update_check":
+      return ownUp.seq < 18
+        ? { version: ownUp.version, seq: ownUp.seq, latest: "1.0.16", latest_seq: 18, date: "2026-12-17 15:08 UTC", notes: "TUTORIAL: STARDUST BASICS with picture cards\nOnline: FOR FUN TEAM BATTLE (2v2 to 4v4), titles and badges\nFixed: online matches using the host's life settings", files: 287, bytes: 101_000_000, removed: 0, kept: 0, quick: false }
+        : { version: ownUp.version, seq: ownUp.seq, latest: ownUp.version, latest_seq: ownUp.seq, date: ownUp.date, notes: "", files: 0, bytes: 0, removed: 0, kept: 0, quick: false };
+    case "own_update": {
+      setTimeout(() => Object.assign(ownUp, { version: "1.0.16", seq: 18, date: "2026-12-17 15:08 UTC", undo_to: "1.0.9", held: false }), 4000);
+      return mockJob(`Updating ${games[0].name}`, "update", args.id, 4000);
+    }
+    case "own_update_undo": {
+      setTimeout(() => Object.assign(ownUp, { version: "1.0.9", seq: 10, date: "2026-12-06 01:51 UTC", undo_to: null, held: true }), 1500);
+      return mockJob(`Undoing the update of ${games[0].name}`, "update", args.id, 1500);
+    }
+    // mods: SRB2 has its own folder, Sonic World sorts them, the rest get one made
+    case "mods_list": return modsOf(args.id);
+    case "extras_look": return extrasOf(args.id);
+    case "recomp_look": {
+      const g = games.find((x) => x.id === args.id);
+      if (g?.kind !== "Recomp") return null;
+      const sent = recompSent.has(args.id);
+      const it = { on_pc: g.on_pc, finished: g.on_pc && g.program === "Super3D", shelf: { builds: true, finished: sent || !g.on_pc, size: sent || !g.on_pc ? 3.4e9 : 0 }, files: 0, size: 0, why: "" };
+      return it.finished && !sent ? { ...it, files: 14102, size: 3.44e9 } : it;
+    }
+    case "recomp_send":
+      setTimeout(() => recompSent.add(args.id), 3500);
+      return mockJob(`Putting the finished ${games.find((x) => x.id === args.id)?.name} on the shelf`, "recomp", args.id, 4000);
+    case "extras_get": {
+      const g = games.find((x) => x.id === args.id);
+      setTimeout(() => extrasHere.add(args.id), 3500);
+      return mockJob(`Getting the updates and DLC of ${g?.name ?? args.id}`, "extras", args.id, 4000);
+    }
+    // extras: Majora's Mask has some, the rest none yet
+    case "kept_list": {
+      if (games.find((g) => g.id === args.id)?.kind === "Steam") return null;
+      return { items: [...keptOf(args.id)].sort((a, b) => PLACES.indexOf(a.key.split("/")[0]) - PLACES.indexOf(b.key.split("/")[0])), free: 2.1e12, at: "", why: args.id.includes("Kirby") ? "Steam-Fan-Server on the NAS is older than extras: press Update server (Settings › Steam-Fan-Server) first" : "" };
+    }
+    case "kept_add": {
+      const n = base(args.source), place = args.place || (/upd/i.test(n) ? "Updates" : /dlc/i.test(n) ? "DLC" : "Other");
+      setTimeout(() => keptOf(args.id).push(keptItem(place, n, 456_962_328)), 2500);
+      return mockJob(`Keeping ${n} with ${games.find((g) => g.id === args.id)?.name ?? args.id}`, "kept", args.id, 2600);
+    }
+    case "kept_get": return mockJob(`Downloading ${base(args.key)}`, "kept", args.id, 2500);
+    case "kept_sort": {
+      const i = keptOf(args.id).find((x) => x.key === args.key);
+      i.key = `${args.place}/${i.name}`;
+      return `${i.name} is under ${args.place} now`;
+    }
+    case "kept_remove":
+      kepts[args.id] = keptOf(args.id).filter((x) => x.key !== args.key);
+      return `${base(args.key)} is in the shelf's trash for 30 days (Settings > Trash puts it back)`;
+    case "mod_add": {
+      const st = modsOf(args.id), n = args.name || base(args.source).replace(/\.(zip|7z|rar|pk3)$/i, "");
+      const unsure = st.place.kinds.length && !args.kind && !st.place.world;
+      const job = mockJob(`Adding ${base(args.source)}${/^v\d/.test(args.id) ? ` to Sonic World ${args.id === "v2" ? "Release 10" : "Release 9"}` : ""}`, "mod", args.id, 2500);
+      const j = mockJobs.find((x) => x.id === job);
+      if (unsure) setTimeout(() => { j.error = `where does ${base(args.source)} go? Pick one of the game's folders for mods (${st.place.kinds.join(", ")}), then add it again`; j.done = true; }, 1200);
+      else setTimeout(() => st.mods.push({ key: `mod:${n}`, name: n, kind: args.kind === "." ? "" : args.kind, files: 1, size: 2_400_000, empty: false, unusable: false, added: Math.floor(Date.now() / 1000), source: args.source }), 2300);
+      return job;
+    }
+    case "mod_remove": {
+      const st = modsOf(args.id);
+      setTimeout(() => (st.mods = st.mods.filter((m) => m.key !== args.key)), 900);
+      return mockJob(`Removing ${args.name}`, "mod", args.id, 1000);
+    }
+    case "play": return !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
+    case "play_adding": {
+      const g = games.find((x) => x.id === args.id);
+      if (g?.name === "Rog and Roll") throw "New Super Mario Bros U Deluxe is running, and would be closed with Steam: save and close it first, then press Play again";
+      setTimeout(() => { g.steam_id = 99; tell("library-changed"); }, 3000);
+      return mockJob(`Adding ${g?.name} to Steam`, "steam", args.id, 5000);
+    }
+    case "library": return { games, folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
+    case "relocate": case "relocate_title": return mockMove(args.id, args.kind, args.group, args.name);
+    case "rename": {
+      const g = games.find((x) => x.id === args.id);
+      if (!g) throw "not in the demo library";
+      for (const [vid, n] of args.versions) {
+        const v = g.versions?.find((x) => x.id === vid);
+        if (v) Object.assign(v, { folder: n, label: n });
+      }
+      const rel = relOf(g.id);
+      const id = rel.split("/").pop() === args.folder ? g.id : mockMove(g.id, g.kind, rel.slice(0, rel.lastIndexOf("/")), args.folder);
+      g.name = args.title || args.folder;
+      return id;
+    }
+    case "make_versions": {
+      const h = games.find((x) => x.id === args.host), guest = games.find((x) => x.id === args.guest);
+      if (!h || !guest) throw "not in the demo library";
+      const v = (g, label) => ({ id: `${h.id}/${label}`, folder: label, label, on_pc: g.on_pc, playable: true, built: 0, old: false, art: g.art, own_art: [], own_info: false });
+      const real = (g) => (g.versions ?? []).filter((x) => !x.soft && x.folder);
+      const mine = real(h).length ? real(h) : [v(h, args.hostLabel)];
+      const theirs = real(guest).length ? real(guest).map((x) => v(guest, x.folder)) : [v(guest, args.guestLabel)];
+      Object.assign(h, { name: args.name || h.name, versions: [...mine, ...theirs], version: mine[0].label, version_folder: mine[0].folder, version_id: mine[0].id });
+      games.splice(games.indexOf(guest), 1);
+      return h.id;
+    }
+    case "folder_make": {
+      if (folders.some((f) => f.kind === args.kind && f.path === args.path)) throw `${args.path.replaceAll("/", " › ")} is already there`;
+      folders.push({ kind: args.kind, path: args.path });
+      return args.path;
+    }
+    case "folder_rename": {
+      const to = args.path.includes("/") ? `${args.path.slice(0, args.path.lastIndexOf("/"))}/${args.name}` : args.name;
+      const swap = (p) => (p === args.path || p.startsWith(args.path + "/") ? to + p.slice(args.path.length) : p);
+      for (const f of folders) if (f.kind === args.kind) f.path = swap(f.path);
+      for (const g of games) if (g.kind === args.kind) {
+        const rel = relOf(g.id), cut = rel.lastIndexOf("/"), was = rel.slice(0, cut), now = swap(was);
+        if (now !== was) mockMove(g.id, g.kind, now, rel.slice(cut + 1));
+      }
+      return to;
+    }
+    case "folder_delete": {
+      const n = games.filter((g) => g.kind === args.kind && (relOf(g.id).startsWith(args.path + "/"))).length;
+      if (n) throw `${args.path.replaceAll("/", " › ")} isn't empty: it holds ${n} game${n === 1 ? "" : "s"}. Move them out first (drag them onto another folder)`;
+      for (let i = folders.length - 1; i >= 0; i--) if (folders[i].kind === args.kind && (folders[i].path === args.path || folders[i].path.startsWith(args.path + "/"))) folders.splice(i, 1);
+      return args.path;
+    }
+    case "status": case "shelf_check": {
+      // localStorage "mock-online" = "1": the demo shelf is reachable (to try moving and folders); "mock-steam" = "1": Steam runs
+      const on = typeof localStorage !== "undefined" && localStorage.getItem("mock-online") === "1";
+      return on ? { shelf_online: true, steam_running: localStorage.getItem("mock-steam") === "1", via: "the demo shelf", pending: 0 }
+        : { shelf_online: false, steam_running: false, via: "nothing: the server isn't answering and the shelf folder isn't mounted", pending: 2 };
+    }
+    case "store_look": {
+      // Portal 2's page is read at once; the other one has none
+      return new Promise((r) => setTimeout(() => (storeAsked.add(args.id), r(true)), 900));
+    }
     case "details": {
+      if (args.id.startsWith("steam:")) {
+        const none = { description: "", developer: "", released: "", links: [], page: "", download: "" };
+        const st = storeAsked.has(args.id) && args.id === "steam:Steam/Portal 2"
+          ? { ...none, description: "The highly anticipated sequel to 2007's Game of the Year, with a cast of new characters and much larger test chambers.", developer: "Valve", released: "18 Apr, 2011", page: "https://store.steampowered.com/app/620/" } : none;
+        return { own: null, inherited: st, info: st, store_due: !storeAsked.has(args.id), screenshots: [], shots_from: null, series: null, series_shots: 0, game_art: null, game_art_set: [], shelf_path: "/mnt/nas-games/steam/620", local_path: "", saves_path: "/mnt/nas-games/saves/…", rom_command: null, history: [], art_on_shelf: ["hero"] };
+      }
       // the sample's newest (DX 1.2.4) has text of its own; the others borrow it; the game has old text
       const own = args.version === "fan:Sonic The Hedgehog/Sonic World/Sonic World DX 1.2.4";
       // "Old" shows nothing: the game's text and screenshots from before versions are offered
@@ -55,19 +340,19 @@ export function mock(cmd, args = {}) {
         shelf_path: "/mnt/nas-games/…", local_path: "~/Games/NonSteam/…", saves_path: "/mnt/nas-games/saves/…", rom_command: null, history: [["2026-11-26 07:00", "on this PC"]], art_on_shelf: [],
       };
     }
-    case "jobs": return [];
     case "groups": return { fan: ["Kirby", "Sonic The Hedgehog", "Super Mario Bros"], nonsteam: ["Demos"], rom: ["wii", "WIIU", "Switch"] };
-    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: false };
+    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: false };
     case "server_pair": return [args.url];
     case "theme_load": return { json: mockTheme.now, forced_default: false, path: "~/.config/steam-fan/theme.json", previous: mockTheme.prev };
     case "emulators_info": return {
       os: "linux", server: true,
-      on_shelf: [{ id: "cemu", os: "linux", version: "2.6", size: 52000000 }, { id: "ryujinx", os: "linux", version: "canary 1.4.14", size: 34000000 }, { id: "dolphin", os: "linux", version: "2609b", size: 100000000 }, { id: "azahar", os: "linux", version: "by hand", size: 135600639 }, { id: "pcsx2", os: "linux", version: "2.9.248", size: 59000000 }],
+      on_shelf: [{ id: "cemu", os: "linux", version: "2.6", size: 52000000 }, { id: "ryujinx", os: "linux", version: "canary 1.4.14", size: 34000000 }, { id: "dolphin", os: "linux", version: "2609b", size: 100000000 }, { id: "azahar", os: "linux", version: "by hand", size: 135600639 }, { id: "pcsx2", os: "linux", version: "2.9.248", size: 59000000 }, { id: "rpcs3", os: "linux", version: "0.0.18-12817", size: 61236428 }],
       catalog: [
         { id: "dolphin", name: "Dolphin", systems: ["wii", "gc"], extensions: ["iso", "wbfs", "rvz"], page: "https://dolphin-emu.org/download/", builds: ["linux", "windows"], github: ["linux"], preview: [], installed: ["dolphin-emu"], installed_here: false, args: ["-b", "-e", "{rom}"] },
         { id: "cemu", name: "Cemu", systems: ["wiiu"], extensions: ["rpx", "wua"], page: "https://cemu.info/", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["cemu"], installed_here: false, args: ["-f", "-g", "{rom}"] },
         { id: "ryujinx", name: "Ryujinx", systems: ["switch"], extensions: ["nsp", "xci"], page: "https://ryujinx.app/", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [["linux", "canary"], ["windows", "canary"]], installed: ["ryujinx"], installed_here: false, args: ["--fullscreen", "{rom}"] },
         { id: "pcsx2", name: "PCSX2", systems: ["ps2"], extensions: ["iso", "chd"], page: "https://pcsx2.net/downloads", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["pcsx2-qt"], installed_here: false, args: ["-fullscreen", "-batch", "--", "{rom}"] },
+        { id: "rpcs3", name: "RPCS3", systems: ["ps3"], extensions: ["iso"], page: "https://rpcs3.net/download", builds: ["linux", "windows"], github: ["linux", "windows"], preview: [], installed: ["rpcs3"], installed_here: false, args: ["--no-gui", "{rom}"] },
       ] };
     case "emulator_get": case "emulator_add": return 7;
     case "emulator_system": return [
@@ -75,7 +360,7 @@ export function mock(cmd, args = {}) {
       { emulator: "ryujinx", kind: "firmware", label: "Firmware", needed: true, addable: true, hint: "the firmware from your Switch: its zip, or the folder of .nca files. Not newer than the keys", files: [], count: 0 },
       { emulator: "pcsx2", kind: "bios", label: "BIOS", needed: true, addable: true, hint: "the BIOS from your PS2: a .bin file of 4 MB, or a zip with it", files: [], count: 0 },
       { emulator: "duckstation", kind: "bios", label: "BIOS", needed: true, addable: true, hint: "the BIOS from your PS1: a .bin file of 512 KB, or a zip with it", files: [], count: 0 },
-      { emulator: "rpcs3", kind: "firmware", label: "Firmware", needed: true, addable: false, hint: "Sony's free PS3UPDAT.PUP: install it in RPCS3 (File > Install Firmware). Steam-Fan carries it to every Linux PC", files: [], count: 0 },
+      { emulator: "rpcs3", kind: "firmware", label: "Firmware", needed: true, addable: true, hint: "Sony's free PS3UPDAT.PUP, from the PS3 system update page on playstation.com. RPCS3 installs it on this PC, and every Linux PC gets it", files: [], count: 0 },
       { emulator: "cemu", kind: "keys", label: "keys.txt", needed: false, addable: true, hint: "only for .wud/.wux dumps; unpacked games (code, content, meta) don't need it", files: [], count: 0 },
       { emulator: "azahar", kind: "keys", label: "aes_keys.txt", needed: false, addable: true, hint: "only for encrypted games; decrypted ones don't need it", files: [], count: 0 },
     ];
@@ -92,6 +377,7 @@ export function mock(cmd, args = {}) {
       { id: "cemu", os: "linux", have: "2.6", newest: "2.6", newer: false, error: "" },
       { id: "ryujinx", os: "linux", have: "canary 1.4.14", newest: "canary 1.4.17", newer: true, error: "" },
       { id: "dolphin", os: "linux", have: "2609b", newest: "2609b", newer: false, error: "" },
+      { id: "rpcs3", os: "linux", have: "0.0.18-12817", newest: "0.0.44-20783", newer: true, error: "" },
       { id: "azahar", os: "linux", have: "2127.1.1", newest: "2127.1.1", newer: false, error: "" },
       { id: "pcsx2", os: "linux", have: "2.9.248", newest: "", newer: null, limited: true, retry_at: Math.floor(Date.now() / 1000) + 300, error: "GitHub's limit of 60 lookups an hour from this internet connection is used up: it lets Steam-Fan ask again in 5 minutes" },
     ]), args.again ? 900 : 100));

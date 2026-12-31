@@ -1,10 +1,11 @@
-//! Steam-Fan's tray icon, there while Steam-Fan runs: Show Steam-Fan, the games played lately
-//! (click one to play it), Quit. Closing the window keeps Steam-Fan here, as Steam does; Quit
+//! Steam-Fan's tray icon, there while Steam-Fan runs: Show Steam-Fan, the work going on (how
+//! far each job is), the games played lately (click one to play it), Quit. Closing the window keeps Steam-Fan here, as Steam does; Quit
 //! ends it. Started again, the window already running comes forward (see `one`).
 
+use crate::jobs::JobView;
 use std::sync::Mutex;
-use std::time::SystemTime;
-use steam_fan_core::{library, Db, Game};
+use std::time::{Duration, Instant, SystemTime};
+use steam_fan_core::{library, transfer, Db, Game};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Wry};
@@ -15,6 +16,87 @@ const ID: &str = "main";
 /// The games the menu shows now, and when the library last changed when it was made.
 static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SEEN: Mutex<Option<SystemTime>> = Mutex::new(None);
+
+/// The work going on, as the menu shows it: the running jobs (id, its line), how many wait.
+#[derive(Clone, PartialEq)]
+struct Work {
+    running: Vec<(u64, String)>,
+    waiting: usize,
+}
+static WORK: Mutex<Work> = Mutex::new(Work { running: Vec::new(), waiting: 0 });
+/// Those lines in the menu now: their text changes without a new menu.
+static LINES: Mutex<Vec<MenuItem<Wry>>> = Mutex::new(Vec::new());
+static TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A job's line: `Adding Sonic Battle HD V3 · 39% · 4.8 MB/s · about 12 min`.
+fn line(j: &JobView) -> String {
+    let how_far = match j.fraction {
+        Some(f) => {
+            let mut s = format!(" · {}%", (f * 100.0).round() as u32);
+            if let Some(v) = j.speed.filter(|v| *v > 0) {
+                s += &format!(" · {}", transfer::per_second(v));
+            }
+            if let Some(t) = j.time_left {
+                s += &format!(" · {}", transfer::time_text(t));
+            }
+            s
+        }
+        None if !j.status.is_empty() => format!(" · {}", j.status),
+        None => String::new(),
+    };
+    let cut = |t: String, most: usize| if t.chars().count() > most { t.chars().take(most.saturating_sub(1)).collect::<String>() + "…" } else { t };
+    // a long title is cut, not how far it is
+    let t = cut(cut(j.title.clone(), 70usize.saturating_sub(how_far.chars().count()).max(24)) + &how_far, 70);
+    // `&` marks a shortcut letter in menus: `&&` shows one
+    t.replace('&', "&&")
+}
+
+fn waiting_line(n: usize) -> String {
+    format!("{n} waiting in line")
+}
+
+/// The tray follows the jobs: a line for each running one, how many wait, and the same in the
+/// icon's tooltip. A new menu only when a job starts or ends; the percentages change in place,
+/// at most once a second.
+pub fn jobs(app: &AppHandle, list: &[JobView], force: bool) {
+    let Some(tray) = app.tray_by_id(ID) else { return };
+    let now = Work {
+        running: list.iter().filter(|j| !j.done && !j.waiting).map(|j| (j.id, line(j))).collect(),
+        waiting: list.iter().filter(|j| !j.done && j.waiting).count(),
+    };
+    let same_shape;
+    {
+        let mut work = WORK.lock().unwrap();
+        if *work == now {
+            return;
+        }
+        same_shape = work.running.iter().map(|r| r.0).eq(now.running.iter().map(|r| r.0)) && (work.waiting > 0) == (now.waiting > 0);
+        if same_shape && !force {
+            let mut told = TOLD.lock().unwrap();
+            if told.map_or(false, |t| t.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+            *told = Some(Instant::now());
+        }
+        *work = now.clone();
+    }
+    let tip = match (now.running.as_slice(), now.waiting) {
+        ([], 0) => "Steam-Fan".to_string(),
+        ([(_, one)], 0) => format!("Steam-Fan · {}", one.replace("&&", "&")),
+        (r, w) => format!("Steam-Fan · {} running{}", r.len(), if w > 0 { format!(" · {w} waiting") } else { String::new() }),
+    };
+    let _ = tray.set_tooltip(Some(tip));
+    if same_shape {
+        let texts = now.running.iter().map(|r| r.1.clone()).chain((now.waiting > 0).then(|| waiting_line(now.waiting)));
+        // copied out first: changing a line waits for the menu's thread, which may want the list
+        let lines = LINES.lock().unwrap().clone();
+        for (item, text) in lines.iter().zip(texts) {
+            let _ = item.set_text(text);
+        }
+    } else if let Ok(m) = menu(app, &recent()) {
+        let _ = tray.set_menu(Some(m));
+    }
+}
 
 pub fn start(app: &AppHandle) {
     // Linux: the tray needs libayatana-appindicator (or libappindicator), and the tray library
@@ -167,6 +249,24 @@ fn menu(app: &AppHandle, games: &[Game]) -> tauri::Result<Menu<Wry>> {
     let m = Menu::new(app)?;
     m.append(&MenuItem::with_id(app, "show", "Show Steam-Fan", true, None::<&str>)?)?;
     m.append(&PredefinedMenuItem::separator(app)?)?;
+    // the work going on: how far each job is (a click opens the window)
+    let work = WORK.lock().unwrap().clone();
+    let mut lines = vec![];
+    if !work.running.is_empty() || work.waiting > 0 {
+        m.append(&MenuItem::with_id(app, "working", "Working on", false, None::<&str>)?)?;
+        for (id, text) in &work.running {
+            let item = MenuItem::with_id(app, format!("job:{id}"), text, true, None::<&str>)?;
+            m.append(&item)?;
+            lines.push(item);
+        }
+        if work.waiting > 0 {
+            let item = MenuItem::with_id(app, "line", waiting_line(work.waiting), true, None::<&str>)?;
+            m.append(&item)?;
+            lines.push(item);
+        }
+        m.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    *LINES.lock().unwrap() = lines;
     if games.is_empty() {
         m.append(&MenuItem::with_id(app, "none", "No games played yet", false, None::<&str>)?)?;
     } else {
@@ -184,15 +284,21 @@ fn menu(app: &AppHandle, games: &[Game]) -> tauri::Result<Menu<Wry>> {
 
 fn clicked(app: &AppHandle, id: &str) {
     match id {
-        "show" => show(app),
+        "show" | "line" => show(app),
+        _ if id.starts_with("job:") => show(app),
         "quit" => app.exit(0),
         _ => {
             if let Some(game) = id.strip_prefix("play:") {
                 // off the menu's thread: finding the game in Steam reads its library
                 let (app, game) = (app.clone(), game.to_string());
                 std::thread::spawn(move || {
-                    if let Err(e) = crate::play(app, game) {
-                        steam_fan_core::notify("Steam-Fan: can't play", &e);
+                    match crate::play(app.clone(), game) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            show(&app);
+                            steam_fan_core::notify("Steam-Fan: not in Steam yet", "Press Play on the game's page: it's added to Steam and started");
+                        }
+                        Err(e) => steam_fan_core::notify("Steam-Fan: can't play", &e),
                     }
                 });
             }
@@ -203,6 +309,21 @@ fn clicked(app: &AppHandle, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::one;
+    use crate::jobs::JobView;
+
+    #[test]
+    fn a_jobs_line_in_the_menu() {
+        let j = JobView { title: "Adding Mario & Luigi".into(), fraction: Some(0.394), ..Default::default() };
+        assert_eq!(super::line(&j), "Adding Mario && Luigi · 39%", "how far, and & shown as itself");
+        let j = JobView { speed: Some(4_812_345), time_left: Some(700), ..j };
+        assert_eq!(super::line(&j), "Adding Mario && Luigi · 39% · 4.8 MB/s · about 12 min");
+        let j = JobView { title: "x".repeat(100), ..j };
+        assert!(super::line(&j).ends_with("x… · 39% · 4.8 MB/s · about 12 min") && super::line(&j).chars().count() == 70, "{}", super::line(&j));
+        let j = JobView { title: "Reading the shelf".into(), status: "looking for the shelf".into(), ..Default::default() };
+        assert_eq!(super::line(&j), "Reading the shelf · looking for the shelf");
+        let j = JobView { title: "x".repeat(100), ..Default::default() };
+        assert_eq!(super::line(&j).chars().count(), 70, "a long one is cut");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 

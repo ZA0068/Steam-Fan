@@ -6,6 +6,11 @@ the heavy work so the PC app doesn't have to:
 - **Catalog:** reads the shelf every 15 minutes (and when asked) and keeps the database.
 - **Downloads:** direct links (SFGHQ attachments, itch.io files), GitHub projects' latest release, Game Jolt game pages, GameBanana pages, Google Drive,
   Dropbox and MEGA (megatools is in the image). Unpacks zip, 7z, rar and tar.
+- **Adding from a PC:** on the home network the PC unpacks the archive itself (far quicker than
+  the NAS) and sends the files, which the server writes straight into place with their checksums.
+  From outside (Tailscale) the archive goes as it is: the server unpacks it in
+  `<shelf>/.steam-fan-incoming` and moves it into place, so nothing is copied twice. Jobs show
+  how far unpacking is, Stop really stops it, and the same game can't be added twice at once.
 - **Updates:** every 12 hours it asks each game's download link whether it serves a
   new file. It reports it, or with `SF_AUTO_UPDATE=replace` downloads it by itself.
 - **Integrity:** keeps SHA-256 checksums of every game; verify on the server.
@@ -118,7 +123,7 @@ Environment variables in `compose.yaml`:
 | `SF_SCAN_MINUTES` | `15` | read the shelf this often; `0`: only when asked |
 | `SF_UPDATE_HOURS` | `12` | check download links this often; `0`: only when asked |
 | `SF_AUTO_UPDATE` | `off` | `replace`: download a new file by itself (old copy kept until the new one is in place; saves stay) |
-| `STEAMGRIDDB_API_KEY` | | for automatic covers; or in `data/config/steam-fan/secrets.env` |
+| `STEAMGRIDDB_API_KEY` | | for automatic covers; or in `data/config/steam-fan/secrets.env`. Not needed when a PC has the key in its Settings: that PC finds the missing ones and gives them to the server |
 | `SF_TOKEN` | | a fixed token for scripts (optional) |
 
 Emulator settings come from `data/config/steam-fan/config.toml`, the same format as the app's.
@@ -149,12 +154,26 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `POST` | `/artwork` | `{id?, again}`: find artwork (job) |
 | `POST` | `/add-url` | `{url, kind, group, name, version?, page?}`: the server downloads and adds a game (job) |
 | `POST` | `/import?kind=&group=&name=&version=&filename=` | body: an archive from the PC (job) |
-| `POST` | `/redownload` | `{id, version?}`: from its link; replaces it, or adds it as a version (job) |
+| `POST` | `/redownload` | `{id, version?}`: from its link; replaces it, or adds it as a version (job). A recomp keeps what was built for it, and its saves, settings and mods |
 | `POST` | `/redownload-file?id=&version=&filename=` | body: a file downloaded in the browser (job) |
 | `POST` | `/check-update` | `{id}` → `{state: current/new/unknown/error, msg}` |
 | `POST` | `/check-updates` | check every link (job) |
 | `GET` | `/updates` | last check per game |
 | `POST` | `/verify` | `{id}`: check the shelf copy against its checksums and patch damaged files from the download link (job) |
+| `POST` | `/relocate` | `{id, kind, group, name, version?, whole?}`: move or rename a game; `group` can be a folder inside a folder (`Sonic/Classic`) → its new id |
+| `POST` | `/folders/make` | `{kind, path}`: a folder (`Sonic`) or one inside it (`Sonic/Classic`) → its path |
+| `POST` | `/folders/rename` | `{kind, path, name}`: its games, saves and pictures go along → its new path |
+| `POST` | `/folders/delete` | `{kind, path}`: only when no game is in it |
+| `GET` | `/trash` | the shelf's trash; `POST` `/trash/remove` `{id, version?}`, `/trash/restore` `{key}`, `/trash/delete` `{key?}` (job) |
+| `GET` | `/extras?id=` | an emulator game's updates and DLC on the shelf; `/manifest` and `/file` take their `extra:…` ids too |
+| `GET` | `/recomp?id=` | does this game have to be built from a console game, and is it finished on the shelf → `{builds, finished, size}` |
+| `POST` | `/recomp?id=` | body: what a PC built for it, laid out as in the game (file by file, as `/import-files`) |
+| `GET` | `/mods?id=` | a game's mods, and the folder they go in; `/mods/notes?id=`: only what was added and removed (a PC asks before each Play) |
+| `POST` | `/mods?id=&name=&source=` | body: a mod's files, laid out as in the game (file by file, as `/import-files`) |
+| `POST` | `/mods/remove` | `{id, key}`: into the shelf's trash |
+| `GET` | `/kept?id=` | a game's extras (files kept with it that it doesn't use) and the room left; `/kept/files?id=&key=`: the files of one, each read with `/file?id=kept:<game id>&path=` |
+| `POST` | `/kept?id=&place=` | body: one file or folder (file by file, as `/import-files`); `place`: `Game files`, `Updates`, `DLC`, `Patches` or `Other` |
+| `POST` | `/kept/sort`, `/kept/remove` | `{id, key, place}`: sort it under something else; `{id, key}`: into the shelf's trash |
 | `GET` | `/jobs`, `/job?id=` | progress, result or error |
 | `POST` | `/job/cancel` | `{id}` |
 | `GET` | `/devices` | paired PCs |
@@ -165,6 +184,7 @@ With a server address in Settings, the app works through the server:
 
 - **Library, details, pictures**: the library comes from `/snapshot`; pictures and screenshots are fetched when shown and kept in the cache.
 - **Install / Play**: the app reads the game's manifest and downloads only missing or changed files. Downloads resume and are checked with sha256.
+- **Several downloads**: a game's files come six at a time, over connections that stay open. When more games download, the one you started first goes first. The others get one file at a time and hold back while it has a big file on the way; when it's done, the next one goes first. Emulators and updates go before games.
 - **Saves**: they go up to the server after playing, and newer ones come down before playing. Nothing gets deleted.
 - **Add game, Re-download, Check for update, Move, Versions**: these are requests. The server does the work and patches the shelf.
 - **Verify**: checks this PC's copy against the server's manifest and downloads the bad files again. It never changes the shelf.

@@ -4,7 +4,7 @@
   import { onMount } from "svelte";
   import { api, pickFile, human } from "./api.js";
 
-  let { c = $bindable(), onerror } = $props();
+  let { c = $bindable(), games = [], onerror } = $props();
   let info = $state(null);
   const OS = [["linux", "Linux"], ["windows", "Windows"], ["macos", "macOS"]];
 
@@ -118,6 +118,10 @@
       onerror(String(e));
     }
   }
+  // is there a game for it on the shelf? Until then nothing is missing yet
+  const has = $derived(new Set(games.filter((g) => g.kind === "Rom").map((g) => (g.system ?? "").toLowerCase())));
+  const wanted = (id) =>
+    [...(defOf(id)?.systems ?? []), ...(c.emulators ?? []).filter((e) => e.uses === id).map((e) => e.system)].some((s) => has.has(s.toLowerCase()));
   // the ones games need first
   const sysShown = $derived([...sys].sort((a, b) => Number(b.needed) - Number(a.needed)));
   async function addFile(id, os, folder) {
@@ -224,7 +228,8 @@
         <div class="sysname"><b>{d?.name ?? h.emulator}</b> <span class="faint small">{h.label}{h.needed ? "" : " · optional"}</span></div>
         <div class="small sysstate">
           {#if h.count}<span class="ok">✓ {h.files.length ? h.files.join(", ") : h.addable ? `${h.count} parts` : "installed"}</span>
-          {:else if h.needed}<span class="bad">missing</span>
+          {:else if h.needed && wanted(h.emulator)}<span class="bad">missing</span>
+          {:else if h.needed}<span class="faint">not needed yet: no {defOf(h.emulator)?.systems[0] ?? ""} games on the shelf</span>
           {:else}<span class="faint">none</span>{/if}
           <div class="faint">{h.hint}</div>
         </div>

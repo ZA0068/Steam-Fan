@@ -2,9 +2,21 @@
   import { api, human } from "./api.js";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
+  import JobsLine from "./JobsLine.svelte";
+  import { jobsUi, dock } from "./jobsui.svelte.js";
+  import { onMount } from "svelte";
   import { look } from "./look.svelte.js";
+  import { drag, press } from "./drag.svelte.js";
+  import { shownFolder, realFolder, within, foldered, parentOf, roomInside, isSystem, shownPath, maxParts } from "./folders.js";
 
-  let { games, view, group = "", filter = "", filterLabel = "", initialSearch = "", status, busy, loaded, hasKey, unknown, onopen, onnav, onadd } = $props();
+  let {
+    games, folders = [], dropOver = null, view, group = "", folder = "", filter = "", filterLabel = "", initialSearch = "", status, jobs = [], loaded, hasKey, unknown,
+    onopen, onnav, onadd, onaddinto, onfolderschanged, onfolderrenamed, onfolderdeleted, onsay,
+  } = $props();
+  // this page's bottom bar holds the jobs line while the panel is small
+  onMount(() => dock());
+  // a job of this kind runs (or waits) already: its button waits, everything else stays usable
+  const running = (what) => jobs.some((j) => !j.done && j.what === what);
   // svelte-ignore state_referenced_locally
   let search = $state(initialSearch);
   const keep = {
@@ -52,14 +64,15 @@
     }
   }
 
-  const titles = { all: "Library", pc: "On this PC", tags: "Collections", Fan: "Fan games", NonSteam: "Non-Steam games", Rom: "Emulator games", Steam: "Steam archive" };
-  const order = ["Fan", "NonSteam", "Rom", "Steam"];
+  const titles = { all: "Library", pc: "On this PC", tags: "Collections", Fan: "Fan games", NonSteam: "Non-Steam games", Recomp: "Recomps", Rom: "Emulator games", Steam: "Steam archive" };
+  const order = ["Fan", "NonSteam", "Recomp", "Rom", "Steam"];
 
   const shown = $derived.by(() => {
     const q = search.trim().toLowerCase();
     return games.filter((g) =>
       (view === "all" || (view === "pc" ? g.on_pc : view === "tags" ? g.tags?.length : g.kind === view)) &&
       (!group || (view === "tags" ? g.tags?.includes(group) : g.group === group)) &&
+      (!folder || (foldered(g.kind) && within(shownFolder(g), folder))) &&
       (!filter || (keep[filter] ?? (() => true))(g)) &&
       (!q || g.name.toLowerCase().includes(q) || g.group.toLowerCase().includes(q) || (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) || !!versionHit(g, q)));
   });
@@ -75,8 +88,127 @@
     return g.versions.find((v) => words.every((w) => hay(v).includes(w) || hay(v).replace(/\s+/g, "").includes(w))) ?? null;
   }
 
-  // sections: by kind on the overview pages, by group (Sonic, Kirby, wii...) inside a kind
+  // ---------------------------------------------------------------- folders
+  // A kind's page without a search or filter: a row for each folder (Sonic, Kirby; a system for
+  // emulator games) with its games, and the folders inside it as tiles. Inside a folder: one row.
+  const foldering = $derived(foldered(view) && !search.trim() && !filter && !group);
+  const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+  const byGame = (a, b) => a.name.localeCompare(b.name) || (a.version ?? "").localeCompare(b.version ?? "", undefined, { numeric: true });
+  /** `path` and the folders above it, as deep as folders go. */
+  function addAll(set, path) {
+    const parts = path.split("/").filter(Boolean);
+    for (let i = 1; i <= Math.min(parts.length, maxParts(view)); i++) set.add(parts.slice(0, i).join("/"));
+  }
+  // the folders on the shelf (empty ones too), and the ones games are only placed in softly
+  const realPaths = $derived.by(() => {
+    const set = new Set();
+    for (const f of folders ?? []) if (f.kind === view) set.add(f.path);
+    for (const g of games) if (g.kind === view) addAll(set, realFolder(g));
+    return set;
+  });
+  const allPaths = $derived.by(() => {
+    const set = new Set(realPaths);
+    for (const g of shown) addAll(set, shownFolder(g));
+    return set;
+  });
+  /** A folder's tile: its name, how many games it shows, a few of their covers. */
+  function tile(path) {
+    const inIt = shown.filter((g) => within(shownFolder(g), path));
+    return {
+      path,
+      name: path.split("/").at(-1),
+      n: inIt.length,
+      real: games.filter((g) => g.kind === view && within(realFolder(g), path)).length,
+      // only shown there softly: no folder on the shelf to drop on, rename or delete
+      virtual: !realPaths.has(path),
+      // games with a picture first; the others get their name tile
+      covers: [...inIt.filter((g) => g.art?.cover), ...inIt.filter((g) => !g.art?.cover)].slice(0, 4),
+    };
+  }
+  const rows = $derived.by(() => {
+    const tops = folder ? [folder] : [...allPaths].filter((p) => !p.includes("/")).sort(byName);
+    const out = tops.map((p) => ({
+      title: folder ? p.split("/").at(-1) : p,
+      path: p,
+      games: shown.filter((g) => shownFolder(g) === p).sort(byGame),
+      tiles: [...allPaths].filter((x) => parentOf(x) === p).sort(byName).map(tile),
+    }));
+    const loose = folder ? [] : shown.filter((g) => !shownFolder(g));
+    if (loose.length) out.push({ title: "Other", path: "", games: loose.sort(byGame), tiles: [] });
+    return out;
+  });
+  // a game, or a download from the file manager, held over a folder
+  const isOver = (path) => {
+    const o = drag.on ? drag.over : dropOver;
+    return o?.path === path && o?.kind === view;
+  };
+
+  // a folder's menu, and naming one (new, or a new name)
+  const online = $derived(status.shelf_online);
+  let menu = $state(null); // { x, y, t: a tile }
+  let naming = $state(null); // { parent, path (null: a new folder), value }
+  let working = $state(false);
+  function openMenu(e, t) {
+    e.preventDefault();
+    e.stopPropagation();
+    menu = { x: Math.min(e.clientX, innerWidth - 240), y: Math.min(e.clientY, innerHeight - 210), t };
+  }
+  function newFolder(parent) {
+    menu = null;
+    naming = { parent, path: null, value: "" };
+  }
+  function renameFolder(t) {
+    menu = null;
+    naming = { parent: parentOf(t.path), path: t.path, value: t.name };
+  }
+  async function saveName() {
+    const n = naming;
+    const name = n?.value.trim();
+    if (!n || working) return;
+    if (!name || (n.path !== null && name === n.path.split("/").at(-1))) {
+      naming = null;
+      return;
+    }
+    working = true;
+    try {
+      if (n.path === null) {
+        const p = await api.folderMake(view, n.parent ? `${n.parent}/${name}` : name);
+        naming = null;
+        await onfolderschanged?.();
+        onsay?.(`Made the folder ${shownPath(p)}. Drag games onto it to put them there.`);
+      } else {
+        const p = await api.folderRename(view, n.path, name);
+        naming = null;
+        await onfolderschanged?.();
+        onfolderrenamed?.(view, n.path, p);
+        onsay?.(`Renamed ${shownPath(n.path)} to ${shownPath(p)}`);
+      }
+    } catch (e) {
+      onsay?.(String(e));
+    } finally {
+      working = false;
+    }
+  }
+  async function removeFolder(t) {
+    menu = null;
+    try {
+      await api.folderDelete(view, t.path);
+      await onfolderschanged?.();
+      onfolderdeleted?.(view, t.path);
+      onsay?.(`Deleted the folder ${shownPath(t.path)}`);
+    } catch (e) {
+      onsay?.(String(e));
+    }
+  }
+  function focus(node) {
+    node.focus();
+    node.select();
+  }
+
+  // sections: by kind on the overview pages, by group (Sonic, Kirby, wii...) inside a kind;
+  // a kind's own page goes by its folders (above)
   const sections = $derived.by(() => {
+    if (foldering) return rows;
     const byKind = view === "all" || view === "pc";
     const map = new Map();
     for (const g of shown) {
@@ -93,6 +225,9 @@
     return keys.map((k) => ({ title: k, games: map.get(k).sort((a, b) => a.name.localeCompare(b.name) || (a.version ?? "").localeCompare(b.version ?? "", undefined, { numeric: true })) }));
   });
 
+  const tileTitle = (t) =>
+    `${shownPath(t.path)}: ${t.n} game${t.n === 1 ? "" : "s"}. ${t.virtual ? "Placed here softly." : "Drop games here to put them in; right-click for more."}`;
+
   function badge(g) {
     if (g.kind === "Steam") {
       const c = g.fresh_code;
@@ -106,9 +241,10 @@
 
 <div class="page">
   <header>
-    <h1>{group || titles[view]}</h1>
-    {#if group || filter}
+    <h1>{group || folder.split("/").at(-1) || titles[view]}</h1>
+    {#if group || filter || folder}
       <div class="chips">
+        {#if folder}<button class="chip" onclick={() => onnav({ folder: "" })} title="Show all of {titles[view]}">{folder.replaceAll("/", " › ")} ✕</button>{/if}
         {#if group}<button class="chip" onclick={() => onnav({ group: "" })} title="Show all of {titles[view]}">{group} ✕</button>{/if}
         {#if filter}<button class="chip" onclick={() => onnav({ filter: "" })}>{filterLabel} ✕</button>{/if}
       </div>
@@ -118,16 +254,20 @@
       <input class="input" placeholder="Search games or groups" bind:value={search} />
     </div>
     <div class="actions">
-      <button class="btn" disabled={busy || !status.shelf_online} onclick={() => api.refresh(false)} title="Look for new or changed games on the shelf"><Icon name="refresh" /> Read shelf</button>
-      <button class="btn" disabled={busy || !status.shelf_online} onclick={() => api.refreshArt(false)} title="Copy artwork from the shelf and find missing covers on SteamGridDB"><Icon name="artwork" /> Artwork</button>
+      {#if foldered(view) && (folder ? roomInside(view, folder) : view !== "Rom")}
+        <button class="btn" disabled={!online} onclick={() => newFolder(folder)}
+          title={online ? (folder ? `A folder inside ${shownPath(folder)}` : "A folder on the shelf to keep games in") : "The shelf is offline"}><Icon name="folder" /> New folder</button>
+      {/if}
+      <button class="btn" disabled={running("read") || !status.shelf_online} onclick={() => api.refresh(false)} title="Look for new or changed games on the shelf"><Icon name="refresh" /> Read shelf</button>
+      <button class="btn" disabled={running("art") || !status.shelf_online} onclick={() => api.refreshArt(false)} title="Copy artwork from the shelf and find missing covers on SteamGridDB"><Icon name="artwork" /> Artwork</button>
       {#if status.steam_running}
-        <button class="btn primary" disabled={busy || !status.shelf_online}
+        <button class="btn primary" disabled={running("steam") || !status.shelf_online}
           onclick={() => (askRestart = true)}
           title="Steam rewrites its library when it quits, so it has to be closed while the library is updated. This quits Steam, updates, and starts it again.">
           <Icon name="update" /> Restart Steam &amp; update
         </button>
       {:else}
-        <button class="btn primary" disabled={busy || !status.shelf_online} onclick={() => api.syncSteam()}
+        <button class="btn primary" disabled={running("steam") || !status.shelf_online} onclick={() => api.syncSteam()}
           title="Add new shelf games to Steam, update changed ones, remove ones that left the shelf">
           <Icon name="update" /> Update Steam library
         </button>
@@ -173,23 +313,43 @@
         <p class="muted">A collection groups games by name only: nothing moves on the shelf, and a game can be in several.
           Open a game and press <b>＋ Collection</b> under its name. To move folders together instead, use <b>Move / Rename</b>.</p>
       </div>
-    {:else if shown.length === 0 && loaded}
+    {:else if shown.length === 0 && loaded && !(foldering && rows.length)}
       <p class="muted none">No games match.</p>
     {/if}
 
-    {#each sections as s (s.title)}
+    {#each sections as s (s.path ?? s.title)}
+      {@const isRow = !!s.tiles && !!s.path}
       <section>
-        <h3>
-          {#if !group && view !== "all" && view !== "pc"}
+        <h3 data-folder={isRow ? s.path : undefined} data-kind={view} class:over={isRow && isOver(s.path)}
+          oncontextmenu={isRow ? (e) => openMenu(e, tile(s.path)) : undefined}>
+          {#if isRow && !folder}
+            <button class="sect" onclick={() => onnav({ folder: s.path })} title="Open {s.title}. Drop games here to put them in; right-click for more">{s.title}</button>
+          {:else if !s.tiles && !group && view !== "all" && view !== "pc"}
             <button class="sect" onclick={() => onnav({ group: s.title })} title="Only {s.title}">{s.title}</button>
           {:else}{s.title}{/if}
-          <span>{s.games.length}</span>
+          <span>{s.games.length + (s.tiles ?? []).reduce((n, t) => n + t.n, 0)}</span>
+          {#if isRow && roomInside(view, s.path)}
+            <button class="hnew" disabled={!online} onclick={() => newFolder(s.path)} title={online ? `A new folder in ${shownPath(s.path)}` : "The shelf is offline"}>＋ New folder</button>
+          {/if}
         </h3>
+        {#if isRow && !s.games.length && !s.tiles.length}
+          <p class="faint emptyrow">Nothing in it yet: drag games onto it, or drop a download here.</p>
+        {/if}
         {#if layout === "list"}
-          <div class="list">
+          <div class="list" class:bare={!s.games.length && !s.tiles?.length}>
+            {#each s.tiles ?? [] as t (t.path)}
+              <button class="row frow" class:over={isOver(t.path)} data-folder={t.virtual ? undefined : t.path} data-kind={view}
+                onclick={() => onnav({ folder: t.path })} oncontextmenu={(e) => openMenu(e, t)} title={tileTitle(t)}>
+                <span class="thumb fic"><Icon name="folder" /></span>
+                <span class="rname">{t.name}</span>
+                <span class="rcol">{t.n} game{t.n === 1 ? "" : "s"}</span>
+                <span class="rcol"></span><span class="rcol"></span><span class="rcol num"></span><span class="rcol"></span>
+              </button>
+            {/each}
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
-              <button class="row" onclick={() => onopen(g.id)}>
+              <button class="row" class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind}
+                onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()}>
                 <span class="thumb">{#if g.art.icon}<img src={g.art.icon} alt="" loading="lazy" />{:else if g.art.cover}<img src={g.art.thumb ?? g.art.cover} alt="" loading="lazy" />{/if}</span>
                 <span class="rname">{g.name}{#if g.version}<span class="rver">{g.version}{g.versions?.length > 1 ? ` · ${g.versions.length}` : ""}</span>{/if}</span>
                 <span class="rcol">{g.group}</span>
@@ -201,19 +361,33 @@
             {/each}
           </div>
         {:else if layout === "shelves"}
-          <div class="shelf" style="--w:{zoom}px">
+          <div class="shelf" class:bare={!s.games.length && !s.tiles?.length} style="--w:{zoom}px">
+            {#each s.tiles ?? [] as t (t.path)}
+              <button class="scard ftile" class:over={isOver(t.path)} data-folder={t.virtual ? undefined : t.path} data-kind={view}
+                onclick={() => onnav({ folder: t.path })} oncontextmenu={(e) => openMenu(e, t)} title={tileTitle(t)}>
+                <div class="art">{@render mosaic(t)}</div>
+              </button>
+            {/each}
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
-              <button class="scard" onclick={() => onopen(g.id)} onmouseenter={() => (spot = g.id)} onfocus={() => (spot = g.id)} title={g.name}>
+              <button class="scard" class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind}
+                onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} onmouseenter={() => (spot = g.id)} onfocus={() => (spot = g.id)} title={g.name}>
                 <div class="art"><Cover game={g} />{#if b}<span class="badge {b.cls}">{b.text}</span>{/if}</div>
               </button>
             {/each}
           </div>
         {:else}
-        <div class="grid" style="--w:{zoom}px">
+        <div class="grid" class:bare={!s.games.length && !s.tiles?.length} style="--w:{zoom}px">
+            {#each s.tiles ?? [] as t (t.path)}
+              <button class="card ftile" class:over={isOver(t.path)} data-folder={t.virtual ? undefined : t.path} data-kind={view}
+                onclick={() => onnav({ folder: t.path })} oncontextmenu={(e) => openMenu(e, t)} title={tileTitle(t)}>
+                <div class="art">{@render mosaic(t)}</div>
+                <div class="title"><span class="fic"><Icon name="folder" /></span>{t.name}</div>
+              </button>
+            {/each}
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
-              <button class="card" class:soft={g.soft} onclick={() => onopen(g.id)} title={g.soft ? `${g.name}: placed here softly, its folder is ${g.soft.group}/${g.soft.name}` : realN(g) > 1 ? `${g.name}: ${realN(g)} versions, Play uses ${g.version}` : g.name}>
+              <button class="card" class:soft={g.soft} class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind} onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} title={g.soft ? `${g.name}: placed here softly, its folder is ${g.soft.group}/${g.soft.name}` : realN(g) > 1 ? `${g.name}: ${realN(g)} versions, Play uses ${g.version}` : g.name}>
                 <div class="art">
                   <Cover game={g} />
                   {#if b}<span class="badge {b.cls}">{b.text}</span>{/if}
@@ -232,8 +406,20 @@
     {/each}
   </div>
 
+  {#snippet mosaic(t)}
+    <div class="mosaic">
+      {#each [0, 1, 2, 3] as i}<span>{#if t.covers[i]}<Cover game={t.covers[i]} size="mini" />{/if}</span>{/each}
+    </div>
+    <span class="fcount"><Icon name="folder" /> {t.n}</span>
+  {/snippet}
+
+
   <footer>
-    <span class="faint">{shown.length} games</span>
+    <div class="footl">
+      <span class="faint">{shown.length} games</span>
+      <!-- the jobs panel made small: its line lives here, in the bar -->
+      {#if jobsUi.min}<JobsLine {jobs} docked />{/if}
+    </div>
     <div class="layouts" role="group" aria-label="Layout">
       {#each [["grid", "Grid"], ["list", "List"], ["shelves", "Shelves"]] as [id, label]}
         <button class:on={layout === id} onclick={() => setLayout(id)} title="{label} layout"><Icon name={id} /></button>
@@ -244,6 +430,47 @@
     {:else}<span></span>{/if}
   </footer>
 </div>
+
+<svelte:window onkeydown={(e) => { if (e.key === "Escape" && menu) menu = null; }} />
+
+{#if menu}
+  {@const m = menu}
+  <div class="menuback" role="presentation" onclick={() => (menu = null)} oncontextmenu={(e) => { e.preventDefault(); menu = null; }}></div>
+  <div class="fmenu" style="left:{m.x}px;top:{m.y}px">
+    <button onclick={() => { menu = null; onnav({ folder: m.t.path }); }}>Open</button>
+    {#if !m.t.virtual}
+      <button disabled={!online} onclick={() => { menu = null; onaddinto?.(view, m.t.path); }}>Add a game here…</button>
+      {#if roomInside(view, m.t.path)}<button disabled={!online} onclick={() => newFolder(m.t.path)}>New folder inside</button>{/if}
+      {#if !isSystem(view, m.t.path)}
+        <button disabled={!online} onclick={() => renameFolder(m.t)}>Rename…</button>
+        <button class="del" disabled={!online || m.t.real > 0} onclick={() => removeFolder(m.t)}
+          title={m.t.real > 0 ? "Move its games out first (drag them onto another folder)" : "Only an empty folder can be deleted"}>Delete{m.t.real > 0 ? ` (holds ${m.t.real})` : ""}</button>
+      {:else}
+        <div class="mnote">A system's emulator is set in Settings › Emulators</div>
+      {/if}
+    {:else}
+      <div class="mnote">Its games are only placed here softly</div>
+    {/if}
+    {#if !online}<div class="mnote">The shelf is offline</div>{/if}
+  </div>
+{/if}
+
+{#if naming}
+  <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && !working && (naming = null)}>
+    <div class="modal small">
+      <header><h2>{naming.path === null ? (naming.parent ? `New folder in ${shownPath(naming.parent)}` : "New folder") : `Rename ${shownPath(naming.path)}`}</h2></header>
+      <div class="body">
+        <input class="input" use:focus bind:value={naming.value} placeholder="Folder name" disabled={working}
+          onkeydown={(e) => { e.stopPropagation(); if (e.key === "Enter") saveName(); if (e.key === "Escape") naming = null; }} />
+        {#if naming.path !== null}<p class="faint tip">Its games go along, with their saves, pictures, copies on this PC and Steam entries.</p>{/if}
+      </div>
+      <footer>
+        <button class="btn" disabled={working} onclick={() => (naming = null)}>Cancel</button>
+        <button class="btn primary" disabled={working || !naming.value.trim()} onclick={saveName}>{working ? "Saving…" : naming.path === null ? "Make it" : "Rename"}</button>
+      </footer>
+    </div>
+  </div>
+{/if}
 
 {#if askRestart}
   <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && (askRestart = false)}>
@@ -278,7 +505,7 @@
   .sect { all: unset; cursor: pointer; }
   .sect:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
   .chips { display: flex; gap: 6px; }
-  .chip { border: 1px solid rgba(var(--accent-rgb), .5); background: rgba(var(--accent-rgb), .12); color: var(--accent-text); border-radius: 99px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; }
+  .chip { border: 1px solid rgba(var(--accent-rgb), .5); background: rgba(var(--accent-rgb), .12); color: var(--accent-text); border-radius: 99px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
   .chip:hover { background: rgba(var(--accent-rgb), .25); }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, var(--w)); gap: 22px 20px; }
   /* cards out of view aren't drawn at all, which keeps scrolling smooth with hundreds of games */
@@ -298,6 +525,7 @@
   .empty img { width: 110px; opacity: .9; }
   .none { padding: 20px 0; }
   footer { display: flex; align-items: center; justify-content: space-between; padding: 8px 28px; border-top: 1px solid var(--line); font-size: 12px; }
+  .footl { display: flex; align-items: center; gap: 14px; min-width: 0; }
   .card.soft :global(.art) { outline: 2px dashed rgba(var(--accent-rgb), .55); outline-offset: 3px; }
   .softmark { color: var(--accent-text); }
   .hit { font-size: 11.5px; color: var(--accent-text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -336,5 +564,29 @@
   .scard:hover .art, .scard:focus-visible .art { transform: scale(1.05); box-shadow: 0 14px 30px rgba(0, 0, 0, .55), 0 0 0 3px var(--accent); }
   .scard:focus-visible { outline: none; }
   .zoom { display: flex; align-items: center; gap: 8px; color: var(--faint); }
+  /* folders */
+  .mosaic { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 4px; aspect-ratio: 2 / 3; padding: 7px; border-radius: var(--r); background: linear-gradient(160deg, var(--panel), var(--bg-2)); border: 1px solid var(--line-2); box-sizing: border-box; }
+  .mosaic span { border-radius: 5px; overflow: hidden; background: rgba(var(--accent-rgb), .06); min-height: 0; }
+  .mosaic :global(.mini) { height: 100%; border-radius: 0; }
+  .fcount { position: absolute; bottom: 8px; right: 8px; display: inline-flex; gap: 5px; align-items: center; font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 6px; background: rgba(var(--bg-rgb), .85); border: 1px solid var(--line-2); color: var(--text); }
+  .fic { color: var(--accent-text); margin-right: 5px; }
+  .ftile .title { font-weight: 600; }
+  .card.over .art, .scard.over .art { transform: scale(1.04); box-shadow: 0 0 0 3px var(--accent), 0 14px 30px rgba(0, 0, 0, .5); }
+  .row.over, .frow.over { background: rgba(var(--accent-rgb), .3); outline: 2px dashed var(--accent); outline-offset: -2px; }
+  h3.over { color: var(--text); outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: 6px; }
+  .hnew { all: unset; margin-left: 6px; font-size: 11px; letter-spacing: .3px; text-transform: none; color: var(--faint); padding: 2px 8px; border-radius: 6px; border: 1px dashed transparent; cursor: pointer; opacity: .7; }
+  h3:hover .hnew { opacity: 1; border-color: var(--line-2); }
+  .hnew:hover:not(:disabled) { color: var(--accent-text); border-color: var(--accent); }
+  .hnew:disabled { opacity: .35; cursor: default; }
+  .emptyrow { margin: -4px 0 10px; font-size: 12.5px; }
+  .list.bare, .shelf.bare, .grid.bare { display: none; }
+  .menuback { position: fixed; inset: 0; z-index: 70; }
+  .fmenu { position: fixed; z-index: 71; min-width: 210px; padding: 5px; border-radius: var(--r); background: var(--panel); border: 1px solid var(--line-2); box-shadow: 0 12px 34px rgba(0, 0, 0, .5); display: flex; flex-direction: column; }
+  .fmenu button { all: unset; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--text); }
+  .fmenu button:hover:not(:disabled) { background: rgba(var(--accent-rgb), .18); }
+  .fmenu button:disabled { opacity: .45; cursor: default; }
+  .fmenu .del { color: var(--bad); }
+  .mnote { padding: 6px 12px; font-size: 11.5px; color: var(--faint); }
+  .tip { font-size: 12px; margin-top: 10px; }
   .zoom input { accent-color: var(--accent); width: 140px; }
 </style>

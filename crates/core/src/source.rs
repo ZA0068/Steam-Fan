@@ -10,6 +10,7 @@
 //! * Pages that need a browser (MediaFire, forum pages, captchas) can't be fetched:
 //!   the error says so, and the app offers to open the page instead.
 
+use crate::github::Want;
 use crate::artwork::{self, Info};
 use crate::config::Config;
 use crate::shelf::Game;
@@ -140,10 +141,6 @@ fn file_name_from(url: &str, disposition: Option<&str>) -> String {
     if last.contains('.') { last.to_string() } else { "download.zip".to_string() }
 }
 
-fn direct(url: &str, dir: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
-    direct_named(url, None, dir, UA, GAME_BY_HAND, cancel, cb)
-}
-
 /// `ua`: who to say is asking. `by_hand`: what to do if the link answers with a web page.
 fn direct_named(url: &str, name: Option<&str>, dir: &Path, ua: &str, by_hand: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
     // a long timeout: a game can be gigabytes
@@ -204,33 +201,62 @@ fn mega(url: &str, dir: &Path) -> Result<PathBuf> {
 
 /// Download the game file from its link into a fresh temporary folder. Returns the file.
 pub fn fetch(url: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
+    fetch_or(url, GAME_BY_HAND, cancel, cb)
+}
+
+/// `fetch`, for a game that's there already: its own kind of file, where a link has several.
+pub fn fetch_game(url: &str, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
+    fetch_want(url, Want::of(g), GAME_BY_HAND, cancel, cb)
+}
+
+/// `fetch`; `by_hand`: what to do when the link needs a browser.
+pub(crate) fn fetch_or(url: &str, by_hand: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
+    fetch_want(url, Want::Windows, by_hand, cancel, cb)
+}
+
+fn fetch_want(url: &str, want: Want, by_hand: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
     let dir = download_dir()?;
     match host_of(url) {
-        Host::Direct(u) => direct(&u, &dir, cancel, cb),
+        Host::Direct(u) => direct_named(&u, None, &dir, UA, by_hand, cancel, cb),
         Host::Mega => mega(url, &dir),
         Host::GameJolt(id) => {
             let (u, b) = crate::gamejolt::resolve(id)?;
-            direct_named(&u, Some(&b.filename), &dir, UA, GAME_BY_HAND, cancel, cb)
+            direct_named(&u, Some(&b.filename), &dir, UA, by_hand, cancel, cb)
         }
         Host::GameBanana(m, id) => {
             let f = crate::gamebanana::resolve(m, id)?;
-            direct_named(&f.url, Some(&f.name), &dir, UA, GAME_BY_HAND, cancel, cb)
+            direct_named(&f.url, Some(&f.name), &dir, UA, by_hand, cancel, cb)
         }
         Host::GitHub(o, r, t) => {
-            let a = crate::github::resolve(&o, &r, t.as_deref())?;
-            direct_named(&a.url, Some(&a.name), &dir, UA, GAME_BY_HAND, cancel, cb)
+            let a = crate::github::resolve(&o, &r, t.as_deref(), want)?;
+            let f = direct_named(&a.url, Some(&a.name), &dir, UA, by_hand, cancel, cb)?;
+            if let Some(sum) = &a.sha256 {
+                if crate::integrity::hash_file(&f, cancel, &mut |_| {})? != *sum {
+                    bail!("{} didn't arrive whole: it doesn't match GitHub's checksum. Try again", a.name);
+                }
+            }
+            Ok(f)
         }
-        Host::Manual(site) => bail!("{site} can't be downloaded automatically. Download it in your browser, then use Re-download > Use a file I downloaded."),
+        Host::Manual(site) => bail!("{site} can't be downloaded automatically. {by_hand}"),
     }
 }
 
 /// What the link serves right now (size, date, tag), to notice a newer upload. None: can't tell for this kind of link.
 pub fn remote_stamp(url: &str) -> Result<Option<String>> {
+    stamp_want(url, Want::Windows)
+}
+
+/// `remote_stamp`, for the file this game would get.
+pub fn game_stamp(url: &str, g: &Game) -> Result<Option<String>> {
+    stamp_want(url, Want::of(g))
+}
+
+fn stamp_want(url: &str, want: Want) -> Result<Option<String>> {
     let u = match host_of(url) {
         Host::Direct(u) => u,
         Host::GameJolt(id) => return Ok(Some(crate::gamejolt::latest_build(id)?.stamp())),
         Host::GameBanana(m, id) => return Ok(Some(crate::gamebanana::resolve(m, id)?.stamp())),
-        Host::GitHub(o, r, t) => return Ok(Some(crate::github::resolve(&o, &r, t.as_deref())?.stamp())),
+        Host::GitHub(o, r, t) => return Ok(Some(crate::github::resolve(&o, &r, t.as_deref(), want)?.stamp())),
         _ => return Ok(None),
     };
     let r = match ureq::head(&u).set("User-Agent", UA).timeout(std::time::Duration::from_secs(20)).call() {
@@ -269,7 +295,7 @@ pub fn describe(url: &str) -> Result<String> {
             format!("GameBanana {m} {id}\n  file:  {} ({} bytes, file {})\n  from:  {}", f.name, f.size, f.id, f.url)
         }
         Host::GitHub(o, r, t) => {
-            let a = crate::github::resolve(&o, &r, t.as_deref())?;
+            let a = crate::github::resolve(&o, &r, t.as_deref(), Want::Windows)?;
             format!("GitHub {o}/{r}, release {}\n  file:  {} ({} bytes)\n  from:  {}", a.tag, a.name, a.size, a.url)
         }
         Host::Manual(site) => format!("{site}: needs a browser"),
@@ -327,7 +353,7 @@ pub fn check_update(g: &Game) -> Result<String> {
     if info.download.trim().is_empty() {
         bail!("no download link: add it under About > Edit");
     }
-    match remote_stamp(info.download.trim())? {
+    match game_stamp(info.download.trim(), g)? {
         None => Ok("This kind of link (MEGA, a web page) can't be checked for updates; open it to see.".into()),
         Some(now) if info.download_stamp.is_empty() => Ok(format!("Can't tell yet: nothing was downloaded from this link by Steam-Fan. It serves: {now}")),
         Some(now) if now == info.download_stamp => Ok("Up to date: the link still serves the same file.".into()),
@@ -336,7 +362,7 @@ pub fn check_update(g: &Game) -> Result<String> {
 }
 
 pub fn save_stamp(cfg: &Config, g: &Game, info: &mut Info) {
-    if let Ok(Some(st)) = remote_stamp(info.download.trim()) {
+    if let Ok(Some(st)) = game_stamp(info.download.trim(), g) {
         info.download_stamp = st;
         let _ = artwork::save_info(cfg, g, info);
     }

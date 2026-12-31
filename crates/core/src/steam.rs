@@ -140,7 +140,7 @@ pub fn id_from_launch(opts: &str) -> Option<String> {
     if opts.contains(" launch ") || opts.starts_with("launch ") {
         // "<steam-fan>" launch "<kind>:<path>" ..., or launch "<kind>:<path>"
         if let Some(id) = first_quoted_after(&format!(" {opts}"), " launch") {
-            if ["fan:", "nonsteam:", "rom:"].iter().any(|k| id.starts_with(k)) {
+            if id.split_once(':').and_then(|(k, _)| crate::Kind::from_prefix(k)).is_some_and(|k| k != crate::Kind::Steam) {
                 return Some(id);
             }
         }
@@ -324,6 +324,17 @@ pub fn sync_shortcuts_renamed(
         }
     }
 
+    // the very same game twice: the first (the older entry, with the play time) stays. Only by the
+    // id it has itself: versions have entries of their own, which `renames` counts to their game
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|e| match id_from_launch(e.str("LaunchOptions")) {
+        Some(id) if wanted.iter().any(|w| w.id == id) && !seen.insert(id.clone()) => {
+            compat.remove(&(e.i32("appid").unwrap_or(0) as u32).to_string());
+            report.removed.push(id);
+            false
+        }
+        _ => true,
+    });
     if prune {
         let keep: std::collections::HashSet<&str> = wanted.iter().map(|w| w.id.as_str()).collect();
         entries.retain(|e| match ours(e) {
@@ -386,6 +397,62 @@ mod tests {
         // made before: still recognized (and rewritten by the next sync)
         let before = r#""/home/zain/.local/bin/steam-fan" launch "rom:wii/ssbb.iso""#;
         assert_eq!(id_from_launch(before).unwrap(), "rom:wii/ssbb.iso");
+    }
+
+    /// Every kind of game is known again at the next update: updated, not added once more. One
+    /// that's in there twice stays once, the older entry.
+    #[test]
+    fn a_game_is_in_steam_once() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = Config { steam_root: t.path().to_string_lossy().into(), ..Default::default() };
+        let dir = t.path().join("userdata/1/config");
+        fs::create_dir_all(&dir).unwrap();
+        let bin = Path::new("/bin/steam-fan");
+        let ids = ["fan:Sonic/World", "nonsteam:Demos/Rog", "recomp:Mario/3D World", "rom:wii/ssbb.iso"];
+        let want: Vec<Wanted> = ids
+            .iter()
+            .map(|id| Wanted {
+                id: id.to_string(),
+                name: id.to_string(),
+                exe: "/x".into(),
+                start_dir: "/".into(),
+                launch_options: launch_options(bin, id, !id.starts_with("rom:")),
+                tag: String::new(),
+                icon: String::new(),
+                proton: false,
+            })
+            .collect();
+        let mut list = BMap::default();
+        for (n, w) in want.iter().chain([&want[2]]).enumerate() {
+            let mut e = BMap::default();
+            e.set("appid", BValue::I32(n as i32 + 1));
+            for (k, v) in [("AppName", w.name.clone()), ("Exe", quote(&w.exe)), ("StartDir", quote(&w.start_dir)), ("LaunchOptions", w.launch_options.clone())] {
+                e.set(k, BValue::Str(v));
+            }
+            list.set(&n.to_string(), BValue::Map(e));
+        }
+        let mut all = BMap::default();
+        *all.map_mut("shortcuts") = list;
+        fs::write(dir.join("shortcuts.vdf"), vdf::binary_dump(&all)).unwrap();
+        // (a dry run: the same work, without the question whether Steam is closed)
+        let r = sync_shortcuts(&cfg, &want, true, true).unwrap();
+        assert_eq!((r.added.len(), r.updated.len(), r.removed), (0, 0, vec![ids[2].to_string()]));
+        // to start it from the window, its pictures: found too
+        assert_eq!(shortcut_ids(&cfg).len(), 4);
+        // versions with entries of their own (they count to their game, `renames`) all stay
+        let mut list = all.map("shortcuts").unwrap().clone();
+        let mut renames = std::collections::HashMap::new();
+        for (n, v) in ["fan:Sonic/World/v1", "fan:Sonic/World/v2"].iter().enumerate() {
+            let mut e = BMap::default();
+            e.set("appid", BValue::I32(n as i32 + 10));
+            e.set("LaunchOptions", BValue::Str(launch_options(bin, v, true)));
+            list.set(&format!("{}", n + 5), BValue::Map(e));
+            renames.insert(v.to_string(), ids[0].to_string());
+        }
+        *all.map_mut("shortcuts") = list;
+        fs::write(dir.join("shortcuts.vdf"), vdf::binary_dump(&all)).unwrap();
+        let r = sync_shortcuts_renamed(&cfg, &want, &renames, true, true).unwrap();
+        assert_eq!((r.added.len(), r.updated.len(), r.removed), (0, 0, vec![ids[2].to_string()]));
     }
 
     #[test]

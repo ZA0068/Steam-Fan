@@ -16,7 +16,7 @@ use crate::shelf::{Game, GroupScan};
 use crate::transfer::{Cancel, Progress};
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -26,10 +26,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The token this PC got when it was paired, kept with the other secrets.
 pub const TOKEN: &str = "STEAM_FAN_SERVER_TOKEN";
+/// The most of a file that's read from the server at a time.
+pub const PIECE: usize = 256 * 1024;
 
 pub struct Server {
     pub base: String,
     token: String,
+    /// Connections that stay open between downloads (`pooled`).
+    pool: Option<ureq::Agent>,
 }
 
 fn agent(read_secs: u64) -> ureq::Agent {
@@ -64,7 +68,7 @@ pub fn active(cfg: &Config) -> Option<Server> {
     }
     let list = cfg.servers.clone();
     let found = crate::reach::ask(&servers_key(cfg), Duration::from_secs(3), move || first_answering(&list))?;
-    Some(Server { base: found, token: secrets::get(TOKEN) })
+    Some(Server { base: found, token: secrets::get(TOKEN), pool: None })
 }
 
 /// Ask the servers now (Update library, "Check now"); a few seconds at most.
@@ -137,17 +141,27 @@ pub fn discover() -> Vec<String> {
     v.into_iter().map(|(_, b)| b).collect()
 }
 
-/// Can the server do this (a name from its health answer's `features`)? An older server doesn't
-/// say; asked at most once a minute.
 /// What the server said it can do, and when (asked again after a minute).
-static KNOWN: Mutex<Option<(Instant, String, Vec<String>)>> = Mutex::new(None);
+type Known = Option<(Instant, String, Vec<String>)>;
+static KNOWN: Mutex<Known> = Mutex::new(None);
 
+/// Can the server do this (a name from its health answer's `features`)? An older server doesn't
+/// say; asked at most once a minute. An error: it doesn't answer now, which isn't "too old".
+pub fn server_can(cfg: &Config, feature: &str) -> Result<bool> {
+    can(&KNOWN, &require(cfg)?, feature)
+}
+
+/// The same where a server that doesn't answer and one that's too old come to the same thing.
 pub fn server_knows(cfg: &Config, feature: &str) -> bool {
-    let Some(s) = active(cfg) else { return false };
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, base, list)) = known.as_ref() {
-        if *base == s.base && at.elapsed().as_secs() < 60 {
-            return list.iter().any(|f| f == feature);
+    server_can(cfg, feature).unwrap_or(false)
+}
+
+fn can(known: &Mutex<Known>, s: &Server, feature: &str) -> Result<bool> {
+    let before = known.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(_, base, _)| *base == s.base);
+    let has = |list: &[String]| list.iter().any(|f| f == feature);
+    if let Some((at, _, list)) = &before {
+        if at.elapsed().as_secs() < 60 {
+            return Ok(has(list));
         }
     }
     #[derive(Deserialize)]
@@ -155,10 +169,19 @@ pub fn server_knows(cfg: &Config, feature: &str) -> bool {
         #[serde(default)]
         features: Vec<String>,
     }
-    let list = s.get_json::<Health>("/health").map(|h| h.features).unwrap_or_default();
-    let yes = list.iter().any(|f| f == feature);
-    *known = Some((Instant::now(), s.base.clone(), list));
-    yes
+    // (a big upload keeps the line so busy that an answer can take too long)
+    match steady(|| s.get_json::<Health>("/health")) {
+        Ok(h) => {
+            let yes = has(&h.features);
+            *known.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), s.base.clone(), h.features));
+            Ok(yes)
+        }
+        // what it said before still holds; the next one asks again
+        Err(e) => match before {
+            Some((_, _, list)) => Ok(has(&list)),
+            None => Err(e.context("Steam-Fan-Server doesn't answer")),
+        },
+    }
 }
 
 /// A version's own screenshots need a server that keeps them apart from the game's: an older
@@ -166,7 +189,7 @@ pub fn server_knows(cfg: &Config, feature: &str) -> bool {
 pub(crate) fn require_own_shots(cfg: &Config) -> Result<()> {
     // no server answering: say that, not "too old"
     let s = require(cfg)?;
-    if !server_knows(cfg, "own-shots") {
+    if !server_can(cfg, "own-shots")? {
         bail!("{}", too_old(&format!("can't keep {}", "a version's own screenshots"), &s.base));
     }
     Ok(())
@@ -312,6 +335,57 @@ pub fn require(cfg: &Config) -> Result<Server> {
     active(cfg).with_context(|| format!("Steam-Fan-Server isn't reachable (tried {})", cfg.servers.join(", ")))
 }
 
+/// The server for moving a lot of data (adding a game, copying one to this PC): an address on
+/// the home network when one answers now, else the one in use. The address in use is
+/// remembered for a minute; when the home one missed its moment (Wi-Fi, the server restarting),
+/// that was Tailscale's, which goes the same way with two layers of encryption more, and makes
+/// an archive go whole for the NAS to unpack instead of unpacked here.
+fn for_big(cfg: &Config) -> Result<Server> {
+    let s = require(cfg)?;
+    if nearby(&s) {
+        return Ok(s);
+    }
+    for base in cfg.servers.iter().map(|b| clean(b)) {
+        let home = Server { base, token: s.token.clone(), pool: None };
+        if nearby(&home) && answers(&home.base) {
+            return Ok(home);
+        }
+    }
+    Ok(s)
+}
+
+/// No answer, or cut off part-way: the connection, not something the server said.
+#[derive(Debug)]
+struct Lost(String);
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// Was it only the connection that broke off (trying again can help)?
+pub(crate) fn lost(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Lost>().is_some()
+}
+
+/// Try again when the connection breaks off for a moment (Wi-Fi): one slow answer isn't the end of
+/// a whole backup. Only for what can be done twice.
+fn steady<T>(mut what: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut wait = [1, 3, 8].into_iter();
+    loop {
+        match what() {
+            Err(e) if lost(&e) => match wait.next() {
+                Some(s) => std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { s })),
+                None => return Err(e),
+            },
+            x => return x,
+        }
+    }
+}
+
 fn api_error(e: ureq::Error) -> anyhow::Error {
     match e {
         ureq::Error::Status(401, _) => anyhow::anyhow!("this PC isn't paired with Steam-Fan-Server: pair it in Settings"),
@@ -326,7 +400,7 @@ fn api_error(e: ureq::Error) -> anyhow::Error {
         e => {
             // no answer at all: maybe it went away; asked again at the next look
             crate::reach::doubt("servers:");
-            crate::source::net_error("http://steam-fan-server", e)
+            Lost(format!("{:#}", crate::source::net_error("http://steam-fan-server", e))).into()
         }
     }
 }
@@ -336,7 +410,19 @@ impl Server {
         format!("{}/api{path}", self.base)
     }
     fn req(&self, method: &str, path: &str, read_secs: u64) -> ureq::Request {
-        agent(read_secs).request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token))
+        let agent = self.pool.clone().unwrap_or_else(|| agent(read_secs));
+        agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token))
+    }
+
+    /// The same server for many downloads: its connections are used again, instead of a new one
+    /// for every file.
+    fn pooled(self) -> Server {
+        let pool = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(60))
+            .max_idle_connections_per_host(crate::downloads::FIRST)
+            .build();
+        Server { pool: Some(pool), ..self }
     }
 
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -374,35 +460,46 @@ impl Server {
 
     /// Send a file as the body of a request (game archives: streamed, not read into memory).
     pub fn upload<T: DeserializeOwned>(&self, path: &str, file: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<T> {
-        struct Counting<'a> {
-            f: fs::File,
+        let size = fs::metadata(file)?.len();
+        self.upload_from(path, fs::File::open(file)?, size, cancel, cb)
+    }
+
+    /// `upload`, of `size` bytes read from `from`.
+    pub fn upload_from<T: DeserializeOwned>(&self, path: &str, from: impl Read, size: u64, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<T> {
+        struct Counting<'a, R> {
+            f: R,
             p: Progress,
             cb: &'a mut dyn FnMut(&Progress),
             cancel: &'a Cancel,
+            last: std::time::Instant,
         }
-        impl Read for Counting<'_> {
+        impl<R: Read> Read for Counting<'_, R> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.cancel.is_cancelled() {
                     return Err(std::io::Error::other("stopped"));
                 }
                 let n = self.f.read(buf)?;
                 self.p.done_bytes += n as u64;
-                (self.cb)(&self.p);
+                if n == 0 || self.last.elapsed().as_millis() > 150 {
+                    (self.cb)(&self.p);
+                    self.last = std::time::Instant::now();
+                }
                 Ok(n)
             }
         }
-        let size = fs::metadata(file)?.len();
         let p = Progress { total_bytes: size, total_files: 1, current: "sending to the server".into(), ..Default::default() };
-        let r = Counting { f: fs::File::open(file)?, p, cb, cancel };
+        let r = Counting { f: from, p, cb, cancel, last: std::time::Instant::now() };
         self.req("POST", path, 3600)
             .set("Content-Length", &size.to_string())
             .send(r)
             .map_err(|e| match &e {
                 // cut off while sending: the server ended it (or restarted, or the network dropped)
-                ureq::Error::Transport(t) if t.kind() == ureq::ErrorKind::Io && !cancel.is_cancelled() => anyhow::anyhow!(
+                ureq::Error::Transport(t) if t.kind() == ureq::ErrorKind::Io && !cancel.is_cancelled() => Lost(
                     "the server stopped taking the file part-way. It may have refused it: the reason is in its log \
                      (Container Manager → Container → steam-fan-server → Log, or `docker logs steam-fan-server`)"
-                ),
+                        .into(),
+                )
+                .into(),
                 _ => api_error(e),
             })?
             .into_json()
@@ -411,14 +508,39 @@ impl Server {
 
     /// Download into `dst`, resuming a cut-off download (`.steam-fan-part` next to it).
     /// The file gets `mtime` as its date, so later checks see it's the same as the server's.
+    /// A file from the server. When the connection breaks off or nothing comes any more (Wi-Fi),
+    /// it goes on from there by itself, and gives up after five tries that brought nothing.
     pub fn download(&self, path: &str, dst: &Path, size: u64, mtime: i64, cancel: &Cancel, on_bytes: &mut dyn FnMut(u64)) -> Result<()> {
+        let (mut told, mut before, mut tries) = (0, 0, 0);
+        loop {
+            let e = match self.download_once(path, dst, size, mtime, cancel, &mut told, on_bytes) {
+                Err(e) if lost(&e) && !cancel.is_cancelled() => e,
+                x => return x,
+            };
+            tries = if told > before { 1 } else { tries + 1 };
+            before = told;
+            if tries > 5 {
+                return Err(e.context(format!("{} didn't arrive completely; the next try goes on from here", dst.file_name().unwrap_or_default().to_string_lossy())));
+            }
+            for _ in 0..if cfg!(test) { 0 } else { tries * 10 } {
+                if cancel.is_cancelled() {
+                    bail!("stopped");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// One try of `download`. `told`: how much of the file `on_bytes` knows of already.
+    #[allow(clippy::too_many_arguments)]
+    fn download_once(&self, path: &str, dst: &Path, size: u64, mtime: i64, cancel: &Cancel, told: &mut u64, on_bytes: &mut dyn FnMut(u64)) -> Result<()> {
         fs::create_dir_all(dst.parent().context("no folder")?)?;
         let part = dst.with_file_name(format!(".{}.steam-fan-part", dst.file_name().unwrap().to_string_lossy()));
         let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if have > size {
             have = 0;
         }
-        let mut req = self.req("GET", path, 300);
+        let mut req = self.req("GET", path, 60);
         if have > 0 {
             req = req.set("Range", &format!("bytes={have}-"));
         }
@@ -430,19 +552,27 @@ impl Server {
             have = 0;
             fs::File::create(&part)?
         };
-        on_bytes(have);
+        let mut tell = |have: u64| {
+            if have > *told {
+                on_bytes(have - *told);
+                *told = have;
+            }
+        };
+        tell(have);
         let mut rd = resp.into_reader();
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; PIECE];
         loop {
             if cancel.is_cancelled() {
                 bail!("stopped");
             }
-            let n = rd.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
+            let n = match rd.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => return Err(Lost(format!("the connection to the server broke off ({e})")).into()),
+            };
             out.write_all(&buf[..n])?;
-            on_bytes(n as u64);
+            have += n as u64;
+            tell(have);
         }
         out.flush()?;
         if mtime > 0 {
@@ -450,9 +580,13 @@ impl Server {
         }
         drop(out);
         let got = fs::metadata(&part)?.len();
+        if got < size {
+            return Err(Lost(format!("{} arrived incomplete ({got} of {size} bytes)", dst.display())).into());
+        }
         if got != size {
             bail!("{} arrived incomplete ({got} of {size} bytes); press Play again to resume", dst.display());
         }
+        crate::platform::runnable(&part);
         fs::rename(&part, dst)?;
         Ok(())
     }
@@ -503,6 +637,210 @@ impl Server {
     }
 }
 
+// ---------------------------------------------------------------- games that update themselves
+
+fn require_game_updates(cfg: &Config) -> Result<Server> {
+    let s = require(cfg)?;
+    if !server_can(cfg, "game-updates")? {
+        bail!("Steam-Fan-Server is too old to update games that update themselves: update it first (Settings › Update server, or: steam-fan server update)");
+    }
+    Ok(s)
+}
+
+/// The version a self-updating game has on the shelf (None: it doesn't update itself, or the
+/// server is too old to tell).
+pub fn game_update_here(cfg: &Config, g: &Game) -> Result<Option<crate::game_updater::Here>> {
+    let s = require(cfg)?;
+    if !server_can(cfg, "game-updates")? {
+        return Ok(None);
+    }
+    s.get_json(&format!("/game-update?id={}", q(&g.id)))
+}
+
+/// What the game's update server has, and what updating the shelf copy would change.
+pub fn game_update_check(cfg: &Config, g: &Game) -> Result<crate::game_updater::News> {
+    require_game_updates(cfg)?.post("/game-update/check", serde_json::json!({ "id": g.id }))
+}
+
+/// The server puts the newest version on the shelf copy (from the game's update server).
+pub fn game_update(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    require_game_updates(cfg)?.run("/game-update", serde_json::json!({ "id": g.id, "auto": false }), cancel, status, cb)
+}
+
+/// After the game updated itself on this PC: the server gives the shelf the same update, if
+/// there's a newer version (and it wasn't undone there). Doesn't wait for it.
+pub fn game_update_auto(cfg: &Config, g: &Game) -> Result<String> {
+    #[derive(Deserialize)]
+    struct M {
+        job: Option<u64>,
+        #[serde(default)]
+        msg: String,
+    }
+    let m: M = require_game_updates(cfg)?.post("/game-update", serde_json::json!({ "id": g.id, "auto": true }))?;
+    Ok(match m.job {
+        Some(_) => "the game updated itself here: the shelf is getting the same update".into(),
+        None => m.msg,
+    })
+}
+
+/// Put back the shelf copy's version from before its last update.
+pub fn game_update_undo(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    require_game_updates(cfg)?.run("/game-update/undo", serde_json::json!({ "id": g.id }), cancel, status, cb)
+}
+
+// ---------------------------------------------------------------- recomps
+
+/// What a server that has a Recomps section says it knows.
+pub const RECOMPS: &str = "recomps";
+/// Replaces a recomp without throwing away what was built for it.
+pub const RECOMP_UPDATE: &str = "recomp-update";
+
+pub fn recomps_ready(cfg: &Config) -> Result<()> {
+    if !server_can(cfg, RECOMPS)? {
+        bail!("Steam-Fan-Server on the NAS is older than Recomps: press Update server (Settings › Steam-Fan-Server) first");
+    }
+    Ok(())
+}
+
+/// Whether the shelf has a recomp finished.
+pub fn recomp(cfg: &Config, g: &Game) -> Result<crate::recomps::Shelf> {
+    recomps_ready(cfg)?;
+    require(cfg)?.get_json(&format!("/recomp?id={}", q(&g.id)))
+}
+
+/// Send what this PC built for a recomp (or a part of it).
+pub(crate) fn recomp_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    let s = for_big(cfg)?;
+    let size = files.len();
+    s.upload_from(&format!("/recomp?id={}", q(&g.id)), files, size, cancel, cb)
+}
+
+// ---------------------------------------------------------------- mods
+
+/// What a server that keeps mods says it knows.
+pub const MODS: &str = "mods";
+
+/// Can the server keep mods?
+pub fn mods_ready(cfg: &Config) -> Result<()> {
+    if !server_can(cfg, MODS)? {
+        bail!("Steam-Fan-Server on the NAS is older than mods: press Update server (Settings › Steam-Fan-Server) first, then mods can be added and removed here");
+    }
+    Ok(())
+}
+
+/// A game's mods on the server's shelf.
+pub fn mods(cfg: &Config, g: &Game) -> Result<crate::mods::State> {
+    require(cfg)?.get_json(&format!("/mods?id={}", q(&g.id)))
+}
+
+/// Only the notes about them (asked before each Play).
+pub fn mod_notes(cfg: &Config, g: &Game) -> Result<crate::mods::Notes> {
+    require(cfg)?.get_json(&format!("/mods/notes?id={}", q(&g.id)))
+}
+
+/// Send a mod, laid out in `dir` as it goes in the game.
+pub fn mod_send(cfg: &Config, g: &Game, dir: &Path, name: &str, source: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let s = for_big(cfg)?;
+    status("sending it to the server");
+    let files = crate::folder_stream::Sender::new(dir)?;
+    let size = files.len();
+    s.upload_from(&format!("/mods?id={}&name={}&source={}", q(&g.id), q(name), q(source)), files, size, cancel, cb)
+}
+
+pub fn mod_remove(cfg: &Config, g: &Game, key: &str) -> Result<String> {
+    mods_ready(cfg)?;
+    require(cfg)?.post("/mods/remove", serde_json::json!({ "id": g.id, "key": key }))
+}
+
+/// One file of a mod, into this PC's copy of the game.
+pub fn mod_file(cfg: &Config, g: &Game, f: &crate::mods::ModFile, to: &Path) -> Result<()> {
+    for_big(cfg)?.download(&format!("/file?id={}&path={}", q(&g.id), q(&f.path)), to, f.size, f.mtime, &Cancel::default(), &mut |_| {})
+}
+
+/// Can the server keep a game's extras?
+fn kept_ready(cfg: &Config) -> Result<Server> {
+    if !server_can(cfg, crate::kept::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than extras: press Update server (Settings › Steam-Fan-Server) first");
+    }
+    require(cfg)
+}
+
+/// A game's extras on the server's shelf.
+pub fn kept(cfg: &Config, g: &Game) -> Result<crate::kept::State> {
+    kept_ready(cfg)?.get_json(&format!("/kept?id={}", q(&g.id)))
+}
+
+/// Send one: a file or a folder.
+pub fn kept_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, place: crate::kept::Place, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let size = files.len();
+    for_big(cfg)?.upload_from(&format!("/kept?id={}&place={}", q(&g.id), q(place.folder())), files, size, cancel, cb)
+}
+
+pub fn kept_remove(cfg: &Config, g: &Game, key: &str) -> Result<String> {
+    kept_ready(cfg)?.post("/kept/remove", serde_json::json!({ "id": g.id, "key": key }))
+}
+
+pub fn kept_sort(cfg: &Config, g: &Game, key: &str, place: crate::kept::Place) -> Result<String> {
+    kept_ready(cfg)?.post("/kept/sort", serde_json::json!({ "id": g.id, "key": key, "place": place.folder() }))
+}
+
+/// The files of one.
+pub fn kept_parts(cfg: &Config, g: &Game, key: &str) -> Result<Vec<crate::kept::Part>> {
+    kept_ready(cfg)?.get_json(&format!("/kept/files?id={}&key={}", q(&g.id), q(key)))
+}
+
+/// Download one, to `dst` (its own name there). What arrived before a cut-off is kept.
+pub fn kept_get(cfg: &Config, g: &Game, key: &str, files: &[crate::kept::Part], dst: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    let s = for_big(cfg)?;
+    let mut p = Progress { total_bytes: files.iter().map(|f| f.size).sum(), total_files: files.len() as u64, ..Default::default() };
+    // a folder has its name once all of it is here
+    let part = dst.with_file_name(format!(".{}.steam-fan-part", dst.file_name().context("no name")?.to_string_lossy()));
+    let folder = !files.iter().any(|f| f.path == key);
+    for f in files {
+        let to = match f.path.strip_prefix(key).and_then(|r| r.strip_prefix('/')) {
+            Some(rel) if Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) => part.join(rel),
+            None if f.path == key => dst.to_path_buf(),
+            _ => bail!("the server named a file that isn't one of {key}: {:?}", f.path),
+        };
+        p.current = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+        if fs::metadata(&to).is_ok_and(|m| m.len() == f.size) {
+            p.done_bytes += f.size; // here since the last try
+        } else {
+            let id = format!("{}{}", crate::kept::REMOTE, g.id);
+            s.download(&format!("/file?id={}&path={}", q(&id), q(&f.path)), &to, f.size, f.mtime, cancel, &mut |n| {
+                p.done_bytes += n;
+                cb(&p);
+            })?;
+        }
+        p.done_files += 1;
+        cb(&p);
+    }
+    if folder {
+        fs::rename(&part, dst)?;
+    }
+    Ok(())
+}
+
+/// The updates and DLC the server's shelf has for an emulator game.
+pub fn extras(cfg: &Config, g: &Game) -> Result<crate::extras::Found> {
+    let s = require(cfg)?;
+    if !server_can(cfg, crate::extras::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than this: press Update server (Settings › Steam-Fan-Server), then updates and DLC on the shelf are found too");
+    }
+    s.get_json(&format!("/extras?id={}", q(&g.id)))
+}
+
+/// One file of a game's folder on the server.
+#[allow(clippy::too_many_arguments)]
+pub fn game_file(cfg: &Config, g: &Game, path: &str, size: u64, mtime: i64, to: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    let mut p = Progress { total_bytes: size, total_files: 1, current: path.to_string(), ..Default::default() };
+    let mut on = |n: u64| {
+        p.done_bytes += n;
+        cb(&p);
+    };
+    for_big(cfg)?.download(&format!("/file?id={}&path={}", q(&g.id), q(path)), to, size, mtime, cancel, &mut on)
+}
+
 /// Pair this PC with a server: the code comes from `steam-fan-server pair` on the NAS.
 /// The token is kept in the secrets file.
 pub fn pair(base: &str, code: &str, device: &str) -> Result<()> {
@@ -546,6 +884,9 @@ struct Snapshot {
     /// Each version's own screenshots (an older server doesn't send them).
     #[serde(default)]
     own_shots: HashMap<String, Vec<String>>,
+    /// The folders on the shelf, empty ones too (`fangames/Sonic/Classic`).
+    #[serde(default)]
+    folders: Vec<String>,
 }
 
 const REMOTE_ART: &str = "server-art.json";
@@ -567,7 +908,7 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
     }
     let n = snap.games.len();
     let mut groups = HashMap::new();
-    groups.insert("server".to_string(), GroupScan { path: "server".into(), mtime: 0, subgroups: vec![], games: snap.games.clone() });
+    groups.insert("server".to_string(), GroupScan { path: "server".into(), mtime: 0, subgroups: vec![], games: snap.games.clone(), folders: snap.folders.clone() });
     db.save_groups(&groups)?;
     // info, and which pictures and screenshots each entry has
     for t in crate::library::titles(snap.games) {
@@ -731,7 +1072,7 @@ pub fn shot(cfg: &Config, s: artwork::Shots, name: &str) -> Result<PathBuf> {
 
 // ---------------------------------------------------------------- game files
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
     pub path: String,
     pub size: u64,
@@ -756,14 +1097,38 @@ fn secs(p: &Path) -> Option<i64> {
 }
 
 /// Is this local file the server's (same size and date, as set when it was downloaded)?
-fn same(p: &Path, f: &FileEntry) -> bool {
+pub(crate) fn same(p: &Path, f: &FileEntry) -> bool {
     fs::metadata(p).map_or(false, |m| m.is_file() && m.len() == f.size) && secs(p) == Some(f.mtime)
+}
+
+/// One file of a game, checked against its checksum when the server has one.
+fn get_checked(s: &Server, id: &str, f: &FileEntry, to: &Path, cancel: &Cancel, on: &mut dyn FnMut(i64)) -> Result<()> {
+    let path = format!("/file?id={}&path={}", q(id), q(&f.path));
+    let mut again = false;
+    loop {
+        let mut came = 0;
+        s.download(&path, to, f.size, f.mtime, cancel, &mut |n| {
+            came += n as i64;
+            on(n as i64);
+        })?;
+        let Some(want) = &f.sha256 else { return Ok(()) };
+        if &crate::integrity::hash_file(to, cancel, &mut |_| {})? == want {
+            return Ok(());
+        }
+        if again {
+            bail!("{} doesn't match its checksum, also downloaded again: the server's copy may be damaged (Verify it there)", f.path);
+        }
+        // once more from the start
+        again = true;
+        on(-came);
+        let _ = fs::remove_file(to);
+    }
 }
 
 /// Copy a game from the server to this PC: only missing or changed files, each checked
 /// against its checksum when the server has one.
 pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
-    let s = require(cfg)?;
+    let s = for_big(cfg)?;
     let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&g.id)))?;
     let dst = g.local_path(cfg);
     let todo: Vec<&FileEntry> = m.files.iter().filter(|f| !same(&dst.join(&f.path), f)).collect();
@@ -775,40 +1140,14 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
         }
     }
     db.log(&g.id, &format!("download started from the server ({} of {} files)", todo.len(), m.files.len()));
-    let mut p = Progress { total_bytes: need, total_files: todo.len() as u64, ..Default::default() };
-    for f in &todo {
-        p.current = f.path.clone();
-        let target = dst.join(&f.path);
-        let before = p.done_bytes;
-        let mut on = |n: u64| {
-            p.done_bytes += n;
-            cb(&p);
-        };
-        let path = format!("/file?id={}&path={}", q(&g.id), q(&f.path));
-        s.download(&path, &target, f.size, f.mtime, cancel, &mut on)?;
-        if let Some(want) = &f.sha256 {
-            let got = crate::integrity::hash_file(&target, cancel, &mut |_| {})?;
-            if &got != want {
-                // once more from the start
-                p.done_bytes = before;
-                let _ = fs::remove_file(&target);
-                let mut on = |n: u64| {
-                    p.done_bytes += n;
-                    cb(&p);
-                };
-                s.download(&path, &target, f.size, f.mtime, cancel, &mut on)?;
-                if &crate::integrity::hash_file(&target, cancel, &mut |_| {})? != want {
-                    bail!("{} doesn't match its checksum, also downloaded again: the server's copy may be damaged (Verify it there)", f.path);
-                }
-            }
-        }
-        p.done_files += 1;
-        cb(&p);
-    }
+    let s = s.pooled();
+    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &g.id, f, &dst.join(&f.path), stop, on);
+    crate::downloads::fetch(&g.name, false, &todo, &get, cancel, cb)?;
     if m.checksums {
         db.log(&g.id, "download checked against its checksums");
     }
-    if matches!(g.kind, crate::shelf::Kind::Fan | crate::shelf::Kind::NonSteam | crate::shelf::Kind::Rom) {
+    if g.kind != crate::shelf::Kind::Steam {
+        crate::mods::fresh_copy(cfg, g)?;
         let n = crate::saves::restore_game_folder(cfg, g)?;
         if n > 0 {
             db.log(&g.id, &format!("{n} saved files restored"));
@@ -821,50 +1160,108 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
 
 /// Files in the PC copy that differ from the server's (saves, settings the game wrote).
 pub fn changed_files(cfg: &Config, g: &Game, local: &Path, exclude: crate::transfer::Filter) -> Result<Vec<PathBuf>> {
-    let m = manifest(cfg, g)?;
-    let by: HashMap<&str, &FileEntry> = m.files.iter().map(|f| (f.path.as_str(), f)).collect();
-    let mut out = vec![];
+    let memo = crate::config::data_dir().join("lists").join(format!("{:08x}.json", crc32fast::hash(g.id.as_bytes())));
+    let came = secs(&local.join(crate::saves::MARKER)).unwrap_or(0);
+    let by_hand = |rel: &str, date: i64| crate::saves::put_by_hand(g, Path::new(rel), date, came);
+    changed_since(local, exclude, &crate::saves::kept(cfg, g), &memo, &by_hand, || Ok(manifest(cfg, g)?.files))
+}
+
+/// What the server had of a game when it was last asked.
+#[derive(Serialize, Deserialize)]
+struct Memo {
+    /// Which download of the game that was (what its marker file says).
+    copy: String,
+    /// Path, size, date.
+    files: Vec<(String, u64, i64)>,
+}
+
+/// To say what it has, the server looks at every file of the game: with tens of thousands, over a
+/// minute when they aren't fresh in its memory, and Steam shows the game as running all that time.
+/// So this PC remembers the answer. It asks again only for a file that's new here: one that differs
+/// and isn't among the saves (`kept`) yet.
+fn changed_since(local: &Path, exclude: crate::transfer::Filter, kept: &Path, memo: &Path, by_hand: &dyn Fn(&str, i64) -> bool, ask: impl FnOnce() -> Result<Vec<FileEntry>>) -> Result<Vec<PathBuf>> {
+    let mut here = vec![];
     for e in walkdir::WalkDir::new(local).follow_links(false) {
         let e = e?;
-        if !e.file_type().is_file() {
-            continue;
-        }
-        let rel = e.path().strip_prefix(local)?.to_path_buf();
-        if exclude(&rel) {
-            continue;
-        }
-        let key = rel.to_string_lossy().replace('\\', "/");
-        match by.get(key.as_str()) {
-            Some(f) if same(e.path(), f) => {}
-            _ => out.push(rel),
+        if e.file_type().is_file() {
+            let rel = e.path().strip_prefix(local)?.to_path_buf();
+            if !exclude(&rel) {
+                let size = e.metadata()?.len();
+                here.push((rel.to_string_lossy().replace('\\', "/"), size, secs(e.path()), rel));
+            }
         }
     }
-    Ok(out)
+    let changed = |theirs: &[(String, u64, i64)]| -> Vec<PathBuf> {
+        let by: HashMap<&str, (u64, i64)> = theirs.iter().map(|(p, size, at)| (p.as_str(), (*size, *at))).collect();
+        here.iter().filter(|(key, size, at, _)| at.map(|at| (*size, at)) != by.get(key.as_str()).copied() || at.is_none()).map(|(.., rel)| rel.clone()).collect()
+    };
+    let copy = fs::read_to_string(local.join(crate::saves::MARKER)).unwrap_or_default();
+    let known: Option<Memo> = fs::read(memo).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(|m: &Memo| !copy.is_empty() && m.copy == copy);
+    if let Some(m) = known {
+        let list = changed(&m.files);
+        if list.iter().all(|rel| kept.join(rel).is_file()) {
+            return Ok(list);
+        }
+    }
+    let mut theirs = ask()?;
+    // the same file with another date (the game was put here by hand): not something new. Its date
+    // here is remembered, so it's read only once.
+    let dates: HashMap<&str, (u64, i64)> = here.iter().filter_map(|(key, size, at, _)| Some((key.as_str(), (*size, (*at)?)))).collect();
+    for f in &mut theirs {
+        let Some(&(size, at)) = dates.get(f.path.as_str()) else { continue };
+        if size != f.size || at == f.mtime {
+            continue;
+        }
+        let same = match &f.sha256 {
+            Some(sum) => crate::integrity::hash_file(&local.join(&f.path), &Cancel::default(), &mut |_| {})?.eq_ignore_ascii_case(sum),
+            None => by_hand(&f.path, at),
+        };
+        if same {
+            f.mtime = at;
+        }
+    }
+    let files: Vec<(String, u64, i64)> = theirs.into_iter().map(|f| (f.path, f.size, f.mtime)).collect();
+    let list = changed(&files);
+    if !copy.is_empty() {
+        // (without it, the server is asked again: nothing's lost)
+        let part = memo.with_extension("part");
+        let _ = fs::create_dir_all(memo.parent().unwrap())
+            .and_then(|_| fs::write(&part, serde_json::to_vec(&Memo { copy, files })?))
+            .and_then(|_| fs::rename(&part, memo));
+    }
+    Ok(list)
 }
 
 // ---------------------------------------------------------------- saves
 
 /// Bring newer save files from the server into this PC's copy of the save area.
 pub fn pull_saves(cfg: &Config, g: &Game) -> Result<u64> {
-    pull_tree(cfg, &g.id, &g.save_path(cfg))
+    pull_from(&require(cfg)?, &g.id, &g.save_path(cfg), &|f| crate::saves::not_a_save(g, f))
 }
 
 /// Send newer save files from this PC's copy of the save area to the server.
 pub fn push_saves(cfg: &Config, g: &Game) -> Result<u64> {
-    push_tree(cfg, &g.id, &g.save_path(cfg))
+    let root = g.save_path(cfg);
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    push_to(&require(cfg)?, &g.id, &root, &|f| crate::saves::not_a_save(g, f))
 }
 
 /// Newer files of a save area on the server (a game's, or an emulator's data) into `root`.
 pub fn pull_tree(cfg: &Config, id: &str, root: &Path) -> Result<u64> {
-    let s = require(cfg)?;
-    let list: Vec<FileEntry> = s.get_json(&format!("/saves?id={}", q(id)))?;
+    pull_from(&require(cfg)?, id, root, &|_| false)
+}
+
+fn pull_from(s: &Server, id: &str, root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<u64> {
+    let list: Vec<FileEntry> = steady(|| s.get_json(&format!("/saves?id={}", q(id))))?;
     let mut n = 0;
-    for f in list {
+    for f in list.into_iter().filter(|f| !skip(&f.path)) {
         let p = root.join(&f.path);
         if secs(&p).map_or(false, |t| t >= f.mtime) {
             continue;
         }
-        s.download(&format!("/save?id={}&path={}", q(id), q(&f.path)), &p, f.size, f.mtime, &Cancel::default(), &mut |_| {})?;
+        steady(|| s.download_once(&format!("/save?id={}&path={}", q(id), q(&f.path)), &p, f.size, f.mtime, &Cancel::default(), &mut 0, &mut |_| {}))?;
         n += 1;
     }
     Ok(n)
@@ -875,28 +1272,46 @@ pub fn push_tree(cfg: &Config, id: &str, root: &Path) -> Result<u64> {
     if !root.is_dir() {
         return Ok(0);
     }
-    let s = require(cfg)?;
-    let list: Vec<FileEntry> = s.get_json(&format!("/saves?id={}", q(id)))?;
+    push_to(&require(cfg)?, id, root, &|_| false)
+}
+
+/// Bigger than any save.
+const BIG_SAVE: u64 = 64 << 20;
+
+fn push_to(s: &Server, id: &str, root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<u64> {
+    let list: Vec<FileEntry> = steady(|| s.get_json(&format!("/saves?id={}", q(id))))?;
     let theirs: HashMap<String, i64> = list.into_iter().map(|f| (f.path, f.mtime)).collect();
-    let mut n = 0;
+    let mut send = vec![];
     for e in walkdir::WalkDir::new(root).follow_links(false) {
         let e = e?;
         if !e.file_type().is_file() {
             continue;
         }
         let rel = e.path().strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-        if rel.ends_with(".steam-fan-part") {
+        if rel.ends_with(".steam-fan-part") || skip(&rel) {
             continue;
         }
         let mine = secs(e.path()).unwrap_or(0);
         if theirs.get(&rel).map_or(false, |t| *t >= mine) {
             continue;
         }
-        let bytes = fs::read(e.path())?;
-        s.put_bytes(&format!("/save?id={}&path={}&mtime={mine}", q(id), q(&rel)), &bytes)?;
-        n += 1;
+        let big = e.metadata()?.len() > BIG_SAVE;
+        send.push((big, mine, rel, e.into_path()));
     }
-    Ok(n)
+    // the newest first: what was just played, before old files that can be big (mods). A really big
+    // one goes last, new or not: when it doesn't get through, the saves already have.
+    send.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    for (_, mine, rel, path) in &send {
+        let bytes = fs::read(path)?;
+        let sent = steady(|| s.put_bytes(&format!("/save?id={}&path={}&mtime={mine}", q(id), q(rel)), &bytes));
+        if bytes.len() as u64 > BIG_SAVE {
+            let size = crate::transfer::human(bytes.len() as u64);
+            sent.with_context(|| format!("{rel} ({size}) isn't on the shelf and is too big to be sent as a save; {} is the most", crate::transfer::human(BIG_SAVE)))?;
+        } else {
+            sent?;
+        }
+    }
+    Ok(send.len() as u64)
 }
 
 // ---------------------------------------------------------------- emulators
@@ -910,21 +1325,15 @@ pub fn emulator_present(cfg: &Config, id: &str) -> Result<bool> {
 /// Download what changed of a folder the server has (an emulator) into `dst`.
 /// Returns every file the server has there (relative paths).
 pub fn download_tree(cfg: &Config, id: &str, dst: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Vec<String>> {
-    let s = require(cfg)?;
+    let s = for_big(cfg)?;
     let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(id)))?;
     let todo: Vec<&FileEntry> = m.files.iter().filter(|f| !same(&dst.join(&f.path), f)).collect();
     fs::create_dir_all(dst)?;
-    let mut p = Progress { total_bytes: todo.iter().map(|f| f.size).sum(), total_files: todo.len() as u64, ..Default::default() };
-    for f in &todo {
-        p.current = f.path.clone();
-        let mut on = |n: u64| {
-            p.done_bytes += n;
-            cb(&p);
-        };
-        s.download(&format!("/file?id={}&path={}", q(id), q(&f.path)), &dst.join(&f.path), f.size, f.mtime, cancel, &mut on)?;
-        p.done_files += 1;
-        cb(&p);
-    }
+    let s = s.pooled();
+    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| {
+        s.download(&format!("/file?id={}&path={}", q(id), q(&f.path)), &dst.join(&f.path), f.size, f.mtime, stop, &mut |n| on(n as i64))
+    };
+    crate::downloads::fetch("an emulator or update", true, &todo, &get, cancel, cb)?;
     Ok(m.files.iter().map(|f| f.path.clone()).collect())
 }
 
@@ -956,7 +1365,9 @@ pub fn emulators_on_server(cfg: &Config) -> Result<Vec<crate::emulators::OnShelf
 /// this PC downloads it and sends it.
 pub fn emulator_get(cfg: &Config, id: &str, os: &str, channel: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
     let d = crate::emulators::def(id).with_context(|| format!("no emulator called {id}"))?;
-    if server_knows(cfg, "emulator-sources") {
+    // an older server takes RPCS3's first listed build, from 2021, for the newest: this PC gets it
+    let knows_newest = d.id != "rpcs3" || server_knows(cfg, "newest-release");
+    if server_knows(cfg, "emulator-sources") && knows_newest {
         match require(cfg)?.run("/emulator-get", serde_json::json!({ "id": id, "os": os, "channel": channel }), cancel, status, cb) {
             // the server's Steam-Fan is older and doesn't know this download yet: this PC does
             Err(e) if crate::emulators::latest_known(d, os, channel) && (e.to_string().contains("build of") || e.to_string().contains("no emulator called") || e.to_string().contains(" has no ")) => {
@@ -974,7 +1385,7 @@ pub fn emulator_get(cfg: &Config, id: &str, os: &str, channel: Option<&str>, can
 
 /// The keys, firmware and BIOS files the server's shelf has.
 pub fn system_files_on_server(cfg: &Config) -> Result<Vec<crate::system_files::Have>> {
-    if !server_knows(cfg, "emulator-system") {
+    if !server_can(cfg, "emulator-system")? {
         bail!("{}", OLD_FOR_SYSTEM_FILES);
     }
     require(cfg)?.get_json("/emulator-system")
@@ -986,8 +1397,7 @@ const OLD_FOR_TRASH: &str = "Steam-Fan-Server on the NAS is older than removing 
 
 /// Does the server have a trash? Asked before this PC's copy is removed.
 pub fn trash_ready(cfg: &Config) -> Result<()> {
-    require(cfg)?;
-    if !server_knows(cfg, "shelf-trash") {
+    if !server_can(cfg, "shelf-trash")? {
         bail!("{}", OLD_FOR_TRASH);
     }
     Ok(())
@@ -1025,15 +1435,54 @@ pub fn trash_delete(cfg: &Config, key: Option<&str>) -> Result<String> {
     s.wait(r.job, &Cancel::default(), &mut |_| {}, &mut |_| {})
 }
 
+const OLD_FOR_FOLDERS: &str = "Steam-Fan-Server on the NAS is older than folders: press Update server (Settings > Steam-Fan-Server) first";
+
+fn folders_ready(cfg: &Config, kind: crate::shelf::Kind) -> Result<Server> {
+    let s = require(cfg)?;
+    let feature = if kind == crate::shelf::Kind::Rom { "rom-folders" } else { "folders" };
+    if !server_can(cfg, feature)? {
+        bail!("{}", OLD_FOR_FOLDERS);
+    }
+    if kind == crate::shelf::Kind::Recomp {
+        recomps_ready(cfg)?;
+    }
+    Ok(s)
+}
+
+/// Make a folder on the server's shelf. Returns its path.
+pub fn folder_make(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: &str) -> Result<String> {
+    let made: String = folders_ready(cfg, kind)?.post("/folders/make", serde_json::json!({ "kind": kind.prefix(), "path": path }))?;
+    refresh(cfg, db)?;
+    Ok(made)
+}
+
+/// Rename a folder on the server's shelf; the copies on this PC follow. Returns its new path.
+pub fn folder_rename(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: &str, new_path: &str) -> Result<String> {
+    let s = folders_ready(cfg, kind)?;
+    let games = crate::folders::before_rename_here(cfg, db, kind, path, new_path)?;
+    let name = new_path.rsplit('/').next().unwrap_or(new_path);
+    let done: String = s.post("/folders/rename", serde_json::json!({ "kind": kind.prefix(), "path": path, "name": name }))?;
+    crate::folders::moved_here(cfg, db, kind, &games, path, &done)?;
+    refresh(cfg, db)?;
+    Ok(done)
+}
+
+/// Delete an empty folder on the server's shelf.
+pub fn folder_delete(cfg: &Config, db: &mut Db, kind: crate::shelf::Kind, path: &str) -> Result<String> {
+    let gone: String = folders_ready(cfg, kind)?.post("/folders/delete", serde_json::json!({ "kind": kind.prefix(), "path": path }))?;
+    refresh(cfg, db)?;
+    Ok(gone)
+}
+
 const OLD_FOR_SYSTEM_FILES: &str = "Steam-Fan-Server on the NAS is older than System files: press Update server (Settings > Steam-Fan-Server) first";
 
 /// Send keys, a firmware or a BIOS (a file, an archive, or a folder zipped first) to the server,
 /// which puts what's needed in place on its shelf.
 pub fn system_file_upload(cfg: &Config, id: &str, kind: &str, source: &Path, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
-    if !server_knows(cfg, "emulator-system") {
+    if !server_can(cfg, "emulator-system")? {
         bail!("{}", OLD_FOR_SYSTEM_FILES);
     }
-    let s = require(cfg)?;
+    let s = for_big(cfg)?;
     let (file, temp) = if source.is_dir() {
         status("packing the folder");
         let z = std::env::temp_dir().join(format!("steam-fan-system-{}.zip", std::process::id()));
@@ -1059,7 +1508,7 @@ pub fn system_file_upload(cfg: &Config, id: &str, kind: &str, source: &Path, can
 /// the release it is, if known (else the file's name tells, or it's "by hand").
 #[allow(clippy::too_many_arguments)]
 pub fn emulator_upload(cfg: &Config, id: &str, os: &str, source: &Path, version: Option<&str>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
-    let s = require(cfg)?;
+    let s = for_big(cfg)?;
     let (file, temp) = if source.is_dir() {
         status("packing the folder");
         let z = std::env::temp_dir().join(format!("steam-fan-emulator-{}.zip", std::process::id()));
@@ -1086,6 +1535,9 @@ pub fn emulator_upload(cfg: &Config, id: &str, os: &str, source: &Path, version:
 /// Move or rename a game on the server (one version, or with `whole` the game and all its
 /// versions), then read the library again. Returns the new id.
 pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: crate::shelf::Kind, group: &str, name: &str, version: &str, whole: bool) -> Result<String> {
+    if kind == crate::shelf::Kind::Recomp {
+        recomps_ready(cfg)?;
+    }
     let id = if whole { g.title_id() } else { g.id.clone() };
     let new: String = require(cfg)?.post(
         "/relocate",
@@ -1098,8 +1550,8 @@ pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: crate::shelf::Kind, g
     if let (Some(old), Some(ng)) = (old_local, crate::library::resolve(&games, &new)) {
         let new_local = if whole { ng.local_path(cfg).parent().map(Path::to_path_buf) } else { Some(ng.local_path(cfg)) };
         if let Some(nl) = new_local.filter(|nl| old.exists() && !nl.exists() && *nl != old) {
-            fs::create_dir_all(nl.parent().unwrap())?;
-            fs::rename(&old, &nl)?;
+            // into a folder inside itself too (a game becoming its own first version)
+            crate::library::move_path(&old, &nl)?;
         }
     }
     db.rename_game(&id, &new)?;
@@ -1115,7 +1567,20 @@ pub fn set_separate(cfg: &Config, db: &mut Db, g: &Game, separate: bool) -> Resu
 
 /// Download a game again on the server (from its link, or a file sent from this PC).
 pub fn redownload(cfg: &Config, db: &mut Db, g: &Game, as_version: Option<&str>, file: Option<&Path>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<PathBuf> {
-    let s = require(cfg)?;
+    let s = for_big(cfg)?;
+    let update = g.kind == crate::Kind::Recomp && as_version.is_none();
+    let mut before = None;
+    if update {
+        if !server_can(cfg, RECOMP_UPDATE)? {
+            bail!("Steam-Fan-Server on the NAS is older than updates of recomps, and would throw away what was set up for {}: press Update server (Settings › Steam-Fan-Server) first", g.name);
+        }
+        if crate::library::is_installed(cfg, g) {
+            if crate::launch::game_running(&g.local_path(cfg)) {
+                bail!("{} is running: close it first", g.name);
+            }
+            before = Some(files_before(cfg, g)?);
+        }
+    }
     let msg = match file {
         Some(f) => {
             #[derive(Deserialize)]
@@ -1135,12 +1600,103 @@ pub fn redownload(cfg: &Config, db: &mut Db, g: &Game, as_version: Option<&str>,
     };
     db.log(&g.id, &format!("downloaded again on the server: {msg}"));
     refresh(cfg, db)?;
+    if let Some(before) = before {
+        status("updating the copy on this PC");
+        let n = follow_update(cfg, g, &before, cancel, cb).context("the shelf has the new version, but this PC's copy couldn't be updated: do it again")?;
+        db.log(&g.id, &format!("this PC's copy has the new version too ({n} files came)"));
+    }
     Ok(PathBuf::from(msg))
 }
 
+fn before_path(g: &Game) -> PathBuf {
+    crate::config::data_dir().join("lists").join(format!("{:08x}.before.json", crc32fast::hash(g.id.as_bytes())))
+}
+
+/// What the server has of a game before its update. Kept on this PC until its copy has the new
+/// version too: when that's stopped half way, the next try still knows what this copy was.
+#[derive(Serialize, Deserialize)]
+struct Before {
+    /// Which download of the game this copy is (what its marker file says).
+    copy: String,
+    files: Vec<FileEntry>,
+}
+
+fn files_before(cfg: &Config, g: &Game) -> Result<Vec<FileEntry>> {
+    let p = before_path(g);
+    let copy = fs::read_to_string(g.local_path(cfg).join(crate::saves::MARKER)).unwrap_or_default();
+    if let Some(b) = fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Before>(&b).ok()).filter(|b| b.copy == copy) {
+        return Ok(b.files);
+    }
+    let b = Before { copy, files: manifest(cfg, g)?.files };
+    fs::create_dir_all(p.parent().context("no folder")?)?;
+    let part = p.with_extension("part");
+    fs::write(&part, serde_json::to_vec(&b)?)?;
+    fs::rename(&part, &p)?;
+    Ok(b.files)
+}
+
+/// This PC's copy of a recomp gets the files its update changed.
+fn follow_update(cfg: &Config, g: &Game, before: &[FileEntry], cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<usize> {
+    use crate::recomp_update as up;
+    let here = g.local_path(cfg);
+    let p = up::plan(&here, before, &manifest(cfg, g)?.files)?;
+    let waiting = up::waiting(&here)?;
+    let s = for_big(cfg)?.pooled();
+    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &g.id, f, &waiting.join(&f.path), stop, on);
+    crate::downloads::fetch(&g.name, false, &p.get.iter().collect::<Vec<_>>(), &get, cancel, cb)?;
+    up::finish(&here, &waiting, &p)?;
+    let _ = fs::remove_file(before_path(g));
+    Ok(p.get.len())
+}
+
+/// Is the server on the home network (a fast link), not reached from outside (Tailscale)?
+fn nearby(s: &Server) -> bool {
+    let rest = s.base.split_once("://").map_or(s.base.as_str(), |(_, r)| r);
+    let host = rest.split(['/', ':']).next().unwrap_or("").to_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home.arpa") {
+        return true;
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Err(_) => false,
+    }
+}
+
 /// Add a game to the server's shelf from an archive or folder on this PC.
+///
+/// On the home network an archive is unpacked here (much quicker than on the NAS) and its files
+/// are sent; the server writes them straight into their place. A folder is sent the same way.
+/// From outside, or with an older server, the archive itself goes and the server unpacks it.
 pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind, group: &str, name: &str, version: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
-    let s = require(cfg)?;
+    if kind == crate::shelf::Kind::Recomp {
+        recomps_ready(cfg)?;
+    }
+    let s = for_big(cfg)?;
+    #[derive(Deserialize)]
+    struct Sent {
+        job: u64,
+    }
+    let as_files = server_knows(cfg, "import-files")
+        && (source.is_dir() || (crate::import::is_archive(source) && nearby(&s) && crate::import::room_to_unpack(source)));
+    if as_files {
+        let unpacked = if source.is_dir() {
+            None
+        } else {
+            status("unpacking on this PC");
+            Some(crate::import::unpack_with(source, cancel, cb)?)
+        };
+        let root = unpacked.as_ref().map_or_else(|| source.to_path_buf(), |u| u.root.clone());
+        let files = crate::folder_stream::Sender::part(&root, "", &crate::recomps::stays_here(&root))?;
+        let size = files.len();
+        let path = format!("/import-files?kind={}&group={}&name={}&version={}", kind.prefix(), q(group), q(name), q(version));
+        status("sending the files to the server");
+        let st: Result<Sent> = s.upload_from(&path, files, size, cancel, cb);
+        // the unpacked copy here isn't needed any more, whatever happened
+        drop(unpacked);
+        let msg = s.wait(st?.job, cancel, status, cb)?;
+        read_added(cfg, db, status)?;
+        return Ok(msg);
+    }
     // a folder travels as a zip
     let tmp;
     let (file, fname) = if source.is_dir() {
@@ -1151,19 +1707,29 @@ pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind
     } else {
         (source.to_path_buf(), source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload.zip".into()))
     };
-    #[derive(Deserialize)]
-    struct Started {
-        job: u64,
-    }
     let path = format!("/import?kind={}&group={}&name={}&version={}&filename={}", kind.prefix(), q(group), q(name), q(version), q(&fname));
     status("sending to the server");
-    let st: Result<Started> = s.upload(&path, &file, cancel, cb);
+    let st: Result<Sent> = s.upload(&path, &file, cancel, cb);
     if source.is_dir() {
         let _ = fs::remove_file(&file);
     }
     let msg = s.wait(st?.job, cancel, status, cb)?;
-    refresh(cfg, db)?;
+    read_added(cfg, db, status)?;
     Ok(msg)
+}
+
+/// The library again after something was added to the server. Games that are new in it get their
+/// pictures (with this PC's SteamGridDB key, when the server found none).
+pub(crate) fn read_added(cfg: &Config, db: &mut Db, status: &mut dyn FnMut(&str)) -> Result<()> {
+    let before: std::collections::HashSet<String> = db.games()?.iter().map(|g| g.title_id()).collect();
+    refresh(cfg, db)?;
+    let new: Vec<Game> = db.games()?.into_iter().filter(|g| !before.contains(&g.title_id())).collect();
+    // (a library never read before is all new: Update library is for that)
+    if !new.is_empty() && !before.is_empty() {
+        status("artwork");
+        crate::library::refresh_art(cfg, db, &new, true, false, |s| status(s));
+    }
+    Ok(())
 }
 
 pub(crate) fn zip_folder(dir: &Path, out: &Path) -> Result<()> {
@@ -1234,8 +1800,14 @@ pub fn verify(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&s
         let msg = s.run("/verify", serde_json::json!({ "id": g.id }), cancel, status, cb)?;
         return Ok(Report { shelf: Some(Check { checked: 0, ..Default::default() }), server_summary: Some(msg), ..Default::default() });
     }
-    let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&g.id)))?;
     let local = g.local_path(cfg);
+    if let Some(pc) = crate::game_updater::here(&local) {
+        // an older server doesn't know: then there's nothing to compare with
+        if let Ok(Some(shelf)) = s.get_json::<Option<crate::game_updater::Here>>(&format!("/game-update?id={}", q(&g.id))) {
+            crate::integrity::newer_here(g, &pc, &shelf)?;
+        }
+    }
+    let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&g.id)))?;
     status("checking the copy on this PC");
     let mut c = Check { checked: m.files.len(), ..Default::default() };
     let mut p = Progress { total_bytes: m.total, total_files: m.files.len() as u64, ..Default::default() };
@@ -1288,6 +1860,299 @@ mod tests {
         assert!(m.contains("bash docker/deploy-nas.sh <NAS user>@192.168.1.41:<SSH port>"), "{m}");
         assert!(!m.contains("compose pull,") && !m.contains("up -d"), "no advice that can't work: {m}");
         assert!(too_old("x", "https://zainnas-1.snowy-rigel.ts.net:8485").contains("@zainnas-1.snowy-rigel.ts.net:<SSH port>"));
+    }
+
+    /// The server isn't asked for its list after every game: only when there's a file it may know
+    /// and this PC doesn't.
+    #[test]
+    fn the_servers_list_is_remembered() {
+        let t = tempfile::tempdir().unwrap();
+        let (local, kept, memo) = (t.path().join("pc"), t.path().join("saves/game"), t.path().join("lists/a.json"));
+        let put = |f: &Path, text: &str, at: u64| {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, text).unwrap();
+            fs::File::options().write(true).open(f).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(at)).unwrap();
+        };
+        put(&local.join("game.bin"), "abc", 1_000);
+        put(&local.join("cache/x.bin"), "x", 9_000);
+        put(&local.join(crate::saves::MARKER), "first", 2_000);
+        let asked = std::cell::Cell::new(0);
+        let look = |theirs: &[(&str, u64, i64)]| {
+            let list = theirs.iter().map(|(p, size, mtime)| FileEntry { path: p.to_string(), size: *size, mtime: *mtime, sha256: None }).collect();
+            let skip = |rel: &Path| rel.starts_with("cache") || rel == Path::new(crate::saves::MARKER);
+            let mut l = changed_since(&local, &skip, &kept, &memo, &|rel, at| rel.ends_with(".pack") && at < 2_000, || { asked.set(asked.get() + 1); Ok(list) }).unwrap();
+            l.sort();
+            (l.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(), asked.get())
+        };
+        let shelf = [("game.bin", 3, 1_000)];
+        assert_eq!(look(&shelf), (vec![], 1));
+        assert_eq!(look(&shelf), (vec![], 1), "it knows");
+        // a first save: new here, so it asks; then it's among the saves
+        put(&local.join("save/a.sav"), "1", 3_000);
+        assert_eq!(look(&shelf), (vec!["save/a.sav".into()], 2));
+        put(&kept.join("save/a.sav"), "1", 3_000);
+        put(&local.join("save/a.sav"), "22", 4_000);
+        assert_eq!(look(&shelf), (vec!["save/a.sav".into()], 2), "played again: sent without asking");
+        // a mod came from the shelf
+        put(&local.join("mods/m.bin"), "m", 5_000);
+        let shelf = [("game.bin", 3, 1_000), ("mods/m.bin", 1, 5_000)];
+        assert_eq!(look(&shelf), (vec!["save/a.sav".into()], 3));
+        assert_eq!(look(&shelf), (vec!["save/a.sav".into()], 3));
+        // replaced on the shelf since: this PC's older copy isn't a save
+        let newer = [("game.bin", 4, 7_000), ("mods/m.bin", 1, 5_000)];
+        assert_eq!(look(&newer), (vec!["save/a.sav".into()], 3));
+        // downloaded again
+        put(&local.join(crate::saves::MARKER), "second", 8_000);
+        put(&local.join("game.bin"), "abcd", 7_000);
+        assert_eq!(look(&newer), (vec!["save/a.sav".into()], 4));
+        // a list that can't be read
+        fs::write(&memo, "{").unwrap();
+        assert_eq!(look(&newer), (vec!["save/a.sav".into()], 5));
+        // the game's files put here by hand, with their own dates: asked once, not saves
+        put(&local.join("a.pack"), "sound", 500);
+        put(&local.join("b.pack"), "other", 6_000);
+        let newer = [("game.bin", 4, 7_000), ("mods/m.bin", 1, 5_000), ("a.pack", 5, 900), ("b.pack", 5, 900)];
+        assert_eq!(look(&newer), (vec!["b.pack".into(), "save/a.sav".into()], 6));
+        put(&kept.join("b.pack"), "other", 6_000);
+        assert_eq!(look(&newer), (vec!["b.pack".into(), "save/a.sav".into()], 6));
+    }
+
+    /// The same file with another date isn't something new, when the shelf's checksum says so.
+    #[test]
+    fn another_date_isnt_another_file() {
+        let t = tempfile::tempdir().unwrap();
+        let local = t.path().join("pc");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("same.bin"), "abc").unwrap();
+        fs::write(local.join("changed.bin"), "abd").unwrap();
+        let sum = crate::integrity::hash_file(&local.join("same.bin"), &Cancel::default(), &mut |_| {}).unwrap();
+        let list = ["same.bin", "changed.bin"].map(|p| FileEntry { path: p.into(), size: 3, mtime: 1_000, sha256: Some(sum.to_uppercase()) }).to_vec();
+        let l = changed_since(&local, &|_| false, &t.path().join("kept"), &t.path().join("memo.json"), &|_, _| false, || Ok(list)).unwrap();
+        assert_eq!(l, [PathBuf::from("changed.bin")]);
+    }
+
+    /// Wi-Fi that breaks off for a moment doesn't end a backup. The save goes before older files, a
+    /// huge file last, and what's no save not at all.
+    #[test]
+    fn saves_get_there_over_a_shaky_connection() {
+        use std::io::{Read, Write};
+        let t = tempfile::tempdir().unwrap();
+        for (f, at) in [("game/mods/big.szs", 1_000), ("game/save/GameData.bin", 2_000), ("game/cache/vk_pipelines.bin", 3_000)] {
+            let p = t.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, f).unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at)).unwrap();
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Server { base: format!("http://{}", l.local_addr().unwrap()), token: "t".into(), pool: None };
+        // every second call is cut off without an answer
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for (i, c) in l.incoming().enumerate() {
+                let mut c = c.unwrap();
+                let mut got = vec![];
+                let mut buf = [0u8; 4096];
+                let head = loop {
+                    let n = c.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    if let Some(e) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break e + 4;
+                    }
+                };
+                let text = String::from_utf8_lossy(&got[..head]).into_owned();
+                let len: usize = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").and_then(|n| n.parse().ok())).unwrap_or(0);
+                while got.len() < head + len {
+                    let n = c.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if i % 2 == 0 {
+                    continue;
+                }
+                seen.lock().unwrap().push(text.lines().next().unwrap().to_string());
+                let body = if text.starts_with("GET") { "[]" } else { "null" };
+                write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let huge = fs::File::create(t.path().join("game/huge.bin")).unwrap();
+        huge.set_len(BIG_SAVE + 1).unwrap();
+        assert_eq!(push_to(&s, "recomp:Mario/3D World", t.path(), &|f| f.starts_with("game/cache/")).unwrap(), 3);
+        let asked = asked.lock().unwrap();
+        assert!(asked[0].starts_with("GET /api/saves"), "{asked:?}");
+        assert!(asked[1].contains("GameData.bin") && asked[2].contains("big.szs") && asked[3].contains("huge.bin"), "{asked:?}");
+        // what the server says no to isn't asked again
+        let mut n = 0;
+        assert!(steady::<()>(|| { n += 1; bail!("no") }).is_err() && n == 1);
+        // one that's really away: a few tries, then the error
+        let mut n = 0;
+        assert!(steady::<()>(|| { n += 1; Err(Lost("away".into()).into()) }).is_err() && n == 4);
+    }
+
+    /// A server that's too busy to answer isn't an old one: asked again, and what it said before counts.
+    #[test]
+    fn a_busy_server_isnt_an_old_one() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CUT_OFF: AtomicUsize = AtomicUsize::new(2);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Server { base: format!("http://{}", l.local_addr().unwrap()), token: "t".into(), pool: None };
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let (mut got, mut buf) = (vec![], [0u8; 4096]);
+                while !got.ends_with(b"\r\n\r\n") {
+                    let n = c.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if CUT_OFF.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    continue;
+                }
+                let body = r#"{"features":["recomps"]}"#;
+                write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let known = Mutex::new(None);
+        // cut off twice, then it answers
+        assert!(can(&known, &s, "recomps").unwrap());
+        assert!(!can(&known, &s, "folders").unwrap(), "it answered: this one it really can't");
+        // a minute later it doesn't answer at all: what it said still holds
+        CUT_OFF.store(1000, Ordering::SeqCst);
+        known.lock().unwrap().as_mut().unwrap().0 = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        assert!(can(&known, &s, "recomps").unwrap());
+        // never answered: said so, and not remembered as "can't do anything"
+        let never = Mutex::new(None);
+        assert!(can(&never, &s, "recomps").unwrap_err().to_string().contains("doesn't answer"));
+        assert!(never.lock().unwrap().is_none());
+        CUT_OFF.store(0, Ordering::SeqCst);
+        assert!(can(&never, &s, "recomps").unwrap());
+    }
+
+    /// Every answer stops half way: the file still arrives whole, each byte counted once. One that
+    /// never gets further ends with an error.
+    #[test]
+    fn a_download_goes_on_where_it_broke_off() {
+        use std::io::{Read, Write};
+        let t = tempfile::tempdir().unwrap();
+        let file: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Server { base: format!("http://{}", l.local_addr().unwrap()), token: "t".into(), pool: None };
+        let whole = file.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut got = vec![];
+                let mut buf = [0u8; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = c.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&got).to_lowercase();
+                let from: usize = text.lines().find_map(|l| l.strip_prefix("range: bytes=").and_then(|r| r.trim_end_matches('-').parse().ok())).unwrap_or(0);
+                let rest = &whole[from..];
+                let code = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len()).unwrap();
+                // (a file called "stuck" never brings anything)
+                let n = if text.contains("stuck") { 0 } else { rest.len().min(30_000) };
+                c.write_all(&rest[..n]).unwrap();
+            }
+        });
+        let (to, mut counted) = (t.path().join("a.bin"), 0);
+        s.download("/file?path=a.bin", &to, file.len() as u64, 1_000, &Cancel::default(), &mut |n| counted += n).unwrap();
+        assert_eq!((fs::read(&to).unwrap() == file, counted), (true, file.len() as u64));
+        let e = s.download("/file?path=stuck", &t.path().join("stuck"), file.len() as u64, 0, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("goes on from here"), "{e:#}");
+    }
+
+    /// Many files come over a few connections that stay open, each checked against its checksum.
+    #[test]
+    fn many_files_share_a_few_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+        static DAMAGED: AtomicUsize = AtomicUsize::new(0);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = Server { base: format!("http://{}", l.local_addr().unwrap()), token: "t".into(), pool: None }.pooled();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                CONNECTIONS.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut c = c.unwrap();
+                    let (mut got, mut buf) = (vec![], [0u8; 4096]);
+                    loop {
+                        while !got.ends_with(b"\r\n\r\n") {
+                            match c.read(&mut buf) {
+                                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&got).into_owned();
+                        got.clear();
+                        let name = text.split("path=").nth(1).unwrap().split(' ').next().unwrap();
+                        // f7 comes damaged once, "bad" always
+                        let wrong = name == "bad" || (name == "f7" && DAMAGED.fetch_add(1, Ordering::SeqCst) == 0);
+                        let body = if wrong { "x".repeat(name.len()) } else { name.to_string() };
+                        write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                });
+            }
+        });
+        let t = tempfile::tempdir().unwrap();
+        let file = |name: String| {
+            let at = t.path().join("sum");
+            fs::write(&at, &name).unwrap();
+            let sum = crate::integrity::hash_file(&at, &Cancel::default(), &mut |_| {}).unwrap();
+            FileEntry { size: name.len() as u64, mtime: 1_000, sha256: Some(sum), path: name }
+        };
+        let run = |files: Vec<FileEntry>| {
+            let mut last = Progress::default();
+            let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, "g", f, &t.path().join(&f.path), stop, on);
+            let r = crate::downloads::fetch("test", false, &files.iter().collect::<Vec<_>>(), &get, &Cancel::default(), &mut |p| last = p.clone());
+            (r, last)
+        };
+        let (r, p) = run((0..200).map(|i| file(format!("f{i}"))).collect());
+        r.unwrap();
+        assert_eq!((p.done_files, p.done_bytes), (200, p.total_bytes), "a file that came twice counts once");
+        assert!((0..200).all(|i| fs::read_to_string(t.path().join(format!("f{i}"))).unwrap() == format!("f{i}")));
+        assert!(CONNECTIONS.load(Ordering::SeqCst) <= crate::downloads::FIRST, "{CONNECTIONS:?} connections for 200 files");
+        let (r, _) = run(vec![file("bad".into())]);
+        assert!(r.unwrap_err().to_string().contains("doesn't match its checksum"));
+    }
+
+    /// How quick a real server is: `SF_SPEED_SERVER`, `STEAM_FAN_SERVER_TOKEN`, `SF_SPEED_GAME` (its id).
+    /// Gets its small files for 20 seconds one at a time and 20 seconds several at once, into a
+    /// temporary folder.
+    #[test]
+    #[ignore]
+    fn speed() {
+        let var = |k: &str| std::env::var(k).unwrap();
+        let s = Server { base: clean(&var("SF_SPEED_SERVER")), token: var(TOKEN), pool: None };
+        let id = var("SF_SPEED_GAME");
+        let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&id))).unwrap();
+        let small: Vec<&FileEntry> = m.files.iter().filter(|f| f.size < 300_000).collect();
+        let t = tempfile::tempdir().unwrap();
+        let say = |what: &str, files: u64, bytes: u64, took: Duration| {
+            let (n, mb, t) = (files as f64, bytes as f64 / 1e6, took.as_secs_f64());
+            println!("{what}: {files} files, {mb:.1} MB in {t:.1} s = {:.1} files/s, {:.2} MB/s", n / t, mb / t);
+        };
+        // different files each time: the server's memory would make the second round quicker
+        let one: Vec<_> = small.iter().step_by(2).copied().collect();
+        let many: Vec<_> = small.iter().skip(1).step_by(2).copied().collect();
+        let limit = Duration::from_secs(20);
+        let (began, mut n, mut bytes) = (Instant::now(), 0, 0);
+        for f in one.iter().take_while(|_| began.elapsed() < limit) {
+            get_checked(&s, &id, f, &t.path().join("one").join(&f.path), &Cancel::default(), &mut |_| {}).unwrap();
+            (n, bytes) = (n + 1, bytes + f.size);
+        }
+        say("one at a time", n, bytes, began.elapsed());
+        let (s, began, stop, mut last) = (s.pooled(), Instant::now(), Cancel::default(), Progress::default());
+        let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &id, f, &t.path().join("many").join(&f.path), stop, on);
+        let r = crate::downloads::fetch("speed", false, &many, &get, &stop, &mut |p| {
+            last = p.clone();
+            if began.elapsed() > limit {
+                stop.cancel();
+            }
+        });
+        assert!(r.is_ok() || stop.is_cancelled(), "{r:?}");
+        say("several at once", last.done_files, last.done_bytes, began.elapsed());
     }
 
     #[test]

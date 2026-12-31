@@ -570,6 +570,23 @@ fn releases_url(repo: &str) -> String {
     }
 }
 
+/// The one release the site calls the latest.
+fn latest_url(repo: &str) -> String {
+    let u = releases_url(repo);
+    format!("{}/latest", u.split('?').next().unwrap_or(&u))
+}
+
+/// The day a release came out ("2026-12-23").
+fn day_of(rel: &serde_json::Value) -> String {
+    rel.get("published_at").and_then(|d| d.as_str()).map(|d| d.chars().take(10).collect()).unwrap_or_default()
+}
+
+/// Whether a list of releases is what it should be: the newest first.
+fn newest_first(all: &[serde_json::Value]) -> bool {
+    let days: Vec<String> = all.iter().map(day_of).filter(|d| !d.is_empty()).collect();
+    days.windows(2).all(|w| w[0] >= w[1])
+}
+
 /// The newest release of an emulator for one system. `channel`: its line of test builds
 /// (Ryujinx's "canary") instead of its releases.
 pub fn latest(d: &Def, os: &str, channel: Option<&str>) -> Result<Release> {
@@ -584,11 +601,21 @@ pub fn latest(d: &Def, os: &str, channel: Option<&str>) -> Result<Release> {
     if repo.is_empty() {
         bail!("{} for {os} has no download Steam-Fan knows: download it from {} and use file…", d.name, d.page);
     }
-    let rel = release_list(&releases_url(repo))?;
+    let mut all = release_list(&releases_url(repo))?.as_array().cloned().unwrap_or_default();
+    if !newest_first(&all) {
+        // RPCS3's builds: the first of the list is years old, and the newest may not be in it at
+        // all. The site says itself which release is the latest
+        all.sort_by(|a, b| day_of(b).cmp(&day_of(a)));
+        match release_list(&latest_url(repo)) {
+            Ok(l) => all.splice(0..0, l.as_array().cloned().unwrap_or_default()).for_each(drop),
+            Err(e) if e.is::<Limited>() => return Err(e),
+            Err(_) => {}
+        }
+    }
     let pick = |rel: &serde_json::Value| -> Option<Release> {
         let tag = rel.get("tag_name")?.as_str()?;
         // a rolling release ("latest"): its date is its version
-        let date = rel.get("published_at").and_then(|d| d.as_str()).map(|d| d.chars().take(10).collect::<String>()).unwrap_or_default();
+        let date = day_of(rel);
         rel.get("assets")?.as_array()?.iter().find_map(|a| {
             let name = a.get("name")?.as_str()?;
             let low = name.to_lowercase();
@@ -609,7 +636,6 @@ pub fn latest(d: &Def, os: &str, channel: Option<&str>) -> Result<Release> {
             }
         })
     };
-    let all = rel.as_array().cloned().unwrap_or_default();
     // a full release first, a preview build only if there's nothing else
     all.iter()
         .filter(|r| !r.get("prerelease").and_then(|p| p.as_bool()).unwrap_or(false) && !r.get("draft").and_then(|p| p.as_bool()).unwrap_or(false))
@@ -704,6 +730,8 @@ fn release_list(url: &str) -> Result<serde_json::Value> {
     let etag = r.header("ETag").unwrap_or("").to_string();
     let full: serde_json::Value = r.into_json()?;
     let pick = |v: &serde_json::Value, keys: &[&str]| serde_json::Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), v.get(*k)?.clone()))).collect());
+    // the latest release alone is a list of one
+    let full = if full.is_object() { serde_json::Value::Array(vec![full]) } else { full };
     let list = serde_json::Value::Array(
         full.as_array()
             .map(|rs| {
@@ -778,9 +806,8 @@ pub fn place(cfg: &Config, d: &Def, os: &str, source: &Path, version: &str, canc
         let name = source.file_name().unwrap();
         fs::copy(source, tmp.join(name))?;
     } else if crate::import::is_archive(source) || low.ends_with(".tar.gz") || low.ends_with(".tar.xz") || low.ends_with(".tgz") {
-        let unpacked = crate::import::unpack(source)?;
+        let unpacked = crate::import::unpack_with(source, cancel, &mut *cb)?;
         transfer::copy_tree(&unpacked, &tmp, &|_| false, cancel, cb)?;
-        crate::import::clean_temp();
     } else {
         bail!("{} isn't an emulator download (an AppImage, an archive or a folder)", source.display());
     }
@@ -868,7 +895,12 @@ pub fn newest(on: &[OnShelf], again: bool) -> Vec<Newest> {
         retry: u64,
         #[serde(default)]
         limited: bool,
+        /// how it was looked up (`HOW`): an answer found another way is asked again
+        #[serde(default)]
+        how: u32,
     }
+    // 1: lists that aren't in date order (RPCS3: 0.0.18 was called the newest)
+    const HOW: u32 = 1;
     let path = newest_cache();
     let mut cache: HashMap<String, Seen> = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let now = now();
@@ -891,6 +923,7 @@ pub fn newest(on: &[OnShelf], again: bool) -> Vec<Newest> {
         Some(c) if now < c.retry => false,
         _ if again => true,
         None => true,
+        Some(c) if c.how != HOW => true,
         // a lookup that failed is tried again within the hour
         Some(c) => now.saturating_sub(c.at) >= if c.error.is_empty() { CHECK_EVERY } else { 3600 },
     };
@@ -903,11 +936,11 @@ pub fn newest(on: &[OnShelf], again: bool) -> Vec<Newest> {
                 let before = cache.get(k.as_str()).cloned().unwrap_or_default();
                 sc.spawn(move || {
                     let seen = match latest(d, os, *ch) {
-                        Ok(r) => Seen { at: now, version: r.version, size: r.size, ..Default::default() },
+                        Ok(r) => Seen { at: now, version: r.version, size: r.size, how: HOW, ..Default::default() },
                         // what was found before still counts
                         Err(e) => {
                             let lim = e.downcast_ref::<Limited>();
-                            Seen { at: now, error: format!("{e:#}"), retry: lim.map_or(0, |l| l.until), limited: lim.is_some(), ..before }
+                            Seen { at: now, error: format!("{e:#}"), retry: lim.map_or(0, |l| l.until), limited: lim.is_some(), how: HOW, ..before }
                         }
                     };
                     (k.clone(), seen)
@@ -1056,9 +1089,61 @@ fn which(cmd: &str) -> bool {
     })
 }
 
-/// The command to start a game with an emulator.
+/// The one folder Ryujinx's AppImage keeps its things in, in its home folder: `Ryujinx`.
+///
+/// Left to itself it takes `.config/Ryujinx` when there's a `.config` folder, and `Ryujinx` when
+/// there isn't (.NET only names folders that exist). The first run makes no `.config`; the sound
+/// system or a file window makes one later, and the next start finds a new, empty folder: no
+/// keys, no firmware, no saves. So Steam-Fan names the folder each time.
+///
+/// Where the other one is the one in use (it has the keys, or the saves), its files come over.
+fn ryujinx_folder(home: &Path) -> Result<PathBuf> {
+    let (main, other) = (home.join("Ryujinx"), home.join(".config/Ryujinx"));
+    let worth = |d: &Path| (d.join("system/prod.keys").is_file(), fs::read_dir(d.join("bis/user/save")).map_or(false, |mut r| r.next().is_some()));
+    if other.is_dir() && worth(&other) > worth(&main) {
+        // over what's here, whichever is newer: a list of saves with nothing in it can be the newer one
+        transfer::copy_tree(&other, &main, &not_data, &Cancel::default(), &mut |_| {})?;
+    }
+    fs::create_dir_all(&main)?;
+    Ok(main)
+}
+
+/// The emulator's own data folder on this PC (saves, settings, its list of updates).
+pub fn data_folder(d: &Def, ready: &Ready) -> Option<PathBuf> {
+    let (dir, _) = ready.data.first()?;
+    if d.id == "ryujinx" && dir.extension().is_some_and(|e| e == "home") {
+        return ryujinx_folder(dir).ok();
+    }
+    Some(dir.clone())
+}
+
+/// The same, only looking: nothing is copied or made. None: the emulator isn't on this PC.
+pub fn data_here(cfg: &Config, d: &Def) -> Option<PathBuf> {
+    let b = d.build(this_os())?;
+    let (dir, _) = data_dirs(&find_program(&local_dir(cfg, d.id), b)?, b).into_iter().next()?;
+    Some(if d.id == "ryujinx" && dir.extension().is_some_and(|e| e == "home") { dir.join("Ryujinx") } else { dir })
+}
+
+/// An AppImage with a home folder of its own keeps its things in there only when nothing says
+/// another place for them.
+pub fn own_home(c: &mut std::process::Command, ready: &Ready) {
+    if ready.data.iter().any(|(p, _)| p.extension().is_some_and(|e| e == "home")) {
+        for v in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+            c.env_remove(v);
+        }
+    }
+}
+
+/// The command to start a game with an emulator (after `pull_data`: it looks at what's there).
 pub fn command(d: &Def, ready: &Ready, rom: &Path) -> Vec<String> {
     let mut c = ready.command.clone();
+    if d.id == "ryujinx" {
+        if let Some((home, _)) = ready.data.iter().find(|(p, _)| p.extension().map_or(false, |e| e == "home")) {
+            if let Ok(dir) = ryujinx_folder(home) {
+                c.extend(["-r".to_string(), dir.to_string_lossy().into_owned()]);
+            }
+        }
+    }
     c.extend(d.args.iter().map(|a| a.replace("{rom}", &rom.to_string_lossy())));
     c
 }
@@ -1160,14 +1245,31 @@ mod tests {
     #[test]
     #[ignore]
     fn the_downloads_are_where_steam_fan_looks() {
-        for (id, os, ch) in [("cemu", "linux", None), ("dolphin", "linux", None), ("ryujinx", "linux", None), ("ryujinx", "linux", Some("canary")), ("ryujinx", "windows", None), ("duckstation", "linux", None), ("duckstation", "windows", None), ("pcsx2", "linux", None), ("rpcs3", "linux", None), ("ppsspp", "linux", None), ("ppsspp", "windows", None), ("mgba", "linux", None), ("melonds", "linux", None), ("azahar", "linux", None)] {
-            let r = latest(def(id).unwrap(), os, ch).unwrap_or_else(|e| panic!("{id} {os} {ch:?}: {e:#}"));
-            println!("{id} {os} {ch:?}: {} {} ({} MB)", r.version, r.file, r.size >> 20);
-            assert!(r.size > 1 << 20 && r.url.starts_with("https://"), "{r:?}");
-            assert!(!r.file.contains("arm") && !r.file.contains("zsync") && !r.file.to_lowercase().contains("sse2"), "{r:?}");
-            assert!(r.version.chars().any(|c| c.is_ascii_digit()), "a version to compare: {r:?}");
-            assert!(someone_elses(def(id).unwrap(), &r.file).is_none(), "its own emulator's: {r:?}");
-        }
+        let all = [("cemu", "linux", None), ("dolphin", "linux", None), ("ryujinx", "linux", None), ("ryujinx", "linux", Some("canary")), ("ryujinx", "windows", None), ("duckstation", "linux", None), ("duckstation", "windows", None), ("pcsx2", "linux", None), ("rpcs3", "linux", None), ("rpcs3", "windows", None), ("ppsspp", "linux", None), ("ppsspp", "windows", None), ("mgba", "linux", None), ("melonds", "linux", None), ("azahar", "linux", None)];
+        // every site at once; what went wrong with each is said, not only the first
+        let bad: Vec<String> = std::thread::scope(|sc| {
+            let hs: Vec<_> = all.iter().map(|&(id, os, ch)| (id, os, ch, sc.spawn(move || latest(def(id).unwrap(), os, ch)))).collect();
+            hs.into_iter()
+                .filter_map(|(id, os, ch, h)| {
+                    let r = match h.join().unwrap() {
+                        Ok(r) => r,
+                        Err(e) => return Some(format!("{id} {os} {ch:?}: {e:#}")),
+                    };
+                    println!("{id} {os} {ch:?}: {} {} ({} MB)", r.version, r.file, r.size >> 20);
+                    let ok = r.size > 1 << 20
+                        && r.url.starts_with("https://")
+                        && !r.file.contains("arm")
+                        && !r.file.contains("zsync")
+                        && !r.file.to_lowercase().contains("sse2")
+                        // a version to compare, of its own emulator, and not one from years ago
+                        && r.version.chars().any(|c| c.is_ascii_digit())
+                        && someone_elses(def(id).unwrap(), &r.file).is_none()
+                        && (id != "rpcs3" || is_newer(&r.version, "0.0.43") == Some(true));
+                    (!ok).then(|| format!("{id} {os} {ch:?}: {r:?}"))
+                })
+                .collect()
+        });
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// Several at once, as when Get is pressed for one emulator after another, and Ryujinx's site,
@@ -1343,6 +1445,59 @@ mod tests {
         assert!(!local.join("ryujinx-canary-1.4.14-x64.appimage").exists(), "the old one is gone");
         assert!(!local.join("ryujinx-canary-1.4.14-x64.appimage.home").exists());
         assert_eq!(fs::read(ready.data[0].0.join(".config/Ryujinx/system/prod.keys")).unwrap(), b"keys", "its keys moved along");
+    }
+
+    #[test]
+    fn ryujinx_always_gets_the_folder_with_the_keys() {
+        let t = tempfile::tempdir().unwrap();
+        let d = def("ryujinx").unwrap();
+        let home = t.path().join("ryujinx-canary-1.4.18-x64.AppImage.home");
+        let ready = Ready { command: vec!["ryujinx.AppImage".into()], data: vec![(home.clone(), String::new())] };
+        let write = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let main = home.join("Ryujinx");
+        let index = "bis/system/save/8000000000000000/0/imkvdb.arc";
+        // the first run: the folder is there before Ryujinx looks for it
+        let cmd = command(d, &ready, Path::new("/g/x.nsp"));
+        assert_eq!(cmd[1..], ["-r".to_string(), main.to_string_lossy().into_owned(), "--fullscreen".into(), "/g/x.nsp".into()]);
+        assert!(main.is_dir());
+        // keys and saves there; a later run made an empty one in .config, with a newer, empty list of saves
+        write("Ryujinx/system/prod.keys", "keys");
+        write("Ryujinx/bis/user/save/0000000000000001/0/GameData.bin", "save");
+        write(&format!("Ryujinx/{index}"), "two saves");
+        write(&format!(".config/Ryujinx/{index}"), "no");
+        write(".config/Ryujinx/Config.json", "new");
+        command(d, &ready, Path::new("/g/x.nsp"));
+        assert_eq!(fs::read_to_string(main.join(index)).unwrap(), "two saves", "the empty list doesn't replace the real one");
+        assert!(!main.join("Config.json").exists());
+        // a PC that has only used the one in .config: everything comes over
+        fs::remove_dir_all(&home).unwrap();
+        write("Ryujinx/Config.json", "empty");
+        write(".config/Ryujinx/system/prod.keys", "keys");
+        write(".config/Ryujinx/Config.json", "mine");
+        write(&format!(".config/Ryujinx/{index}"), "three saves");
+        command(d, &ready, Path::new("/g/x.nsp"));
+        assert_eq!(fs::read_to_string(main.join("system/prod.keys")).unwrap(), "keys");
+        assert_eq!(fs::read_to_string(main.join("Config.json")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(main.join(index)).unwrap(), "three saves");
+        assert!(home.join(".config/Ryujinx/system/prod.keys").is_file(), "nothing is taken away");
+        // shown only (not started): no folder named
+        assert_eq!(command(d, &Ready { command: vec!["x".into()], data: vec![] }, Path::new("/g/x.nsp")).len(), 3);
+    }
+
+    #[test]
+    fn a_list_that_isnt_newest_first_is_noticed() {
+        let l = |days: &[&str]| days.iter().map(|d| serde_json::json!({ "published_at": format!("{d}T10:00:00Z") })).collect::<Vec<_>>();
+        assert!(newest_first(&l(&["2026-12-23", "2026-12-23", "2026-10-01"])));
+        assert!(newest_first(&[]));
+        // RPCS3's, as GitHub gives it
+        assert!(!newest_first(&l(&["2021-09-24", "2025-09-19", "2020-10-08"])));
+        assert_eq!(latest_url("RPCS3/rpcs3-binaries-linux"), "https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases/latest");
+        assert_eq!(latest_url("git.ryujinx.app/ryubing/canary"), "https://git.ryujinx.app/api/v1/repos/ryubing/canary/releases/latest");
+        assert_eq!(is_newer("0.0.44-20783", "0.0.18-12817"), Some(true));
     }
 
     #[test]

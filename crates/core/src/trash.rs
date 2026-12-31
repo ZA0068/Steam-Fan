@@ -1,6 +1,6 @@
 //! The shelf's trash. A game removed from the shelf waits in it for 30 days, then it's deleted
-//! for good; Restore puts it back where it was. Its saves stay where they are (`saves/` on the
-//! shelf), so the game added again later finds its progress. Its pictures go with it.
+//! for good; Restore puts it back where it was. Its saves and extras stay where they are (`saves/`
+//! and `extras/` on the shelf), so the game added again later finds them. Its pictures go with it.
 //!
 //! `<shelf>/.steam-fan-trash/<key>/` holds `entry.json`, `game/<its folder or file>` and
 //! `artwork/`. Places are kept relative to the shelf, so Steam-Fan-Server and a PC that mounts
@@ -23,7 +23,7 @@ const ENTRY: &str = "entry.json";
 const MARKERS: [&str; 2] = [shelf::VERSIONS_MARKER, shelf::COLLECTION_MARKER];
 /// What file browsers leave in a folder (Synology's thumbnails, macOS, Windows): a folder
 /// holding only these (and Steam-Fan's markers) is empty.
-const LITTER: [&str; 3] = ["@eaDir", ".DS_Store", "Thumbs.db"];
+pub(crate) const LITTER: [&str; 3] = ["@eaDir", ".DS_Store", "Thumbs.db"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -47,6 +47,11 @@ pub struct Entry {
     pub art_from: String,
     /// The markers of the folder it was in, when that folder was left empty and went too.
     pub markers: Vec<String>,
+    /// A mod taken out of a game (`mods`), and that game's name.
+    pub taken: Option<crate::mods::Trashed>,
+    pub mod_of: String,
+    /// One of a game's extras (`kept`): that game's name.
+    pub extra_of: String,
 }
 
 fn root(cfg: &Config) -> PathBuf {
@@ -119,7 +124,7 @@ pub fn remove(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Resul
     // what this PC kept of its pictures
     let _ = fs::remove_dir_all(if w.version.is_empty() { artwork::cache_dir(&w) } else { crate::own::cache(&w) });
     Ok(format!(
-        "{} is in the shelf's trash for {KEEP_DAYS} days (Settings > Trash puts it back); its saves stay on the shelf",
+        "{} is in the shelf's trash for {KEEP_DAYS} days (Settings > Trash puts it back); its saves and extras stay on the shelf",
         e.name
     ))
 }
@@ -145,14 +150,7 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
     };
     let at = now();
     let name = w.full_name();
-    let base = format!("{at}-{}", shelf::safe_name(&name));
-    let (mut key, mut n) = (base.clone(), 1);
-    while root(cfg).join(&key).exists() {
-        n += 1;
-        key = format!("{base}-{n}");
-    }
-    let dir = root(cfg).join(&key);
-    fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    let (key, dir) = new_entry(cfg, at, &name)?;
     let mut e = Entry {
         key,
         id: w.id.clone(),
@@ -166,6 +164,7 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         from: rel(&src)?,
         art_from: rel(&art)?,
         markers: vec![],
+        ..Default::default()
     };
     // written first: whatever happens next, the trash knows where it goes back to
     write(&dir, &e)?;
@@ -183,9 +182,91 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
     e.markers = tidy(src.parent(), &kind_root(cfg, &w));
     tidy(art.parent(), &art_root(cfg, &w));
     write(&dir, &e)?;
-    db.log(&w.id, &format!("removed from the shelf (in its trash for {KEEP_DAYS} days; the saves stay)"));
+    db.log(&w.id, &format!("removed from the shelf (in its trash for {KEEP_DAYS} days; the saves and extras stay)"));
     library::refresh_after_adding(cfg, db, &src)?;
     Ok(e)
+}
+
+/// A new folder in the trash.
+fn new_entry(cfg: &Config, at: u64, name: &str) -> Result<(String, PathBuf)> {
+    let base = format!("{at}-{}", shelf::safe_name(&name.replace(['/', '\\'], "-")));
+    let (mut key, mut n) = (base.clone(), 1);
+    while root(cfg).join(&key).exists() {
+        n += 1;
+        key = format!("{base}-{n}");
+    }
+    let dir = root(cfg).join(&key);
+    fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    Ok((key, dir))
+}
+
+/// A mod taken out of a game on the shelf (`mods::take`): its files move from `root`, the game's
+/// folder. Copies of them in `saves` go too, or a PC would get them back as saves.
+pub(crate) fn put_mod(cfg: &Config, g: &Game, name: &str, size: u64, what: crate::mods::Trashed, root_dir: &Path, saves: &Path) -> Result<()> {
+    purge(cfg);
+    let at = now();
+    let (key, dir) = new_entry(cfg, at, name)?;
+    let from = root_dir.strip_prefix(cfg.shelf()).unwrap_or(root_dir).to_string_lossy().replace('\\', "/");
+    let e = Entry {
+        key,
+        id: g.id.clone(),
+        name: name.to_string(),
+        kind: Some(g.kind),
+        removed: at,
+        until: at + KEEP_DAYS * 86_400,
+        size,
+        from,
+        mod_of: g.full_name(),
+        taken: Some(what),
+        ..Default::default()
+    };
+    let r = (|| {
+        write(&dir, &e)?;
+        let files = &e.taken.as_ref().unwrap().files;
+        for (i, f) in files.iter().enumerate() {
+            if let Err(err) = library::move_path(&root_dir.join(f), &dir.join("game").join(f)) {
+                // all or nothing
+                for b in &files[..i] {
+                    let _ = library::move_path(&dir.join("game").join(b), &root_dir.join(b));
+                }
+                return Err(err.context(format!("{name} was NOT removed")));
+            }
+        }
+        for f in files {
+            let _ = library::move_path(&saves.join(f), &dir.join("saves").join(f));
+        }
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    r
+}
+
+/// One of a game's extras (`kept::take`): the file or folder `at`.
+pub(crate) fn put_kept(cfg: &Config, g: &Game, name: &str, at: &Path) -> Result<()> {
+    purge(cfg);
+    let removed = now();
+    let from = at.strip_prefix(cfg.shelf()).with_context(|| format!("{} isn't on the shelf", at.display()))?.to_string_lossy().replace('\\', "/");
+    let (key, dir) = new_entry(cfg, removed, name)?;
+    let e = Entry {
+        key,
+        id: g.id.clone(),
+        name: name.to_string(),
+        kind: Some(g.kind),
+        removed,
+        until: removed + KEEP_DAYS * 86_400,
+        size: crate::transfer::dir_size(at),
+        from,
+        extra_of: g.full_name(),
+        ..Default::default()
+    };
+    let r = write(&dir, &e).and_then(|_| library::move_path(at, &dir.join("game").join(name)));
+    if let Err(err) = r {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err.context(format!("{name} was NOT removed")));
+    }
+    Ok(())
 }
 
 /// Remove the folders a game leaves empty, up to `stop`. Returns the markers the first one had.
@@ -279,6 +360,25 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
     }
     let dir = entry_dir(cfg, key)?;
     let e = read(&dir)?;
+    if let Some(t) = &e.taken {
+        let g = db.games()?.into_iter().find(|g| g.id == t.game).with_context(|| format!("{} isn't on the shelf any more (or it was renamed): its mod can't be put back", e.mod_of))?;
+        crate::mods::give_back(cfg, &g, t, &dir.join("game"))?;
+        let _ = fs::remove_dir_all(&dir);
+        let said = format!("{} is back in {}", e.name, g.full_name());
+        db.log(&g.id, &format!("{} was put back from the shelf's trash", e.name));
+        return Ok(said);
+    }
+    if !e.extra_of.is_empty() && inside(&e.from) {
+        let item = dir.join("game").join(&e.name);
+        if !item.exists() {
+            bail!("{}'s files aren't in the trash any more", e.name);
+        }
+        let g = db.games()?.into_iter().find(|g| g.id == e.id);
+        crate::kept::give_back(cfg, g.as_ref(), &e.from, &item)?;
+        let _ = fs::remove_dir_all(&dir);
+        db.log(&e.id, &format!("{} was put back from the shelf's trash", e.name));
+        return Ok(format!("{} is back in {}'s extras", e.name, g.map_or(e.extra_of, |g| g.full_name())));
+    }
     if !inside(&e.from) || !inside(&e.art_from) {
         bail!("{}'s place in the trash's notes isn't on the shelf", e.name);
     }
@@ -323,7 +423,7 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
 }
 
 /// Move `a` to `b`, keeping what's at `b` already.
-fn merge(a: &Path, b: &Path) {
+pub(crate) fn merge(a: &Path, b: &Path) {
     if !a.exists() {
         return;
     }
@@ -364,7 +464,7 @@ pub fn delete(cfg: &Config, key: Option<&str>) -> Result<String> {
             Ok(match all.len() {
                 0 => "The trash was empty".into(),
                 1 => format!("{} is deleted for good ({} freed)", all[0].name, human(all[0].size)),
-                n => format!("{n} games are deleted for good ({} freed)", human(all.iter().map(|e| e.size).sum())),
+                n => format!("{n} {} are deleted for good ({} freed)", if all.iter().any(|e| e.taken.is_some() || !e.extra_of.is_empty()) { "things" } else { "games" }, human(all.iter().map(|e| e.size).sum())),
             })
         }
     }

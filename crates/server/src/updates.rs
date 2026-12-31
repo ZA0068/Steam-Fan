@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use steam_fan_core::{artwork, source, Game};
+use steam_fan_core::{artwork, game_updater, source, Config, Game};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -81,14 +81,26 @@ impl Updates {
         }
     }
 
-    /// Ask the game's link. None: the game has no link.
-    pub fn check(&self, g: &Game) -> Option<Update> {
+    /// Ask the game's link, or the game's own update server when it updates itself (only its
+    /// newest version: one small file). None: the game has neither.
+    pub fn check(&self, cfg: &Config, g: &Game) -> Option<Update> {
+        let dir = g.shelf_path(cfg);
+        if game_updater::here(&dir).is_some() {
+            let (state, msg) = match game_updater::check(&dir, false) {
+                Ok(n) if n.newer() => (State::New, format!("{} Press Update on the game's page.", n.text())),
+                Ok(n) => (State::Current, n.text()),
+                Err(e) => (State::Error, format!("{e:#}")),
+            };
+            let u = Update { state, msg, checked: crate::jobs::now() };
+            self.set(&g.id, u.clone());
+            return Some(u);
+        }
         let info = artwork::info(g);
         let url = info.download.trim();
         if url.is_empty() {
             return None;
         }
-        let (state, msg) = match source::remote_stamp(url) {
+        let (state, msg) = match source::game_stamp(url, g) {
             Ok(now) => judge(&info.download_stamp, now),
             Err(e) => (State::Error, format!("{e:#}")),
         };

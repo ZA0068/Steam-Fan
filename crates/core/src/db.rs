@@ -5,7 +5,7 @@
 //! never wait for the NAS, plus things folders can't hold (which program starts
 //! a game, the history of what happened). Delete it and it is rebuilt.
 
-use crate::shelf::{Game, GroupScan, Platform};
+use crate::shelf::{Game, GroupScan, Kind, Platform};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -82,6 +82,33 @@ impl Db {
         Ok(())
     }
 
+    /// The folders fan and non-Steam games are kept in, relative to the shelf (`fangames/Sonic`,
+    /// `fangames/Sonic/Classic`): every one that holds a game, and empty ones, from the last read.
+    pub fn folders(&self) -> Result<Vec<String>> {
+        let mut out = std::collections::BTreeSet::new();
+        for g in self.groups()?.into_values() {
+            // (its `folders` say the same since they're kept, and none for a recomp without a group)
+            if g.path.starts_with("fangames/") || g.path.starts_with("nonsteam/") {
+                out.insert(g.path.clone());
+            }
+            out.extend(g.folders);
+            for game in g.games.iter().filter(|x| x.kind != Kind::Steam) {
+                // Sonic/Game, Sonic/Classic/Game: the folders above the game;
+                // an emulator game's start with its system (SWITCH/Mario/Game)
+                let t = match game.kind {
+                    Kind::Rom => format!("{}/{}", game.system, game.rel),
+                    _ => game.title_rel(),
+                };
+                let parts: Vec<&str> = t.split('/').collect();
+                let deep = if game.kind == Kind::Rom { 4 } else { 3 };
+                for n in 1..parts.len().min(deep) {
+                    out.insert(format!("{}/{}", game.kind.folder(), parts[..n].join("/")));
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// All games from the last shelf read, without touching the shelf.
     pub fn games(&self) -> Result<Vec<Game>> {
         let progs = self.programs()?;
@@ -140,6 +167,12 @@ impl Db {
         Ok(self.programs()?.remove(id))
     }
 
+    /// Look for this game's program again next time.
+    pub fn forget_program(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM programs WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn forget_programs(&self) -> Result<()> {
         self.conn.execute("DELETE FROM programs", [])?;
         Ok(())
@@ -148,7 +181,7 @@ impl Db {
     /// SteamGridDB id found for a game, and whether it was looked up at all (None: never).
     pub fn art_lookup(&self, id: &str) -> Option<Option<u64>> {
         self.conn
-            .query_row("SELECT sgdb_id FROM art WHERE id = ?1", params![id], |r| r.get::<_, Option<i64>>(0))
+            .query_row("SELECT sgdb_id FROM art WHERE id = ?1 AND checked != ''", params![id], |r| r.get::<_, Option<i64>>(0))
             .optional()
             .ok()
             .flatten()
@@ -162,6 +195,17 @@ impl Db {
             params![id, sgdb.map(|v| v as i64)],
         )?;
         Ok(())
+    }
+
+    /// Some of a game's pictures didn't get here: it's looked up again, also when it has a cover.
+    pub fn set_art_unfinished(&self, id: &str, sgdb: Option<u64>) -> Result<()> {
+        self.set_art_lookup(id, sgdb)?;
+        self.conn.execute("UPDATE art SET checked = '' WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn art_unfinished(&self, id: &str) -> bool {
+        self.conn.query_row("SELECT 1 FROM art WHERE id = ?1 AND checked = ''", params![id], |_| Ok(())).is_ok()
     }
 
     /// A game got a new id (moved or renamed): carry its program, artwork lookup and
@@ -179,6 +223,16 @@ impl Db {
         tx.execute("UPDATE renames SET new = ?2 WHERE new = ?1", params![old, new])?;
         tx.execute("INSERT OR REPLACE INTO renames (old, new) VALUES (?1, ?2)", params![old, new])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Steam's entry for `old` is for `new` now (the same: it stays as it is).
+    pub fn point_rename(&self, old: &str, new: &str) -> Result<()> {
+        if old == new {
+            self.conn.execute("DELETE FROM renames WHERE old = ?1", params![old])?;
+        } else {
+            self.conn.execute("INSERT OR REPLACE INTO renames (old, new) VALUES (?1, ?2)", params![old, new])?;
+        }
         Ok(())
     }
 

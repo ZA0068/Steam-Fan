@@ -1,6 +1,6 @@
 // Every call into the Rust side. Outside the Tauri window (plain browser,
 // `npm run dev`), a small demo library is used so the design can be worked on.
-import { mock } from "./mock.js";
+import { mock, mockListen } from "./mock.js";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -22,6 +22,7 @@ export const api = {
   status: () => call("status"),
   shelfCheck: () => call("shelf_check"),
   details: (id, version = null) => call("details", { id, version }),
+  storeLook: (id) => call("store_look", { id }),
   jobs: () => call("jobs"),
   cancelJob: (id) => call("job_cancel", { id }),
   refresh: (full = false) => call("refresh", { full }),
@@ -55,6 +56,13 @@ export const api = {
   screenshotsAdopt: (version) => call("screenshots_adopt", { version }),
   relocate: (id, kind, group, name, version = "") => call("relocate", { id, kind, group, name, version }),
   relocateTitle: (id, kind, group, name) => call("relocate_title", { id, kind, group, name }),
+  rename: (id, title, folder, versions = []) => call("rename", { id, title, folder, versions }),
+  // two games become one game in versions, in host's place
+  makeVersions: (host, guest, name, hostLabel, guestLabel) => call("make_versions", { host, guest, name, hostLabel, guestLabel }),
+  // folders of fan and non-Steam games: path "Sonic", or "Sonic/Classic" inside it
+  folderMake: (kind, path) => call("folder_make", { kind, path }),
+  folderRename: (kind, path, name) => call("folder_rename", { kind, path, name }),
+  folderDelete: (kind, path) => call("folder_delete", { kind, path }),
   // soft placement: shown somewhere else, the folder stays (place null: back to where the folder is)
   placeSet: (id, place) => call("place_set", { id, place }),
   placeMakeReal: (id) => call("place_make_real", { id }),
@@ -65,6 +73,26 @@ export const api = {
   verify: (id) => call("verify", { id }),
   redownload: (id, version = null, file = null) => call("redownload", { id, version, file }),
   checkUpdate: (id) => call("check_update", { id }),
+  // a game that updates itself (it has its own updater)
+  ownUpdater: (id) => call("own_updater", { id }),
+  ownUpdateCheck: (id) => call("own_update_check", { id }),
+  ownUpdate: (id) => call("own_update", { id }),
+  ownUpdateUndo: (id) => call("own_update_undo", { id }),
+  // mods: kept with the game on the shelf. source: a path or a link; kind: which of its folders for mods
+  modsList: (id) => call("mods_list", { id }),
+  modAdd: (id, source, name = "", kind = "") => call("mod_add", { id, source, name, kind }),
+  modRemove: (id, key, name) => call("mod_remove", { id, key, name }),
+  // extras: files kept with a game that it doesn't use. place: "Updates", "DLC", … ("": worked out)
+  keptList: (id) => call("kept_list", { id }),
+  keptAdd: (id, source, place = "") => call("kept_add", { id, source, place }),
+  keptGet: (id, key) => call("kept_get", { id, key }),
+  keptSort: (id, key, place) => call("kept_sort", { id, key, place }),
+  keptRemove: (id, key) => call("kept_remove", { id, key }),
+  // updates and DLC of an emulator game: what's there and what's used; bring what this PC lacks
+  extrasLook: (id) => call("extras_look", { id }),
+  extrasGet: (id) => call("extras_get", { id }),
+  recompLook: (id) => call("recomp_look", { id }),
+  recompSend: (id) => call("recomp_send", { id }),
   pageImages: (url) => call("page_images", { url }),
   screenshotsAddUrls: (id, urls, version = null) => call("screenshots_add_urls", { id, urls, version }),
   settings: () => call("settings"),
@@ -93,11 +121,13 @@ export const api = {
   serverBuilds: () => call("server_builds"),
   serverUpdate: () => call("server_update"),
   open: (target) => call("open", { target }),
+  // false: Steam doesn't have it yet, playAdding puts it there and starts it
   play: (id) => call("play", { id }),
+  playAdding: (id) => call("play_adding", { id }),
 };
 
 export async function listen(event, fn) {
-  if (!inTauri) return () => {};
+  if (!inTauri) return mockListen(event, fn);
   const { listen } = await import("@tauri-apps/api/event");
   return listen(event, (e) => fn(e.payload));
 }
@@ -108,13 +138,17 @@ export async function onDrop(fn, onHover) {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview().onDragDropEvent((e) => {
     const t = e.payload.type;
-    if (t === "drop") fn(e.payload.paths);
-    if (onHover) onHover(t === "enter" || t === "over");
+    // where it is, in the page's own pixels (it comes in the screen's)
+    const r = window.devicePixelRatio || 1;
+    const at = e.payload.position ? { x: e.payload.position.x / r, y: e.payload.position.y / r } : null;
+    if (t === "drop") fn(e.payload.paths, at);
+    if (onHover) onHover(t === "enter" || t === "over", at);
   });
 }
 
 export async function pickFile({ images = false, archives = false, folder = false, multiple = false } = {}) {
-  if (!inTauri) return null;
+  // the demo (plain browser): made-up downloads, to try adding several at once
+  if (!inTauri) return images ? null : folder ? "/home/you/Downloads/Sonic Docs" : multiple ? ["/home/you/Downloads/Sonic Mugen V3.7z", "/home/you/Downloads/Sonic Mugen V4.7z"] : "/home/you/Downloads/Sonic Mugen V3.7z";
   const { open } = await import("@tauri-apps/plugin-dialog");
   const filters = images
     ? [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "webp", "ico", "bmp", "gif"] }]
@@ -125,6 +159,13 @@ export async function pickFile({ images = false, archives = false, folder = fals
   return r || null;
 }
 
+/** Seconds left, in words (as the Rust side says it). */
+export function timeLeft(secs) {
+  const m = Math.ceil(secs / 60);
+  if (m <= 1) return "under a minute";
+  if (m < 60) return `about ${m} min`;
+  return `about ${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+}
 export function human(bytes) {
   if (!bytes) return "";
   const u = ["B", "kB", "MB", "GB", "TB"];

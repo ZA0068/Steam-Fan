@@ -3,9 +3,11 @@
   import { api } from "./api.js";
 
   let { game, allGames = [], onclose, onmoved, onplaced } = $props();
-  // soft: only shown there (nothing moves on the shelf); hard: the folder moves
+  // soft: only shown there (nothing moves on the shelf); move: the folder moves;
+  // rename: its title, folder and versions get new names where it is
   // svelte-ignore state_referenced_locally
-  let soft = $state(game.kind !== "Rom");
+  let mode = $state(game.kind !== "Rom" ? "soft" : "move");
+  const soft = $derived(mode === "soft");
   // svelte-ignore state_referenced_locally
   const was = game.soft?.place ?? null;
   // svelte-ignore state_referenced_locally
@@ -32,6 +34,34 @@
   // svelte-ignore state_referenced_locally
   let sLabel = $state(was?.label || game.name);
   const lastPart = (gp) => gp.trim().replace(/\/+$/, "").split("/").pop();
+  // renaming where it is: the title (Steam-Fan and Steam), the folder's name, the versions' folders
+  // svelte-ignore state_referenced_locally
+  const folderNow = parts.at(-1).replace(/\.(exe|x86_64|appimage)$/i, "");
+  // svelte-ignore state_referenced_locally
+  let rTitle = $state(game.name);
+  let rFolder = $state(folderNow);
+  // the folder follows the title while they're the same
+  // svelte-ignore state_referenced_locally
+  let linked = $state(game.name === folderNow);
+  // svelte-ignore state_referenced_locally
+  let rVersions = $state((game.versions ?? []).filter((v) => !v.soft && v.folder).map((v) => ({ id: v.id, was: v.folder, name: v.folder })));
+  const renamedVersions = $derived(rVersions.filter((v) => v.name.trim() && v.name.trim() !== v.was));
+  const canRename = $derived(
+    rTitle.trim() && rFolder.trim() && rVersions.every((v) => v.name.trim())
+      && new Set(rVersions.map((v) => v.name.trim())).size === rVersions.length
+      && (rTitle.trim() !== game.name || rFolder.trim() !== folderNow || renamedVersions.length > 0),
+  );
+  async function doRename() {
+    error = "";
+    working = true;
+    try {
+      onmoved(await api.rename(game.id, rTitle.trim(), rFolder.trim(), renamedVersions.map((v) => [v.id, v.name.trim()])));
+    } catch (e) {
+      error = String(e);
+    } finally {
+      working = false;
+    }
+  }
   // games it can be a version of: the ones in the group typed above (else all of its kind)
   const hosts = $derived(
     allGames
@@ -66,7 +96,7 @@
 
   const kinds = game.kind === "Rom"
     ? [{ id: "Rom", label: "Emulator game", key: "rom" }]
-    : [{ id: "Fan", label: "Fan game", key: "fan" }, { id: "NonSteam", label: "Non-Steam game", key: "nonsteam" }];
+    : [{ id: "Fan", label: "Fan game", key: "fan" }, { id: "NonSteam", label: "Non-Steam game", key: "nonsteam" }, { id: "Recomp", label: "Recomp", key: "recomp" }];
   const suggestions = $derived(groups[kinds.find((k) => k.id === kind)?.key] ?? []);
 
   async function go() {
@@ -95,13 +125,33 @@
       <button class="btn ghost" onclick={onclose}>✕</button>
     </header>
     <div class="body">
-      {#if game.kind !== "Rom"}
-        <div class="kinds mode">
-          <button class="kind" class:on={soft} onclick={() => (soft = true)}><b>Only place it there</b><br /><span class="faint">shown there; the folder stays where it is</span></button>
-          <button class="kind" class:on={!soft} onclick={() => (soft = false)}><b>Move the folder</b><br /><span class="faint">the shelf really changes</span></button>
-        </div>
-      {/if}
-      {#if soft}
+      <div class="kinds mode">
+        {#if game.kind !== "Rom"}
+          <button class="kind" class:on={mode === "soft"} onclick={() => (mode = "soft")}><b>Only place it there</b><br /><span class="faint">shown there; the folder stays where it is</span></button>
+        {/if}
+        <button class="kind" class:on={mode === "move"} onclick={() => (mode = "move")}><b>Move the folder</b><br /><span class="faint">the shelf really changes</span></button>
+        <button class="kind" class:on={mode === "rename"} onclick={() => (mode = "rename")}><b>Rename</b><br /><span class="faint">its title, folder{rVersions.length ? " and versions" : ""}; it stays where it is</span></button>
+      </div>
+      {#if mode === "rename"}
+        <p class="muted">It stays where it is. Its saves, pictures, history and Steam entry (with its play time) keep going under the new name.</p>
+        <label class="field"><span>Title <i class="faint">: shown in Steam-Fan and Steam</i></span>
+          <input class="input" bind:value={rTitle} oninput={() => linked && (rFolder = rTitle)} /></label>
+        <label class="field ver"><span>Folder name <i class="faint">: on the shelf</i></span>
+          <input class="input mono" bind:value={rFolder} oninput={() => (linked = false)} /></label>
+        <label class="check"><input type="checkbox" bind:checked={linked} onchange={() => linked && (rFolder = rTitle)} /> Same as the title</label>
+        {#if rVersions.length}
+          <div class="vers">
+            <span class="lbl">Versions <i class="faint">: their folders' names, shown in the version menu</i></span>
+            {#each rVersions as v (v.id)}
+              <label class="vrow"><span class="mono faint was" title={v.was}>{v.was}</span><span class="faint">→</span><input class="input mono" bind:value={v.name} aria-label="New name for {v.was}" /></label>
+            {/each}
+            {#if new Set(rVersions.map((v) => v.name.trim())).size !== rVersions.length}<p class="warn small">Two versions can't have the same name.</p>{/if}
+          </div>
+        {/if}
+        {#if !linked && rTitle.trim() && rFolder.trim() && rTitle.trim() !== rFolder.trim()}
+          <p class="faint small">Shown as <b>{rTitle.trim()}</b>; its folder is <span class="mono">{rFolder.trim()}</span>.</p>
+        {/if}
+      {:else if soft}
         <p class="muted">Nothing moves on the shelf: the game is shown in the group you choose (in Steam's collections too), and every PC sees it the same way. Later you can make it real (the folder moves) or undo it.</p>
         <div class="fields">
           <label class="field"><span>Show it in the group</span><input class="input" list="sgroups" bind:value={sGroup} placeholder="Sonic The Hedgehog/Sonic - Infinity Engine" />
@@ -154,7 +204,9 @@
         <span class="grow"></span>
       {/if}
       <button class="btn" onclick={onclose}>Cancel</button>
-      {#if soft}
+      {#if mode === "rename"}
+        <button class="btn primary" disabled={working || !canRename} onclick={doRename}>{working ? "Renaming…" : "Rename"}</button>
+      {:else if soft}
         <button class="btn primary" disabled={working || (!sGroup.trim() && !versionOf)} onclick={goSoft}>{working ? "Placing…" : "Place it there"}</button>
       {:else}
         <button class="btn primary" disabled={working || !group.trim() || !name.trim()} onclick={go}>{working ? "Moving…" : "Move"}</button>
@@ -175,4 +227,10 @@
   .small { font-size: 12px; margin-top: 8px; }
   .ver { margin-top: 12px; }
   .error { color: var(--bad); user-select: text; }
+  .warn { color: var(--warn); }
+  .check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }
+  .vers { display: grid; gap: 6px; margin-top: 16px; }
+  .vers .lbl { font-size: 13px; color: var(--muted); }
+  .vrow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.4fr); align-items: center; gap: 10px; }
+  .was { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

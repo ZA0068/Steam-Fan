@@ -15,7 +15,7 @@
 </script>
 
 {#if game.art.cover && !broken}
-  <img class="cover {size}" src={size === "card" ? game.art.thumb ?? game.art.cover : game.art.cover} alt={game.name} loading="lazy" decoding="async" onerror={() => (broken = true)} />
+  <img class="cover {size}" src={size === "big" ? game.art.cover : game.art.thumb ?? game.art.cover} alt={game.name} loading="lazy" decoding="async" onerror={() => (broken = true)} />
 {:else}
   <div class="tile {size}" style="--h:{h}">
     {#if game.art.icon}
@@ -45,4 +45,9 @@
   .group { font-size: 11px; color: hsla(var(--h), 60%, 85%, .7); z-index: 1; text-transform: uppercase; letter-spacing: .8px; }
   .big { border-radius: calc(var(--radius) + 2px); }
   .big .initials { font-size: 56px; }
+  /* a quarter of a folder's tile */
+  .mini { aspect-ratio: auto; padding: 4px; gap: 0; border: 0; }
+  .mini .initials { font-size: 15px; }
+  .mini .name, .mini .group { display: none; }
+  .mini .icon { width: 70%; }
 </style>

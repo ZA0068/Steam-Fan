@@ -52,7 +52,9 @@ Some emulators need files from your own console before games start. In **Setting
 | DuckStation | a PS1 BIOS (`.bin`, 512 KB) | `.local/share/duckstation/bios/` |
 | Cemu | `keys.txt`, only for `.wud`/`.wux` dumps | `.local/share/Cemu/` |
 | Azahar | `aes_keys.txt`, only for encrypted games | `.local/share/azahar-emu/sysdata/` |
-| RPCS3 | Sony's `PS3UPDAT.PUP`: install it in RPCS3 (File > Install Firmware) | carried with RPCS3's folder |
+| RPCS3 | Sony's `PS3UPDAT.PUP` | the shelf's RPCS3 (0.0.41 or newer) installs it on this Linux PC, into `.config/rpcs3/dev_flash`; then it's carried with RPCS3's folder. On Windows: RPCS3's File > Install Firmware |
+
+What an emulator needs is only called *missing* once the shelf has a game for it.
 
 A file that isn't what's asked for is refused with the reason: a PS2 BIOS picked for DuckStation, a `prod.keys` that isn't a keys file, a single `.nca` instead of a firmware.
 
@@ -68,10 +70,30 @@ Each emulator is set up to keep everything in its own folder:
 - an AppImage gets a `<file>.AppImage.home` folder beside it, which it uses as its home folder;
 - Windows builds get their portable marker (`portable.txt`, `portable.ini` or a `portable/` folder);
 - Dolphin and Ryujinx as packages get `-u` / `-r` pointing at a data folder.
+- Ryujinx's AppImage gets `-r` with its `.home/Ryujinx` folder. Without it, it switches to an empty `.config/Ryujinx` as soon as anything makes a `.config` folder there ("RYU-0001: Keys not found").
 
 Caches (shader caches above all), logs and crash dumps aren't synced. Each PC builds its own.
 
 Firmware and keys (Ryujinx `system/`, RPCS3's firmware, BIOS files for PCSX2 and DuckStation) live in the emulator's data folder. So once you've added them on one PC, every PC gets them.
+
+## Updates and DLC
+
+An emulator only uses the updates and DLC it knows of, so Steam-Fan finds them on the shelf, copies them to the PC with the game, and tells the emulator. The game's page lists what was found under **Updates and DLC** and which of them is used; `steam-fan extras "<game>"` shows the same (`--get` copies them now). One added to the shelf later comes before the next Play, on every PC. The newest update is used.
+
+**Wii U (Cemu).** Put the update's or DLC's folder on the shelf beside the games. Its name doesn't matter: Steam-Fan knows it by the id inside (`code/app.xml`, or `title.tmd` for one still packed as Nintendo sends it). On the PC they're kept in `Updates and DLC`, in the system's folder, and Cemu gets links to them; nothing is installed twice. One still packed needs Cemu's keys and all its files. When files are missing, the page says **not whole**: Cemu doesn't open those.
+
+**Switch (Ryujinx).** Put the `.nsp` in the game's folder on the shelf. Its name doesn't matter when the file itself says what it is, or has the id in its name (`… [01009B90006DC800][v393216].nsp`).
+
+- If you choose another update in Ryujinx, or none, or turn a DLC off, that stays.
+- Updates and DLC packed into the game's own file (`… +[v3.0.1].xci`) are used too. Ryujinx finds the DLC in there itself, when you open it once by itself.
+- A game without its id in the file name gets its update from the second start on: Steam-Fan first has to hear the id from Ryujinx.
+- Compressed files (`.nsz`) aren't handled.
+
+## When a game stops
+
+**If Ryujinx hangs when you stop a game:** it sometimes never finishes stopping, and then neither its menu nor its window reacts. When it's still stuck 15 seconds after the game was stopped, Steam-Fan closes it and backs up your saves. Going back to Ryujinx's list of games, or its Restart, is left alone.
+
+**If you press Stop in Steam:** that ends Steam-Fan together with the game, before it can back up your saves. They are still on this PC: Steam-Fan's app sends them to the shelf within seconds when it's open (or in the tray), otherwise when you start that game again. This goes for fan games too.
 
 ## Controllers
 

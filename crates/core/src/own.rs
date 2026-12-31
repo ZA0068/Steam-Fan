@@ -629,7 +629,7 @@ mod tests {
         let title = Title { game: new.clone(), versions: vec![new.clone(), old.clone()], pinned: false, newest_marked: false };
         let mut db = crate::Db::open(&t.path().join("library.db")).unwrap();
         let mut groups = std::collections::HashMap::new();
-        groups.insert("x".to_string(), crate::shelf::GroupScan { path: "fangames/Sonic".into(), mtime: 0, subgroups: vec![], games: vec![new.clone(), old.clone()] });
+        groups.insert("x".to_string(), crate::shelf::GroupScan { path: "fangames/Sonic".into(), mtime: 0, subgroups: vec![], games: vec![new.clone(), old.clone()], folders: vec![] });
         db.save_groups(&groups).unwrap();
         crate::pending::TEST_ON.with(|c| c.set(true));
 

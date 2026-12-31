@@ -32,6 +32,8 @@ pub struct Config {
     pub fan_local: String,
     /// Where other non-Steam games (demos, indie games) are copied.
     pub nonsteam_local: String,
+    /// Where recomps (console games made into PC programs) are copied.
+    pub recomp_local: String,
     /// Where emulator games are copied.
     pub rom_local: String,
     /// Steam's own folder.
@@ -97,6 +99,7 @@ impl Default for Config {
             shelf: "/mnt/nas-games".into(),
             fan_local: "~/Games/NonSteam".into(),
             nonsteam_local: "~/Games/NonSteam/Non-Steam Games".into(),
+            recomp_local: "~/Games/Recomps".into(),
             rom_local: "~/Games/Emulation".into(),
             steam_root: crate::platform::default_steam_root(),
             proton: String::new(),

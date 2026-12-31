@@ -36,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steam_fan_core::artwork::{self, Art, Info};
-use steam_fan_core::{emulators, import, integrity, launch, library, source, trash, Config, Db, Game, Kind};
+use steam_fan_core::{emulators, extras, folders, game_updater, import, integrity, kept, launch, library, mods, recomps, source, trash, Config, Db, Game, Kind};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -134,8 +134,9 @@ fn parse_kind(s: &str) -> Result<Kind> {
     Ok(match s.to_lowercase().replace(['-', '_', ' '], "").as_str() {
         "fan" | "fangame" | "fangames" => Kind::Fan,
         "nonsteam" => Kind::NonSteam,
+        "recomp" | "recomps" => Kind::Recomp,
         "rom" | "roms" => Kind::Rom,
-        _ => bail!("kind must be fan, nonsteam or rom"),
+        _ => bail!("kind must be fan, nonsteam, recomp or rom"),
     })
 }
 
@@ -213,8 +214,9 @@ struct Health {
 /// `own-shots`: a version's own screenshots (`own=1` on /screenshot and /art?shot=).
 /// `self-update`: takes a newer server program from a PC (`POST /api/server-update`).
 /// What this server can do, for PCs to ask before they ask for it. `emulator-sources`: it knows
-/// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds.
-const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash"];
+/// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds. `newest-release`: it
+/// finds the newest build in a list that isn't in date order (RPCS3's).
+const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files"];
 
 async fn health(State(app): State<App>) -> Res<Json<Health>> {
     let cfg = app.cfg.clone();
@@ -384,14 +386,13 @@ fn list_files(root: &Path, sums: Option<&integrity::Manifest>) -> Result<Vec<Fil
     let mut out = Vec::new();
     for e in walkdir::WalkDir::new(root).follow_links(false).sort_by_file_name() {
         let e = e?;
-        if !e.file_type().is_file() {
-            continue;
-        }
+        // (a link to another file of the game is that file, for a PC)
+        let m = if e.file_type().is_symlink() { steam_fan_core::transfer::linked_file(root, e.path()) } else { Some(e.metadata()?) };
+        let Some(m) = m.filter(|m| m.is_file()) else { continue };
         let rel = e.path().strip_prefix(root)?.to_string_lossy().replace('\\', "/");
         if ours(&rel) {
             continue;
         }
-        let m = e.metadata()?;
         let sha256 = sums.and_then(|s| s.get(&rel)).filter(|(size, _)| *size == m.len()).map(|(_, h)| h.clone());
         out.push(FileOut { path: rel, size: m.len(), mtime: mtime_of(&m), sha256 });
     }
@@ -404,6 +405,11 @@ async fn manifest(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Mani
         if let Some((emu, os)) = emulators::parse_remote_id(&q.id) {
             let root = emulators::shelf_dir(&app.cfg, emu, os);
             let files = if root.is_dir() { list_files(&root, None)? } else { vec![] };
+            return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files }));
+        }
+        // an update or DLC of an emulator game, kept beside the games: `extra:<system>/<folder>`
+        if let Some(root) = extras::remote_folder(&app.cfg, &q.id) {
+            let files = list_files(&root?, None)?;
             return Ok(Json(ManifestOut { id: q.id.clone(), single_file: false, total: files.iter().map(|f| f.size).sum(), checksums: false, files }));
         }
         let g = find(&app.cfg, &q.id)?;
@@ -453,9 +459,17 @@ struct FileQ {
 /// One game file. Supports `Range`, so a PC can resume a cut-off download.
 async fn file(State(app): State<App>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
     let cfg = app.cfg.clone();
-    let p = blocking(move || match emulators::parse_remote_id(&q.id) {
-        Some((emu, os)) => resolve(&emulators::shelf_dir(&cfg, emu, os), &q.path),
-        None => resolve(&find(&cfg, &q.id)?.shelf_path(&cfg), &q.path),
+    let p = blocking(move || {
+        if let Some((emu, os)) = emulators::parse_remote_id(&q.id) {
+            return resolve(&emulators::shelf_dir(&cfg, emu, os), &q.path);
+        }
+        if let Some(root) = extras::remote_folder(&cfg, &q.id) {
+            return resolve(&root?, &q.path);
+        }
+        if let Some(id) = q.id.strip_prefix(kept::REMOTE) {
+            return resolve(&kept::dir(&cfg, &find(&cfg, id)?), &q.path);
+        }
+        resolve(&find(&cfg, &q.id)?.shelf_path(&cfg), &q.path)
     })
     .await?;
     serve(p, req).await
@@ -804,7 +818,7 @@ fn start_redownload(app: &App, g: Game, version: Option<String>, file: Option<Pa
     let (cfg, updates) = (app.cfg.clone(), app.updates.clone());
     let title = format!("Downloading {}", g.full_name());
     let id = g.id.clone();
-    app.jobs.spawn(&title, Some(&id), move |ctx| {
+    app.jobs.queue(&title, Some(&id), move |ctx| {
         let mut db = Db::open_default()?;
         let res = library::redownload(&cfg, &mut db, &g, version.as_deref(), file.as_deref(), &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p));
         if let Some(f) = &file {
@@ -864,7 +878,7 @@ async fn redownload_file(State(app): State<App>, Query(q): Query<RedownloadFileQ
 async fn check_update(State(app): State<App>, Json(r): Json<IdQ>) -> Res<Json<updates::Update>> {
     blocking(move || {
         let g = find(&app.cfg, &r.id)?;
-        app.updates.check(&g).context("no download link: add it to the game's info first").map(Json)
+        app.updates.check(&app.cfg, &g).context("no download link: add it to the game's info first").map(Json)
     })
     .await
 }
@@ -882,7 +896,7 @@ fn start_check_all(app: &App, auto: bool) -> Result<u64> {
                 bail!("stopped");
             }
             ctx.status(&g.full_name());
-            if let Some(u) = a.updates.check(g) {
+            if let Some(u) = a.updates.check(&a.cfg, g) {
                 checked += 1;
                 if u.state == updates::State::New {
                     new.push(g.clone());
@@ -892,6 +906,14 @@ fn start_check_all(app: &App, auto: bool) -> Result<u64> {
         let mut msg = format!("{checked} links checked, {} with a new file", new.len());
         if auto {
             for g in new {
+                // a game that updates itself: only its changed files, from its own update server
+                if game_updater::here(&g.shelf_path(&a.cfg)).is_some() {
+                    match start_game_update(&a, g.clone(), true) {
+                        Ok(_) => msg.push_str(&format!("; updating {}", g.full_name())),
+                        Err(e) => msg.push_str(&format!("; {}: {e:#}", g.full_name())),
+                    }
+                    continue;
+                }
                 match start_redownload(&a, g.clone(), None, None) {
                     Ok(_) => msg.push_str(&format!("; downloading {}", g.full_name())),
                     Err(e) => msg.push_str(&format!("; {}: {e:#}", g.full_name())),
@@ -900,6 +922,265 @@ fn start_check_all(app: &App, auto: bool) -> Result<u64> {
         }
         Ok(msg)
     })
+}
+
+// ---------------------------------------------------------------- games that update themselves
+
+/// The version a self-updating game has on the shelf (null: the game doesn't update itself).
+async fn game_update_here(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Option<game_updater::Here>>> {
+    blocking(move || Ok(Json(game_updater::here(&find(&app.cfg, &q.id)?.shelf_path(&app.cfg))))).await
+}
+
+/// What the game's update server has, and what updating would change.
+async fn game_update_check(State(app): State<App>, Json(r): Json<IdQ>) -> Res<Json<game_updater::News>> {
+    blocking(move || {
+        let g = find(&app.cfg, &r.id)?;
+        let n = game_updater::check(&g.shelf_path(&app.cfg), true)?;
+        let state = if n.newer() { updates::State::New } else { updates::State::Current };
+        app.updates.set(&g.id, updates::Update { state, msg: n.text(), checked: jobs::now() });
+        Ok(Json(n))
+    })
+    .await
+}
+
+fn start_game_update(app: &App, g: Game, auto: bool) -> Result<u64> {
+    let a = app.clone();
+    let title = format!("Updating {}", g.full_name());
+    app.jobs.queue(&title, Some(&g.id.clone()), move |ctx| {
+        let msg = game_updater::update(&a.cfg, &g, auto, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
+        if let Some(h) = game_updater::here(&g.shelf_path(&a.cfg)) {
+            a.updates.set(&g.id, updates::Update { state: updates::State::Current, msg: format!("Up to date: {} is on the shelf.", h.version), checked: jobs::now() });
+        }
+        Db::open_default()?.log(&g.id, &msg);
+        Ok(msg)
+    })
+}
+
+#[derive(Deserialize)]
+struct GameUpdateQ {
+    id: String,
+    /// Asked by a PC after the game updated itself there, not by someone: only when there's a
+    /// newer version (one small question first), and not one that was undone.
+    #[serde(default)]
+    auto: bool,
+}
+
+#[derive(Serialize)]
+struct MaybeStarted {
+    job: Option<u64>,
+    msg: String,
+}
+
+async fn game_update(State(app): State<App>, Json(r): Json<GameUpdateQ>) -> Res<Json<MaybeStarted>> {
+    blocking(move || {
+        let g = find(&app.cfg, &r.id)?;
+        let dir = g.shelf_path(&app.cfg);
+        let here = game_updater::here(&dir).with_context(|| format!("{} doesn't update itself", g.full_name()))?;
+        if r.auto {
+            let n = game_updater::check(&dir, false)?;
+            if !n.newer() {
+                return Ok(Json(MaybeStarted { job: None, msg: n.text() }));
+            }
+            if here.held {
+                return Ok(Json(MaybeStarted { job: None, msg: format!("{} was undone on the shelf: press Update to put it on", n.latest) }));
+            }
+        }
+        let job = start_game_update(&app, g, r.auto).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        Ok(Json(MaybeStarted { job: Some(job), msg: String::new() }))
+    })
+    .await
+}
+
+async fn game_update_undo(State(app): State<App>, Json(r): Json<IdQ>) -> Res<Json<Started>> {
+    let cfg = app.cfg.clone();
+    let id = r.id.clone();
+    let g = blocking(move || find(&cfg, &id)).await?;
+    let a = app.clone();
+    started(app.jobs.spawn(&format!("Undoing the update of {}", g.full_name()), Some(&g.id.clone()), move |_ctx| {
+        let msg = game_updater::undo(&a.cfg, &g)?;
+        a.updates.clear(&g.id);
+        Db::open_default()?.log(&g.id, &msg);
+        Ok(msg)
+    }))
+}
+
+// ---------------------------------------------------------------- updates and DLC
+
+/// The updates and DLC the shelf has for an emulator game.
+async fn extras_list(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<extras::Found>> {
+    blocking(move || Ok(Json(extras::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?).unwrap_or_default()))).await
+}
+
+// ---------------------------------------------------------------- mods
+
+/// A game's mods and where they go.
+async fn mods_list(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<mods::State>> {
+    blocking(move || Ok(Json(mods::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+}
+
+/// Only the notes about them: a PC asks before each Play.
+async fn mods_notes(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<mods::Notes>> {
+    blocking(move || Ok(Json(mods::notes(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+}
+
+#[derive(Deserialize)]
+struct ModQ {
+    id: String,
+    name: String,
+    #[serde(default)]
+    source: String,
+}
+
+/// Add a mod a PC looked into and laid out as it goes in the game (`folder_stream`).
+async fn mod_add(State(app): State<App>, Query(q): Query<ModQ>, body: Body) -> Res<Json<String>> {
+    let mut stream = body.into_data_stream();
+    let (cfg, id) = (app.cfg.clone(), q.id.clone());
+    let (g, there) = match blocking(move || Ok((find(&cfg, &id)?, mods::Arriving::new(&cfg)?))).await {
+        Ok(x) => x,
+        Err(e) => {
+            drain(stream).await;
+            return Err(e);
+        }
+    };
+    let (there, sums) = read_files(&mut stream, move |r| {
+        let sums = steam_fan_core::folder_stream::receive(r, there.dir(), &Default::default(), &mut |_| {});
+        (there, sums)
+    })
+    .await?;
+    let sums = match sums {
+        Ok(s) => s,
+        Err(e) => {
+            drain(stream).await;
+            return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")));
+        }
+    };
+    let cfg = app.cfg.clone();
+    blocking(move || {
+        let said = mods::put(&cfg, &g, there.dir(), &sums, &q.name, &q.source)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
+}
+
+// ---------------------------------------------------------------- a game's extras (files it doesn't use)
+
+async fn kept_list(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<kept::State>> {
+    blocking(move || Ok(Json(kept::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+}
+
+#[derive(Deserialize)]
+struct KeptQ {
+    id: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    place: String,
+}
+
+impl KeptQ {
+    fn place(&self) -> Result<kept::Place> {
+        kept::Place::parse(&self.place)?.context("where does it go?")
+    }
+}
+
+async fn kept_files(State(app): State<App>, Query(q): Query<KeptQ>) -> Res<Json<Vec<kept::Part>>> {
+    blocking(move || Ok(Json(kept::parts(&app.cfg, &find(&app.cfg, &q.id)?, &q.key)?))).await
+}
+
+/// One file or folder a PC keeps with a game (`folder_stream`).
+async fn kept_add(State(app): State<App>, Query(q): Query<KeptQ>, body: Body) -> Res<Json<String>> {
+    let mut stream = body.into_data_stream();
+    let cfg = app.cfg.clone();
+    let (g, place, there) = match blocking(move || Ok((find(&cfg, &q.id)?, q.place()?, mods::Arriving::new(&cfg)?))).await {
+        Ok(x) => x,
+        Err(e) => {
+            drain(stream).await;
+            return Err(e);
+        }
+    };
+    let (there, sums) = read_files(&mut stream, move |r| {
+        let sums = steam_fan_core::folder_stream::receive(r, there.dir(), &Default::default(), &mut |_| {});
+        (there, sums)
+    })
+    .await?;
+    if let Err(e) = sums {
+        drain(stream).await;
+        return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")));
+    }
+    blocking(move || {
+        let said = kept::put(&app.cfg, &g, there.dir(), place)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
+}
+
+async fn kept_remove(State(app): State<App>, Json(q): Json<KeptQ>) -> Res<Json<String>> {
+    blocking(move || {
+        let g = find(&app.cfg, &q.id)?;
+        let said = kept::take(&app.cfg, &g, &q.key)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
+}
+
+async fn kept_sort(State(app): State<App>, Json(q): Json<KeptQ>) -> Res<Json<String>> {
+    blocking(move || Ok(Json(kept::sort(&app.cfg, &find(&app.cfg, &q.id)?, &q.key, q.place()?)?))).await
+}
+
+/// Is this recomp finished on the shelf (built from the console game, ready to play)?
+async fn recomp_get(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<recomps::Shelf>> {
+    blocking(move || Ok(Json(recomps::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+}
+
+/// What a PC built for a recomp, sent file by file (`folder_stream`): it goes into the game once
+/// all of it is here.
+async fn recomp_put(State(app): State<App>, Query(q): Query<IdQ>, body: Body) -> Res<Json<()>> {
+    let mut stream = body.into_data_stream();
+    let cfg = app.cfg.clone();
+    let (g, there) = match blocking(move || Ok((find(&cfg, &q.id)?, mods::Arriving::new(&cfg)?))).await {
+        Ok(x) => x,
+        Err(e) => {
+            drain(stream).await;
+            return Err(e);
+        }
+    };
+    let (there, sums) = read_files(&mut stream, move |r| {
+        let sums = steam_fan_core::folder_stream::receive(r, there.dir(), &Default::default(), &mut |_| {});
+        (there, sums)
+    })
+    .await?;
+    let sums = match sums {
+        Ok(s) => s,
+        Err(e) => {
+            drain(stream).await;
+            return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")));
+        }
+    };
+    blocking(move || {
+        recomps::put(&app.cfg, &g, there.dir(), &sums)?;
+        Db::open_default()?.log(&g.id, &format!("the finished game came from a PC ({} files)", sums.len()));
+        Ok(Json(()))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ModRemoveReq {
+    id: String,
+    key: String,
+}
+
+async fn mod_remove(State(app): State<App>, Json(r): Json<ModRemoveReq>) -> Res<Json<String>> {
+    blocking(move || {
+        let g = find(&app.cfg, &r.id)?;
+        let said = mods::take(&app.cfg, &g, &r.key)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
 }
 
 async fn check_updates(State(app): State<App>) -> Res<Json<Started>> {
@@ -936,7 +1217,7 @@ async fn import_upload(State(app): State<App>, Query(q): Query<ImportQ>, body: B
     let f = save_upload(&app.data, &q.filename, body).await?;
     let cfg = app.cfg.clone();
     let file = f.clone();
-    let r = app.jobs.spawn(&format!("Adding {} to the shelf", q.name), None, move |ctx| {
+    let r = app.jobs.queue(&format!("Adding {} to the shelf", [q.name.trim(), q.version.trim()].join(" ").trim()), None, move |ctx| {
         let res = (|| {
             let (dst, sums) = import::place(&cfg, &file, kind, &q.group, &q.name, &q.version, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
             let mut db = Db::open_default()?;
@@ -950,6 +1231,102 @@ async fn import_upload(State(app): State<App>, Query(q): Query<ImportQ>, body: B
         remove_upload(&f);
     }
     started(r)
+}
+
+#[derive(Deserialize)]
+struct FilesQ {
+    kind: String,
+    group: String,
+    name: String,
+    #[serde(default)]
+    version: String,
+}
+
+/// The request body, read as it comes, from a blocking thread.
+struct BodyReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>,
+    cur: axum::body::Bytes,
+}
+
+impl std::io::Read for BodyReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.cur.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(Ok(b)) => self.cur = b,
+                Some(Err(e)) => return Err(e),
+                None => return Ok(0),
+            }
+        }
+        let n = self.cur.len().min(out.len());
+        out[..n].copy_from_slice(&self.cur[..n]);
+        self.cur = self.cur.slice(n..);
+        Ok(n)
+    }
+}
+
+/// Hand a request's body to `work` as it comes in.
+async fn read_files<T: Send + 'static>(stream: &mut axum::body::BodyDataStream, work: impl FnOnce(&mut dyn std::io::Read) -> T + Send + 'static) -> Res<T> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let writing = tokio::task::spawn_blocking(move || work(&mut BodyReader { rx, cur: Default::default() }));
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| std::io::Error::other(format!("the upload was cut off: {e}")));
+        let cut = chunk.is_err();
+        // the writing stopped (a bad file name, the disk full): its reason is the answer
+        if tx.send(chunk).await.is_err() || cut {
+            break;
+        }
+    }
+    drop(tx);
+    writing.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Add a game a PC unpacked itself and sends file by file (`folder_stream`): written straight
+/// onto the shelf as it arrives, with its checksums, then moved into place. Nothing to unpack,
+/// copy or read again here.
+async fn import_files(State(app): State<App>, Query(q): Query<FilesQ>, body: Body) -> Res<Json<Started>> {
+    let mut stream = body.into_data_stream();
+    let kind = match parse_kind(&q.kind) {
+        Ok(k) if !q.group.trim().is_empty() && !q.name.trim().is_empty() => k,
+        Ok(_) => {
+            drain(stream).await;
+            return Err(ApiError(StatusCode::BAD_REQUEST, "group and name are needed".into()));
+        }
+        Err(e) => {
+            drain(stream).await;
+            return Err(e.into());
+        }
+    };
+    let cfg = app.cfg.clone();
+    let (group, name, version) = (q.group.clone(), q.name.clone(), q.version.clone());
+    let arriving = match blocking(move || import::arriving(&cfg, kind, &group, &name, &version)).await {
+        Ok(a) => a,
+        Err(e) => {
+            drain(stream).await;
+            return Err(ApiError(StatusCode::CONFLICT, e.1));
+        }
+    };
+    let (arriving, sums) = read_files(&mut stream, move |r| {
+        let sums = arriving.receive(r, &Default::default(), &mut |_| {});
+        (arriving, sums)
+    })
+    .await?;
+    let sums = match sums {
+        Ok(s) => s,
+        Err(e) => {
+            drain(stream).await;
+            return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")));
+        }
+    };
+    let cfg = app.cfg.clone();
+    let name = q.name.clone();
+    let title = format!("Adding {} to the shelf", [q.name.trim(), q.version.trim()].join(" ").trim());
+    started(app.jobs.spawn(&title, None, move |ctx| {
+        ctx.status("putting it on the shelf");
+        let dst = arriving.settle(&ctx.cancel, &mut |p| ctx.progress(p))?;
+        let mut db = Db::open_default()?;
+        after_place(&cfg, &mut db, &dst, &sums, &ctx, "added to the shelf (unpacked on a PC)")?;
+        Ok(format!("{name} is on the shelf"))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -972,7 +1349,7 @@ async fn add_url(State(app): State<App>, Json(r): Json<AddUrlReq>) -> Res<Json<S
         return Err(ApiError(StatusCode::BAD_REQUEST, "link, group and name are needed".into()));
     }
     let cfg = app.cfg.clone();
-    started(app.jobs.spawn(&format!("Downloading {}", r.name), None, move |ctx| {
+    started(app.jobs.queue(&format!("Downloading {}", r.name), None, move |ctx| {
         let url = r.url.trim().to_string();
         ctx.status("downloading");
         let res = (|| {
@@ -1011,7 +1388,7 @@ async fn verify(State(app): State<App>, Json(r): Json<IdQ>) -> Res<Json<Started>
     let id = r.id.clone();
     let g = blocking(move || find(&cfg, &id)).await?;
     let cfg = app.cfg.clone();
-    started(app.jobs.spawn(&format!("Verifying {}", g.full_name()), Some(&g.id.clone()), move |ctx| {
+    started(app.jobs.queue(&format!("Verifying {}", g.full_name()), Some(&g.id.clone()), move |ctx| {
         let rep = integrity::verify_shelf(&cfg, &g, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
         let msg = rep.summary();
         Db::open_default()?.log(&g.id, &format!("verified on the server: {msg}"));
@@ -1056,6 +1433,8 @@ struct Snapshot {
     own: std::collections::BTreeMap<String, (Info, Vec<(Art, i64)>)>,
     /// Each version's own screenshots, by the version's id (only versions that have some).
     own_shots: std::collections::BTreeMap<String, Vec<String>>,
+    /// The folders games are kept in, empty ones too (`fangames/Sonic/Classic`).
+    folders: Vec<String>,
 }
 
 /// One entry's info, pictures (with dates) and screenshots.
@@ -1072,7 +1451,8 @@ fn entry_parts(g: &Game) -> (Info, Vec<(Art, i64)>, Vec<String>) {
 /// The whole library for a PC: it keeps this, and asks for files and pictures as needed.
 async fn snapshot() -> Res<Json<Snapshot>> {
     blocking(move || {
-        let games = Db::open_default()?.games()?;
+        let db = Db::open_default()?;
+        let (games, folders) = (db.games()?, db.folders()?);
         let mut info: std::collections::BTreeMap<String, Info> = Default::default();
         let (mut art, mut screenshots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
         let (mut own, mut own_shots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
@@ -1099,7 +1479,7 @@ async fn snapshot() -> Res<Json<Snapshot>> {
                 screenshots.insert(id, shots);
             }
         }
-        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own, own_shots }))
+        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own, own_shots, folders }))
     })
     .await
 }
@@ -1164,7 +1544,7 @@ async fn system_file_add(State(app): State<App>, Query(q): Query<SysFileQ>, body
     let f = save_upload(&app.data, &q.name, body).await?;
     let cfg = app.cfg.clone();
     let file = f.clone();
-    let r = app.jobs.spawn(&format!("Adding {}'s {} to the shelf", d.name, n.in_text()), None, move |ctx| {
+    let r = app.jobs.queue(&format!("Adding {}'s {} to the shelf", d.name, n.in_text()), None, move |ctx| {
         let res = steam_fan_core::system_files::add(&cfg, d.id, n.kind, &file, &ctx.cancel);
         remove_upload(&file);
         res
@@ -1197,7 +1577,7 @@ async fn emulator_get(State(app): State<App>, Json(r): Json<EmuReq>) -> Res<Json
     let d = emu_def(&r.id, &r.os).map_err(ApiError::from)?;
     let cfg = app.cfg.clone();
     let os = r.os.clone();
-    started(app.jobs.spawn(&format!("Getting {} for {os}", d.name), None, move |ctx| {
+    started(app.jobs.queue(&format!("Getting {} for {os}", d.name), None, move |ctx| {
         emulators::get(&cfg, d, &os, r.channel.as_deref(), &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))
     }))
 }
@@ -1227,7 +1607,7 @@ async fn emulator_file(State(app): State<App>, Query(q): Query<EmuFileQ>, body: 
     let os = q.os.clone();
     let file = f.clone();
     let version = Some(q.version.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| emulators::BY_HAND.to_string());
-    let r = app.jobs.spawn(&format!("Putting {} for {os} on the shelf", d.name), None, move |ctx| {
+    let r = app.jobs.queue(&format!("Putting {} for {os} on the shelf", d.name), None, move |ctx| {
         let res = emulators::place(&cfg, d, &os, &file, &version, &ctx.cancel, &mut |p| ctx.progress(p));
         remove_upload(&file);
         res.map(|_| format!("{} for {os} is on the shelf", d.name))
@@ -1313,6 +1693,33 @@ async fn relocate(State(app): State<App>, Json(r): Json<RelocateReq>) -> Res<Jso
         Ok(Json(id))
     })
     .await
+}
+
+// ---------------------------------------------------------------- folders
+
+#[derive(Deserialize)]
+struct FolderReq {
+    kind: String,
+    /// `Sonic`, or `Sonic/Classic`
+    path: String,
+    /// The new name (rename only).
+    #[serde(default)]
+    name: String,
+}
+
+async fn folder_make(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<Json<String>> {
+    let cfg = app.cfg.clone();
+    blocking(move || Ok(Json(folders::make(&cfg, &mut Db::open_default()?, parse_kind(&r.kind)?, &r.path)?))).await
+}
+
+async fn folder_rename(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<Json<String>> {
+    let cfg = app.cfg.clone();
+    blocking(move || Ok(Json(folders::rename(&cfg, &mut Db::open_default()?, parse_kind(&r.kind)?, &r.path, &r.name)?))).await
+}
+
+async fn folder_delete(State(app): State<App>, Json(r): Json<FolderReq>) -> Res<Json<String>> {
+    let cfg = app.cfg.clone();
+    blocking(move || Ok(Json(folders::delete(&cfg, &mut Db::open_default()?, parse_kind(&r.kind)?, &r.path)?))).await
 }
 
 // ---------------------------------------------------------------- the shelf's trash
@@ -1409,7 +1816,20 @@ fn router(app: App) -> Router {
         .route("/check-update", post(check_update))
         .route("/check-updates", post(check_updates))
         .route("/updates", get(updates_list))
+        .route("/game-update", get(game_update_here).post(game_update))
+        .route("/game-update/check", post(game_update_check))
+        .route("/game-update/undo", post(game_update_undo))
+        .route("/mods", get(mods_list).post(mod_add))
+        .route("/mods/notes", get(mods_notes))
+        .route("/extras", get(extras_list))
+        .route("/kept", get(kept_list).post(kept_add))
+        .route("/kept/files", get(kept_files))
+        .route("/kept/remove", post(kept_remove))
+        .route("/kept/sort", post(kept_sort))
+        .route("/recomp", get(recomp_get).post(recomp_put))
+        .route("/mods/remove", post(mod_remove))
         .route("/import", post(import_upload))
+        .route("/import-files", post(import_files))
         .route("/add-url", post(add_url))
         .route("/verify", post(verify))
         .route("/jobs", get(jobs_list))
@@ -1426,6 +1846,9 @@ fn router(app: App) -> Router {
         .route("/emulator-get", post(emulator_get))
         .route("/emulator-file", post(emulator_file))
         .route("/emulator-system", get(system_files_list).post(system_file_add))
+        .route("/folders/make", post(folder_make))
+        .route("/folders/rename", post(folder_rename))
+        .route("/folders/delete", post(folder_delete))
         .route("/trash", get(trash_list))
         .route("/trash/remove", post(trash_remove))
         .route("/trash/restore", post(trash_restore))
@@ -1507,6 +1930,8 @@ fn main() -> Result<()> {
 
     // a newer program sent by a PC runs instead of this one (this call doesn't come back then)
     selfupdate::pick(&data);
+    // the shelf is this computer's own disk: games are unpacked on it and moved into place
+    import::unpack_on_shelf();
     eprintln!("Steam-Fan-Server {VERSION} (code {}{})", selfupdate::STAMP, if std::env::var_os("SF_PICKED").is_some() { ", sent by a PC" } else { "" });
     eprintln!("  shelf: {} ({})", cfg.shelf, if cfg.shelf_online() { "found" } else { "EMPTY OR MISSING: check the volume" });
     eprintln!("  data:  {}", data.display());
@@ -1532,6 +1957,11 @@ fn main() -> Result<()> {
         tokio::spawn(scheduler(app.clone(), settings));
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("cannot listen on port {port}"))?;
         eprintln!("  listening on port {port}");
+        // the only server on this data folder now: what a stopped one left half unpacked goes
+        steam_fan_core::import::clean_temp();
+        steam_fan_core::import::clean_incoming(&app.cfg);
+        // and files uploaded for jobs a restart cut off (nothing is being uploaded yet)
+        steam_fan_core::import::clear_away(&app.data.join("uploads"));
         selfupdate::confirm_soon(&app.data);
         axum::serve(listener, router(app))
             .with_graceful_shutdown(async {
@@ -1595,6 +2025,7 @@ mod tests {
         assert_eq!(safe_name(".hidden", "u"), "u");
         assert_eq!(parse_kind("Fan").unwrap(), Kind::Fan);
         assert_eq!(parse_kind("non-steam").unwrap(), Kind::NonSteam);
+        assert_eq!(parse_kind("recomp").unwrap(), Kind::Recomp);
         assert!(parse_kind("steam").is_err());
         assert_eq!(parse_art("Cover").unwrap(), Art::Cover);
     }

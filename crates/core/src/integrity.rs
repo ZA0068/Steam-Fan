@@ -25,14 +25,18 @@ pub const FILE: &str = "checksums.sha256";
 /// path inside the game -> (size, sha256 hex)
 pub type Manifest = BTreeMap<String, (u64, String)>;
 
-fn ours(rel: &str) -> bool {
+pub(crate) fn ours(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.starts_with(".steam-fan") || name == ".nas-complete" || name == ".nas-prefix" || rel.contains("@eaDir") || name.ends_with(".steam-fan-part")
+    rel.split('/').any(|p| p.starts_with(".steam-fan")) || name == ".nas-complete" || name == ".nas-prefix" || rel.contains("@eaDir") || name.ends_with(".steam-fan-part")
 }
 
 /// Files a game commonly rewrites itself: settings and saves. A difference there is not damage.
 pub fn rewritten_by_game(rel: &str) -> bool {
     let low = rel.to_lowercase();
+    // a game that updates itself: its record of the installed version must match the files
+    if low == crate::game_updater::INSTALLED {
+        return false;
+    }
     let ext = low.rsplit('.').next().unwrap_or("");
     matches!(ext, "ini" | "cfg" | "conf" | "sav" | "save" | "json" | "txt" | "log" | "xml" | "dat" | "sol" | "bak")
         || low.split('/').any(|p| p.contains("save") || p == "config" || p == "settings")
@@ -196,10 +200,22 @@ pub fn check(m: &Manifest, root: &Path, tolerate_game_writes: bool, cancel: &Can
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ShelfRepair {
     pub from_link: Vec<String>,
+    /// Put back from the update server of a game that updates itself.
+    pub from_updater: Vec<String>,
     /// Still bad: the download didn't have them as they were.
     pub unfixed: Vec<String>,
     /// Why some couldn't be patched.
     pub note: String,
+}
+
+impl ShelfRepair {
+    fn whence(&self) -> &'static str {
+        match (self.from_link.is_empty(), self.from_updater.is_empty()) {
+            (true, false) => "the game's update server",
+            (false, false) => "the game's update server and its link",
+            _ => "its link",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -243,11 +259,11 @@ impl Report {
             parts.push(if s.ok() {
                 format!("shelf copy OK ({} files)", s.checked)
             } else if r.unfixed.is_empty() {
-                format!("shelf copy patched: {} damaged or missing files downloaded again from its link", r.from_link.len())
+                format!("shelf copy patched: {} damaged or missing files downloaded again from {}", r.from_link.len() + r.from_updater.len(), r.whence())
             } else {
                 let mut t = format!("shelf copy DAMAGED: {} files", r.unfixed.len());
-                if !r.from_link.is_empty() {
-                    t.push_str(&format!(" ({} others were patched from its link)", r.from_link.len()));
+                if !r.from_link.is_empty() || !r.from_updater.is_empty() {
+                    t.push_str(&format!(" ({} others were patched from {})", r.from_link.len() + r.from_updater.len(), r.whence()));
                 }
                 if !r.note.is_empty() {
                     t.push_str(&format!(": {}", r.note));
@@ -330,6 +346,9 @@ pub fn verify_pc(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut
         rep.shelf = Some(Check { checked: m.len(), ..Default::default() });
     }
     let local = g.local_path(cfg);
+    if let (Some(pc), Some(shelf)) = (crate::game_updater::here(&local), crate::game_updater::here(&g.shelf_path(cfg))) {
+        newer_here(g, &pc, &shelf)?;
+    }
     status("checking the copy on this PC");
     let c = check(&m, &local, true, cancel, cb)?;
     if !c.ok() {
@@ -341,6 +360,20 @@ pub fn verify_pc(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut
     }
     rep.pc = Some(c);
     Ok(rep)
+}
+
+/// A game that updated itself on this PC: Verify would put the shelf's older files back.
+pub fn newer_here(g: &Game, pc: &crate::game_updater::Here, shelf: &crate::game_updater::Here) -> Result<()> {
+    if pc.seq > shelf.seq {
+        bail!(
+            "{} updated itself on this PC to {}; the shelf has {}. Verify would put the older files back: \
+             press Update on the game's page first, then Verify",
+            g.name,
+            pc.version,
+            shelf.version
+        );
+    }
+    Ok(())
 }
 
 /// Check the shelf copy, and patch damaged or missing files from the game's download link
@@ -358,15 +391,28 @@ pub fn verify_shelf(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn Fn
     if !s.ok() {
         let mut left: Vec<String> = s.missing.iter().chain(&s.damaged).cloned().collect();
         let mut r = ShelfRepair::default();
+        if crate::game_updater::here(&shelf).is_some() {
+            status("downloading damaged files again from the game's update server");
+            match crate::game_updater::repair(&shelf, &mut left, &m, cancel, cb) {
+                Ok(f) => r.from_updater = f,
+                Err(e) => r.note = format!("the game's update server: {e:#}"),
+            }
+        }
         let url = crate::artwork::info(g).download.trim().to_string();
-        if url.is_empty() {
+        if left.is_empty() {
+        } else if url.is_empty() {
             r.note = "no download link to patch it from: Re-download it from a file, or add the link under About > Edit".into();
         } else {
             status("downloading to patch the shelf");
+            // the unpacked folder stays until the shelf is patched (`unpacked` is dropped at the end)
+            let mut unpacked = None;
             let got = crate::source::fetch(&url, cancel, cb).and_then(|f| {
                 if crate::import::is_archive(&f) {
                     status("unpacking");
-                    crate::import::unpack(&f)
+                    let u = crate::import::unpack_with(&f, cancel, &mut *cb)?;
+                    let root = u.root.clone();
+                    unpacked = Some(u);
+                    Ok(root)
                 } else {
                     Ok(f.parent().unwrap().to_path_buf())
                 }
@@ -382,7 +428,7 @@ pub fn verify_shelf(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn Fn
                 Err(e) => r.note = format!("the download failed: {e:#}"),
             }
             crate::source::downloads_dir_clean();
-            crate::import::clean_temp();
+            drop(unpacked);
         }
         r.unfixed = left;
         rep.shelf_repair = Some(r);

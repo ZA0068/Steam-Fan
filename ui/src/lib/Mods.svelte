@@ -1,0 +1,230 @@
+<script>
+  // A game's mods, on its page: what it has, adding one (a file, an archive, a folder or a
+  // link) and removing one. They're kept with the game on the shelf, in the folder the game or a
+  // mod manager loads them from.
+  import { api, human, pickFile } from "./api.js";
+  import Icon from "./Icon.svelte";
+
+  // a game kept in versions: each has its own mods. `label`: the version shown; `versions`: the others
+  let { id, label = "", versions = [], jobs = [], held = false, waitFor = "", ondroptarget } = $props();
+
+  let got = $state(null); // { id, st }
+  const st = $derived(got?.id === id ? got.st : null);
+  let adding = $state(null); // the form: { link, paths, name, kind, also: { [version id]: true } }
+  let sure = $state(null); // the mod asked about before it's removed
+  let all = $state(false);
+  let error = $state("");
+  let mine = $state([]); // the jobs started here
+  let lately = $state(0); // how many of them the last Add started
+
+  // looked up again when work on its mods (or on the game itself) ends
+  const working = $derived(jobs.filter((j) => !j.done && j.game === id && ["mod", "redownload", "trash", "update"].includes(j.what)));
+  const count = $derived(working.length);
+  $effect(() => {
+    const want = id;
+    count;
+    api.modsList(want).then((s) => {
+      if (want === id) got = { id: want, st: s };
+    }).catch(() => {});
+  });
+  let last = null;
+  $effect(() => {
+    if (last === id) return;
+    last = id;
+    adding = null;
+    sure = null;
+    all = false;
+    error = "";
+    mine = [];
+  });
+  // how the last ones ended: what went wrong, or where it went
+  const started = $derived(mine.map((n) => jobs.find((j) => j.id === n)).filter(Boolean));
+  const ended = $derived(started.filter((j) => j.done).slice(-Math.max(3, lately)));
+  const elsewhere = $derived(started.filter((j) => !j.done && j.game !== id));
+
+  const FEW = 8;
+  // broken ones first: they need something done
+  const rows = $derived([...(st?.mods ?? [])].sort((a, b) => (b.empty - a.empty) || (b.unusable - a.unusable)));
+  const empty = $derived(rows.filter((m) => m.empty).length);
+  const shown = $derived(all ? rows : rows.slice(0, FEW));
+  const fixed = $derived(!st || !!st.why); // can't be changed now
+  const world = $derived(st?.place.world); // a Sonic World: how this version loads them
+
+  $effect(() => {
+    if (!adding) return;
+    ondroptarget((paths) => {
+      if (paths?.length && adding) take(paths);
+    });
+    return () => ondroptarget(null);
+  });
+  function take(paths) {
+    if (!paths?.length) return;
+    adding.paths = Array.isArray(paths) ? [...paths] : [paths];
+    adding.link = "";
+  }
+  const base = (p) => p.split(/[\\/]/).pop();
+  const ready = $derived(adding && (adding.link.trim() || adding.paths.length));
+
+  async function add() {
+    const a = $state.snapshot(adding);
+    error = "";
+    const from = a.link.trim() ? [a.link.trim()] : a.paths;
+    try {
+      // several at once: each its own job, in line. Another version sorts its mods its own way
+      const to = [id, ...versions.filter((v) => a.also[v.id]).map((v) => v.id)];
+      lately = from.length * to.length;
+      for (const v of to) for (const s of from) mine.push(await api.modAdd(v, s, from.length === 1 ? a.name.trim() : "", v === id ? a.kind : ""));
+      adding = null;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  async function drop(m) {
+    sure = null;
+    error = "";
+    try {
+      mine.push(await api.modRemove(id, m.key, m.name));
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  const day = (s) => new Date(s * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  function from(m) {
+    if (!m.source) return "";
+    try {
+      return new URL(m.source).hostname.replace(/^www\./, "");
+    } catch {
+      return m.source === m.name ? "" : m.source;
+    }
+  }
+  const isLink = (s) => /^https?:\/\//.test(s ?? "");
+</script>
+
+{#if st}
+  <div class="box">
+    <h4>Mods{label ? ` of ${label}` : ""}{rows.length ? ` · ${rows.length}` : ""}</h4>
+    <p class="muted small">
+      {#if st.why && !st.place.folder}
+        Its mods can't be shown now: {st.why}
+      {:else if world?.finds}
+        Kept with the game on the shelf, in <span class="mono">{st.place.folder}</span>, where this version finds them by itself. If one doesn't show up, turn on mods in the game's options and start it again.
+      {:else if world}
+        Kept with the game on the shelf, in <span class="mono">{st.place.folder}</span>. This version only loads what its own lists name, so Steam-Fan adds {world.slots ? "each character and stage" : "each stage"} to them, and takes it out again with the mod.
+        {#if world.slots === 0}This demo can't load characters.{:else if world.slots <= 6}It takes {world.slots} characters, and its examples (ori1 to ori6) fill those: a new one takes an example's place.{:else}It takes up to {world.slots} characters.{/if}
+        If one doesn't show up, turn on mods in the game's options and start it again.
+      {:else if st.place.made}
+        This game has no mods folder of its own, so Steam-Fan keeps them in <span class="mono">{st.place.folder}</span>, beside the game. The game's own files stay as they are: a mod manager can load mods from there, or you can.
+      {:else}
+        Kept with the game on the shelf, in <span class="mono">{st.place.folder}</span>, where the game looks for them. Every PC gets them when it plays.
+      {/if}
+    </p>
+    {#if st.why && st.place.folder}<p class="note warn small">Can't be changed now: {st.why}</p>{/if}
+    {#if empty}<p class="note warn small">{empty === 1 ? "One is" : `${empty} are`} empty (0 bytes): the download never finished, so the game can't load {empty === 1 ? "it" : "them"}. Download {empty === 1 ? "it" : "them"} again and add {empty === 1 ? "it" : "them"} here; the empty file is replaced.</p>{/if}
+
+    {#if rows.length}
+      <ul>
+        {#each shown as m (m.key)}
+          <li>
+            <div class="what">
+              <b>{m.name}</b>
+              {#if m.kind}<span class="tagk">{m.kind}</span>{/if}
+              {#if m.empty}<span class="tagk badk">empty</span>{:else if m.unusable}<span class="tagk badk" title="It can load {st.place.loads.filter((l) => l !== 'cfg').map((l) => '.' + l).join(', ')} files. If this is an archive, add it here: it's unpacked.">can't be loaded</span>{/if}
+              <div class="faint">
+                {[m.size ? human(m.size) : "", m.files > 1 ? `${m.files} files` : "", m.added ? `added ${day(m.added)}` : ""].filter(Boolean).join(" · ")}{#if from(m)}{" · "}{#if isLink(m.source)}<button class="lnk" onclick={() => api.open(m.source)} title={m.source}>{from(m)}</button>{:else}{from(m)}{/if}{/if}
+              </div>
+            </div>
+            {#if !fixed}
+              {#if sure === m.key}
+                <span class="ask small">Remove it from every PC?</span>
+                <button class="btn small danger sure" onclick={() => drop(m)}>Remove</button>
+                <button class="btn small ghost" onclick={() => (sure = null)}>Cancel</button>
+              {:else}
+                <button class="btn small ghost" disabled={held} title={held ? waitFor : "Take it out of the game (it waits in the shelf's trash for 30 days)"} onclick={() => (sure = m.key)}>Remove</button>
+              {/if}
+            {/if}
+          </li>
+        {/each}
+      </ul>
+      {#if rows.length > FEW}
+        <button class="btn small ghost" onclick={() => (all = !all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</button>
+      {/if}
+    {/if}
+
+    {#if adding}
+      <div class="form">
+        <label class="field"><span>Link</span><input class="input mono" bind:value={adding.link} oninput={() => (adding.paths = [])} placeholder="https://gamebanana.com/mods/… (or a direct link, GitHub, MEGA)" /></label>
+        <div class="row">
+          <span class="small muted or">or</span>
+          <button class="btn small" onclick={async () => take(await pickFile({ multiple: true }))}>Choose files…</button>
+          <button class="btn small" onclick={async () => take(await pickFile({ folder: true }))}>Choose a folder…</button>
+          <span class="faint small or">or drop them here: zip, 7z, rar{st.place.loads.length ? `, ${st.place.loads.filter((l) => l !== "cfg").map((l) => "." + l).join(", ")}` : ", or the mod's own files"}</span>
+        </div>
+        {#if adding.paths.length}<p class="small mono picked">{adding.paths.map(base).join(", ")}</p>{/if}
+        {#if st.place.kinds.length}
+          <label class="field"><span>Goes in</span>
+            <select class="input" bind:value={adding.kind}>
+              <option value="">Work it out from the mod</option>
+              {#each st.place.kinds as k}<option value={k}>{st.place.folder}/{k}</option>{/each}
+              <option value=".">{st.place.folder}</option>
+            </select>
+          </label>
+        {/if}
+        {#if adding.paths.length < 2}
+          <label class="field"><span>Name (optional)</span><input class="input" bind:value={adding.name} placeholder="the file's name" /></label>
+        {/if}
+        {#if versions.length}
+          <fieldset>
+            <legend>Also add {adding.paths.length > 1 ? "them" : "it"} to</legend>
+            <div class="also">
+              {#each versions as v (v.id)}<label class="small"><input type="checkbox" bind:checked={adding.also[v.id]} /> {v.label}</label>{/each}
+            </div>
+            {#if world}<p class="faint small">Characters made for Release 7 to 10 work in DX too. DX's own, and its costumes and themes, only work in DX.</p>{/if}
+          </fieldset>
+        {/if}
+        <div class="row">
+          <button class="btn small primary" disabled={!ready || held} title={held ? waitFor : ""} onclick={add}>Add{adding.paths.length > 1 ? ` ${adding.paths.length} mods` : ""}</button>
+          <button class="btn small ghost" onclick={() => (adding = null)}>Cancel</button>
+        </div>
+      </div>
+    {:else}
+      <div class="row">
+        {#if !fixed}<button class="btn small" onclick={() => (adding = { link: "", paths: [], name: "", kind: "", also: {} })}><Icon name="add" /> Add mod…</button>{/if}
+        {#if st.here}<button class="btn small ghost" onclick={() => api.open(st.here)} title={st.here}>Open the folder on this PC</button>{/if}
+      </div>
+    {/if}
+    {#each working.filter((j) => j.what === "mod") as j (j.id)}<p class="small note">{j.title}: {j.status || "starting"}…</p>{/each}
+    {#each elsewhere as j (j.id)}<p class="small note">{j.title}: {j.status || "waiting"}…</p>{/each}
+    {#each ended as j (j.id)}<p class="small note" class:bad={j.error}>{j.error && j.game !== id ? `${j.title}: ` : ""}{j.error ?? j.result}</p>{/each}
+    {#if error}<p class="small note bad">{error}</p>{/if}
+  </div>
+{/if}
+
+<style>
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
+  h4 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  p { margin: 0 0 10px; }
+  .small { font-size: 12.5px; }
+  .note { margin: 10px 0 0; overflow-wrap: anywhere; user-select: text; }
+  .warn { margin: 0 0 10px; padding: 8px 12px; border-radius: var(--r); background: rgba(var(--warn-rgb), .1); border: 1px solid rgba(var(--warn-rgb), .4); }
+  .bad { color: var(--bad); }
+  ul { list-style: none; margin: 0 0 8px; padding: 0; max-height: 420px; overflow-y: auto; }
+  li { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  li:first-child { border-top: 0; }
+  .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .what .faint { font-size: 12px; margin-top: 1px; }
+  .tagk { font-size: 11px; padding: 1px 7px; margin-left: 4px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
+  .badk { background: rgba(var(--warn-rgb), .16); color: var(--warn); }
+  .lnk { border: 0; background: none; padding: 0; color: var(--accent-text); cursor: pointer; font-size: inherit; }
+  .lnk:hover { text-decoration: underline; }
+  .sure { border-color: var(--bad); color: var(--bad); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .form { display: grid; gap: 10px; margin-top: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r); }
+  .field { display: grid; gap: 4px; font-size: 12.5px; }
+  .field > span { color: var(--muted); }
+  .picked { margin: 0; overflow-wrap: anywhere; }
+  fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+  legend { padding: 0; margin-bottom: 6px; font-size: 12.5px; color: var(--muted); }
+  .also { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+  .also label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  fieldset p { margin: 8px 0 0; }
+</style>

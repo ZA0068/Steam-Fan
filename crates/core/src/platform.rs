@@ -132,14 +132,15 @@ pub fn steam_env(c: &mut Command) -> &mut Command {
     c
 }
 
-/// Start Steam, detached from Steam-Fan.
-pub fn start_steam(cfg: &Config) {
+/// Start Steam, detached from Steam-Fan; with a `steam://` address it does what that says once
+/// it's up (start a game).
+pub fn start_steam(cfg: &Config, url: Option<&str>) {
     if WINDOWS {
-        let _ = Command::new(steam_exe(cfg)).spawn();
+        let _ = Command::new(steam_exe(cfg)).args(url).spawn();
     } else if MACOS {
-        let _ = Command::new("open").args(["-a", "Steam"]).spawn();
-    } else if steam_env(Command::new("setsid").args(["-f", "steam"])).spawn().is_err() {
-        let _ = steam_env(&mut Command::new("steam")).spawn();
+        let _ = Command::new("open").args(["-a", "Steam"]).args(url).spawn();
+    } else if steam_env(Command::new("setsid").args(["-f", "steam"]).args(url)).spawn().is_err() {
+        let _ = steam_env(Command::new("steam").args(url)).spawn();
     }
 }
 
@@ -325,6 +326,27 @@ pub fn game_command(cfg: &Config, exe: &Path, platform: Platform) -> Result<Vec<
         Platform::Linux => bail!("this is a Linux game; it doesn't run on this computer"),
         _ => Ok(vec![exe_s]),
     }
+}
+
+/// A program or a script may be run: the server's lists don't say which files were. (Its own
+/// tools too: a recomp brings a compiler and Python along.)
+pub fn runnable(p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let mut b = [0u8; 4];
+        let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
+        if b[..n].starts_with(b"\x7fELF") || b[..n].starts_with(b"#!") {
+            if let Ok(m) = std::fs::metadata(p) {
+                if m.permissions().mode() & 0o111 == 0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m.permissions().mode() | 0o755));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
 }
 
 #[cfg(test)]

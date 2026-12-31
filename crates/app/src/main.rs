@@ -26,6 +26,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// The window a game needs before it starts (`launch` opens it).
+    #[command(hide = true)]
+    Before { what: launch_window::Before, id: String },
     /// Read the shelf and update Steam's library (Steam must be closed).
     Sync {
         #[arg(long)]
@@ -45,7 +48,7 @@ enum Cmd {
     /// Add a game to the shelf from a download (zip, 7z, rar), a folder or a ROM file.
     Add {
         source: String,
-        /// fan, nonsteam or rom
+        /// fan, nonsteam, recomp or rom
         #[arg(long, default_value = "")]
         kind: String,
         /// Group (Sonic The Hedgehog, Kirby, ...) or, for emulator games, the system (wii, WIIU, ...)
@@ -66,6 +69,76 @@ enum Cmd {
     },
     /// Check a game's files against its checksums (records them the first time) and repair the PC copy.
     Verify { game: String },
+    /// Make two games versions of one: GUEST joins HOST's game (its folders really move).
+    Join {
+        host: String,
+        guest: String,
+        /// The game's name (default: HOST's).
+        #[arg(long)]
+        name: Option<String>,
+        /// The version name HOST gets, when it's a single game (default: V1).
+        #[arg(long)]
+        first: Option<String>,
+        /// The version name GUEST gets, when it's a single game (default: what its name has more than HOST's).
+        #[arg(long = "as")]
+        label: Option<String>,
+    },
+    /// A game in versions whose versions are really different games: list each one on its own
+    /// (a folder of games). With --versions, the other way round.
+    Separate {
+        game: String,
+        #[arg(long)]
+        versions: bool,
+    },
+    /// Rename a game where it is: its title (shown in Steam-Fan and Steam), its folder, its versions.
+    Rename {
+        game: String,
+        /// The name shown in Steam-Fan and Steam (default: its own title if it has one, else the folder's name)
+        #[arg(long)]
+        title: Option<String>,
+        /// Its folder's new name on the shelf (default: as it is)
+        #[arg(long)]
+        folder: Option<String>,
+        /// A version's new name, OLD=NEW (again for more versions)
+        #[arg(long = "version", value_name = "OLD=NEW")]
+        versions: Vec<String>,
+    },
+    /// A game that updates itself (it has its own updater): put its newest version on the shelf,
+    /// only the changed files, from its own update server.
+    Update {
+        game: String,
+        /// Only say what's new and what would change
+        #[arg(long)]
+        check: bool,
+        /// Put back the version from before the last update
+        #[arg(long, conflicts_with = "check")]
+        undo: bool,
+    },
+    /// A recomp (a console game made into a PC program): whether it's finished on this PC and on the
+    /// shelf. The finished game on the shelf plays right after it's downloaded.
+    Recomp {
+        game: String,
+        /// Put what this PC built on the shelf, with the game
+        #[arg(long)]
+        send: bool,
+    },
+    /// A game's mods: list them, add one, or remove one. They're kept with the game on the shelf,
+    /// in the folder the game or a mod manager loads them from.
+    Mods {
+        game: String,
+        /// Add this: a file, a zip/7z/rar, a folder, or a link (GameBanana, GitHub, ...)
+        #[arg(long, value_name = "FILE OR LINK")]
+        add: Option<String>,
+        /// Its name (default: the file's)
+        #[arg(long, requires = "add")]
+        name: Option<String>,
+        /// Which of the game's folders for mods it goes in (character, level, ...)
+        #[arg(long, value_name = "FOLDER", requires = "add")]
+        to: Option<String>,
+        /// Remove this one, into the shelf's trash (30 days)
+        #[arg(long, value_name = "MOD", conflicts_with = "add")]
+        remove: Option<String>,
+    },
     /// Download a game again from its link (About > Download): replace the shelf copy, or add it as a version.
     Redownload {
         game: String,
@@ -87,6 +160,28 @@ enum Cmd {
     Install { game: String },
     /// Back up a game's saves to the shelf, then delete it from this PC.
     Remove { game: String },
+    /// A game's extras: files kept with it on the shelf that it doesn't use (later updates, DLC,
+    /// patches, the original game). For an emulator game also the updates and DLC its emulator uses.
+    Extras {
+        game: String,
+        /// bring the updates and DLC this PC doesn't have yet from the shelf (the next Play would too)
+        #[arg(long)]
+        get: bool,
+        /// Keep this file or folder with the game
+        #[arg(long, value_name = "FILE OR FOLDER", conflicts_with_all = ["get", "download", "remove"])]
+        add: Option<String>,
+        /// What it is: game files, updates, dlc, patches or other (default: worked out)
+        #[arg(long = "as", value_name = "WHAT", requires = "add")]
+        place: Option<String>,
+        /// Copy this one to the PC (into Downloads, or --to)
+        #[arg(long, value_name = "NAME", conflicts_with = "remove")]
+        download: Option<String>,
+        #[arg(long, value_name = "FOLDER", requires = "download")]
+        to: Option<String>,
+        /// Remove this one, into the shelf's trash (30 days)
+        #[arg(long, value_name = "NAME")]
+        remove: Option<String>,
+    },
     /// Steam games archived on the shelf.
     Archive {
         #[command(subcommand)]
@@ -153,12 +248,18 @@ fn main() {
     let code = match args.cmd {
         None => cli::open_window(),
         Some(Cmd::Launch { id, command }) => launch_window::launch(&id, &command),
+        Some(Cmd::Before { what, id }) => launch_window::before(what, &id),
         Some(Cmd::Sync { dry_run, only, rescan }) => cli::sync(dry_run, &only, rescan),
         Some(Cmd::Steam { args }) => cli::steam(&args),
         Some(Cmd::List { installed }) => cli::list(installed),
         Some(Cmd::Add { source, kind, group, name, version }) => cli::add(&source, &kind, &group, name.as_deref(), &version),
         Some(Cmd::Art { again }) => cli::art(again),
         Some(Cmd::Verify { game }) => cli::verify(&game),
+        Some(Cmd::Join { host, guest, name, first, label }) => cli::join(&host, &guest, name.as_deref(), first.as_deref(), label.as_deref()),
+        Some(Cmd::Separate { game, versions }) => cli::separate(&game, !versions),
+        Some(Cmd::Rename { game, title, folder, versions }) => cli::rename(&game, title.as_deref(), folder.as_deref(), &versions),
+        Some(Cmd::Update { game, check, undo }) => cli::game_update(&game, check, undo),
+        Some(Cmd::Mods { game, add, name, to, remove }) => cli::mods(&game, add.as_deref(), name.as_deref(), to.as_deref(), remove.as_deref()),
         Some(Cmd::Redownload { game, version, file }) => cli::redownload(&game, version.as_deref(), file.as_deref()),
         Some(Cmd::Link { url }) => match steam_fan_core::source::describe(&url) {
             Ok(t) => {
@@ -172,6 +273,13 @@ fn main() {
         },
         Some(Cmd::Install { game }) => cli::install(&game),
         Some(Cmd::Remove { game }) => cli::remove(&game),
+        Some(Cmd::Extras { game, get, add, place, download, to, remove }) => match (add, download, remove) {
+            (Some(f), _, _) => cli::extra_add(&game, &f, place.as_deref()),
+            (_, Some(n), _) => cli::extra_get(&game, &n, to.as_deref()),
+            (_, _, Some(n)) => cli::extra_remove(&game, &n),
+            _ => cli::extras(&game, get),
+        },
+        Some(Cmd::Recomp { game, send }) => cli::recomp(&game, send),
         Some(Cmd::Archive { cmd }) => match cmd {
             ArchiveCmd::List => cli::archive_list(),
             ArchiveCmd::Restore { appid } => cli::archive_restore(appid),

@@ -6,15 +6,19 @@
 //! finished.
 
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
     pub done_bytes: u64,
+    /// Of `done_bytes`: what was there already, so nothing moved for it.
+    pub skipped: u64,
     pub total_bytes: u64,
     pub done_files: u64,
     pub total_files: u64,
@@ -28,6 +32,76 @@ impl Progress {
         } else {
             self.done_bytes as f32 / self.total_bytes as f32
         }
+    }
+}
+
+/// How fast something goes, from what moved in the last few seconds: it follows the network, and
+/// doesn't jump with every file.
+#[derive(Debug, Clone, Default)]
+pub struct Speed(VecDeque<(Instant, u64)>);
+
+const LOOK_BACK: Duration = Duration::from_secs(8);
+
+impl Speed {
+    /// Bytes a second. None: too early to say, or there are no bytes to count.
+    pub fn follow(&mut self, p: &Progress) -> Option<u64> {
+        self.at(p, Instant::now())
+    }
+
+    fn at(&mut self, p: &Progress, now: Instant) -> Option<u64> {
+        let moved = p.done_bytes.saturating_sub(p.skipped);
+        // less than before: the next step began, or a damaged file comes again
+        while self.0.back().is_some_and(|s| s.1 > moved) {
+            self.0.pop_back();
+        }
+        if self.0.back().is_none_or(|s| now.duration_since(s.0) >= Duration::from_millis(250)) {
+            self.0.push_back((now, moved));
+        }
+        while self.0.get(1).is_some_and(|s| now.duration_since(s.0) >= LOOK_BACK) {
+            self.0.pop_front();
+        }
+        let (since, was) = *self.0.front()?;
+        let took = now.duration_since(since);
+        (p.done_bytes < p.total_bytes && took >= Duration::from_secs(1)).then(|| ((moved - was) as f64 / took.as_secs_f64()) as u64)
+    }
+}
+
+/// Seconds until it's done, at this speed.
+pub fn time_left(p: &Progress, speed: Option<u64>) -> Option<u64> {
+    let left = p.total_bytes.saturating_sub(p.done_bytes);
+    speed.filter(|s| *s > 0 && left > 0).map(|s| left.div_ceil(s))
+}
+
+/// `4.8 MB/s · 3.8 GB left · about 14 min`, as far as it's known.
+pub fn pace(p: &Progress, speed: Option<u64>) -> String {
+    let left = p.total_bytes.saturating_sub(p.done_bytes);
+    let mut parts = vec![];
+    if let Some(s) = speed.filter(|s| *s > 0) {
+        parts.push(per_second(s));
+    }
+    if left > 0 {
+        parts.push(format!("{} left", human(left)));
+    }
+    if let Some(t) = time_left(p, speed) {
+        parts.push(time_text(t));
+    }
+    parts.join(" · ")
+}
+
+/// `4.8 MB/s`: finer than `human`, small differences matter here.
+pub fn per_second(speed: u64) -> String {
+    match speed {
+        1_000_000..100_000_000 => format!("{:.1} MB/s", speed as f64 / 1e6),
+        _ => format!("{}/s", human(speed)),
+    }
+}
+
+pub fn time_text(secs: u64) -> String {
+    match secs.div_ceil(60) {
+        0 | 1 => "under a minute".into(),
+        m if m < 60 => format!("about {m} min"),
+        m if m % 60 == 0 => format!("about {} h", m / 60),
+        m => format!("about {} h {} min", m / 60, m % 60),
     }
 }
 
@@ -91,6 +165,16 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.len() == b.len() && secs(a) == secs(b)
 }
 
+/// A file's date, in seconds.
+pub fn date(p: &Path) -> Option<i64> {
+    fs::metadata(p).ok().map(|m| secs(&m) as i64)
+}
+
+/// Both there, with the same size and date.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if a.is_file() && b.is_file() && same(&a, &b))
+}
+
 fn copy_file(src: &Path, dst: &Path, p: &mut Progress, cb: &mut dyn FnMut(&Progress), cancel: &Cancel) -> Result<()> {
     let tmp = dst.with_file_name(format!(".{}.steam-fan-part", dst.file_name().unwrap().to_string_lossy()));
     let mut r = fs::File::open(src).with_context(|| format!("cannot open {}", src.display()))?;
@@ -121,8 +205,25 @@ fn copy_file(src: &Path, dst: &Path, p: &mut Progress, cb: &mut dyn FnMut(&Progr
     w.sync_all()?;
     drop(w);
     fs::set_permissions(&tmp, meta.permissions())?;
+    crate::platform::runnable(&tmp);
     fs::rename(&tmp, dst)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn link(target: &Path, at: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, at)
+}
+#[cfg(not(unix))]
+fn link(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("no links here"))
+}
+
+/// The file a link in a folder points to, when that's in the folder too: such a link travels as a
+/// copy of its file. (Python comes with some: `python3` → `python3.12`.)
+pub fn linked_file(root: &Path, at: &Path) -> Option<fs::Metadata> {
+    let to = at.canonicalize().ok()?;
+    to.starts_with(root.canonicalize().ok()?).then(|| fs::metadata(to).ok())?.filter(|m| m.is_file())
 }
 
 /// Copy `src` (a folder, or a single file) into the folder `dst`.
@@ -144,13 +245,18 @@ pub fn copy_tree(src: &Path, dst: &Path, exclude: Filter, cancel: &Cancel, cb: &
         if let Some(target) = it.link {
             if fs::read_link(&d).ok().as_ref() != Some(&target) {
                 let _ = fs::remove_file(&d);
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &d)?;
+                // (a network share or Windows may not take links: the file it points to then)
+                if link(&target, &d).is_err() && s.is_file() {
+                    copy_file(&s, &d, &mut p, cb, cancel)?;
+                }
             }
         } else {
             let sm = fs::metadata(&s)?;
             match fs::metadata(&d) {
-                Ok(dm) if same(&sm, &dm) => p.done_bytes += it.len,
+                Ok(dm) if same(&sm, &dm) => {
+                    p.done_bytes += it.len;
+                    p.skipped += it.len;
+                }
                 _ => copy_file(&s, &d, &mut p, cb, cancel)?,
             }
         }
@@ -245,6 +351,76 @@ pub fn free_space(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_fast_and_how_long() {
+        const MB: u64 = 1_000_000;
+        let start = Instant::now();
+        let at = |s: f64| start + Duration::from_secs_f64(s);
+        let p = |done: u64, skipped: u64| Progress { done_bytes: done, skipped, total_bytes: 1000 * MB, ..Default::default() };
+        let mut v = Speed::default();
+        assert_eq!(v.at(&p(0, 0), at(0.0)), None);
+        assert_eq!(v.at(&p(2 * MB, 0), at(0.5)), None, "too early to say");
+        for i in 1..=20 {
+            v.at(&p(5 * MB * i, 0), at(i as f64));
+        }
+        assert_eq!(v.at(&p(100 * MB, 0), at(20.0)), Some(5 * MB));
+        // 400 MB that were there already don't make it look fast
+        assert_eq!(v.at(&p(505 * MB, 400 * MB), at(21.0)), Some(5 * MB));
+        // slower: seen within seconds
+        for i in 1..=10 {
+            v.at(&p((505 + i) * MB, 400 * MB), at(21.0 + i as f64));
+        }
+        assert_eq!(v.at(&p(515 * MB, 400 * MB), at(31.0)), Some(MB));
+        // nothing comes any more
+        for i in 1..=10 {
+            v.at(&p(515 * MB, 400 * MB), at(31.0 + i as f64));
+        }
+        assert_eq!(v.at(&p(515 * MB, 400 * MB), at(41.0)), Some(0));
+        // the next step starts at 0 again
+        assert_eq!(v.at(&p(0, 0), at(42.0)), None);
+        assert_eq!(v.at(&p(20 * MB, 0), at(44.0)), Some(10 * MB));
+        // all of it is there; or only files are counted
+        assert_eq!(v.at(&p(1000 * MB, 0), at(46.0)), None);
+        assert_eq!(v.at(&Progress { total_files: 9, ..Default::default() }, at(47.0)), None);
+    }
+
+    #[test]
+    fn a_damaged_file_that_comes_again_keeps_the_speed() {
+        let start = Instant::now();
+        let mut v = Speed::default();
+        let mut go = |s: f64, done: u64| v.at(&Progress { done_bytes: done, total_bytes: 10_000, ..Default::default() }, start + Duration::from_secs_f64(s));
+        for i in 0..=5 {
+            go(i as f64, 100 * i);
+        }
+        go(5.5, 450);
+        assert_eq!(go(7.0, 700), Some(100));
+    }
+
+    #[test]
+    fn the_pace_in_words() {
+        let p = Progress { done_bytes: 13_300_000_000, total_bytes: 17_100_000_000, ..Default::default() };
+        assert_eq!(pace(&p, Some(4_800_000)), "4.8 MB/s · 3.8 GB left · about 14 min");
+        assert_eq!(pace(&p, None), "3.8 GB left");
+        assert_eq!(pace(&p, Some(0)), "3.8 GB left", "nothing moves: no time to tell");
+        assert_eq!(pace(&Progress::default(), Some(5)), "5 B/s");
+        assert_eq!((per_second(800_000), per_second(112_400_000)), ("800 kB/s".into(), "112 MB/s".into()));
+        assert_eq!([30, 61, 3600, 3900, 7210].map(time_text), ["under a minute", "about 2 min", "about 1 h", "about 1 h 5 min", "about 2 h 1 min"]);
+    }
+
+    #[test]
+    fn files_that_are_there_already_count_as_skipped() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join("one"), "12345").unwrap();
+        let go = || copy_tree(&a, &b, &|_| false, &Cancel::default(), &mut |_| {}).unwrap();
+        let p = go();
+        assert_eq!((p.done_bytes, p.skipped), (5, 0));
+        fs::write(a.join("two"), "123").unwrap();
+        let p = go();
+        assert_eq!((p.done_bytes, p.skipped, p.total_bytes), (8, 5, 8));
+    }
     #[test]
     fn copy_resume_and_newer() {
         let t = tempfile::tempdir().unwrap();

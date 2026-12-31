@@ -1,6 +1,6 @@
 //! Files from your own console that some emulators need before games start: Switch keys and
 //! firmware (Ryujinx), a PS2 or PS1 BIOS (PCSX2, DuckStation), and keys for encrypted Wii U and
-//! 3DS dumps (Cemu, Azahar).
+//! 3DS dumps (Cemu, Azahar). A PS3 firmware is installed by RPCS3 itself, on a PC.
 //!
 //! You pick a file, a zip or a folder; Steam-Fan takes the right files out of it and puts them
 //! where the emulator looks, in the emulator's folder on the shelf, for each system it's kept for
@@ -25,7 +25,7 @@ enum Kind {
     Ps1Bios,
     WiiUKeys,
     N3dsKeys,
-    /// installed by the emulator itself (RPCS3's File > Install Firmware): only said
+    /// installed by the emulator itself: `install_ps3_firmware` has it do that
     Ps3Firmware,
 }
 
@@ -206,32 +206,195 @@ pub fn add(cfg: &Config, emulator: &str, kind: &str, source: &Path, cancel: &Can
     if !n.addable {
         bail!("{}: {}", d.name, n.hint);
     }
-    // an archive: unpacked first
+    let (root, unpacked) = open_source(source, cancel)?;
+    let r = put(cfg, d, n, &root, source, cancel);
+    // the unpacked folder goes with it
+    drop(unpacked);
+    r
+}
+
+/// What was picked, ready to look through: an archive is unpacked first.
+fn open_source(source: &Path, cancel: &Cancel) -> Result<(PathBuf, Option<Temp>)> {
     let low = source.to_string_lossy().to_lowercase();
-    let (root, unpacked) = if source.is_dir() {
+    Ok(if source.is_dir() {
         (source.to_path_buf(), None)
     } else if low.ends_with(".zip") {
         let dir = Scratch::new()?;
         unzip(source, &dir.0)?;
         (dir.0.clone(), Some(Temp::Dir(dir)))
     } else if crate::import::is_archive(source) {
-        (crate::import::unpack(source)?, Some(Temp::Import))
+        let u = crate::import::unpack_with(source, cancel, &mut |_| {})?;
+        (u.root.clone(), Some(Temp::Import(u)))
     } else if source.is_file() {
         (source.to_path_buf(), None)
     } else {
         bail!("{} isn't there", source.display());
-    };
-    let r = put(cfg, d, n, &root, source, cancel);
-    if let Some(Temp::Import) = unpacked {
-        crate::import::clean_temp();
+    })
+}
+
+// ---------------------------------------------------------------- PS3 firmware
+
+/// The first RPCS3 that installs a firmware without its window and questions.
+const RPCS3_ALONE: &str = "0.0.41";
+
+/// The rows as this PC can act on them: RPCS3 installs its firmware itself, so a PC that can run
+/// the shelf's RPCS3 has it do that (a server can't).
+pub fn on_this_pc(mut rows: Vec<Have>) -> Vec<Have> {
+    if emulators::this_os() == "linux" {
+        for h in rows.iter_mut().filter(|h| installed_by_emulator(&h.emulator, &h.kind)) {
+            h.addable = true;
+            h.hint = "Sony's free PS3UPDAT.PUP, from the PS3 system update page on playstation.com. RPCS3 installs it on this PC, and every Linux PC gets it".into();
+        }
     }
-    drop(unpacked);
-    r
+    rows
+}
+
+/// Files the emulator puts in place itself (`install_ps3_firmware`), not `add`.
+pub fn installed_by_emulator(emulator: &str, kind: &str) -> bool {
+    need(emulator, kind).is_some_and(|n| n.k == Kind::Ps3Firmware)
+}
+
+/// The version of a PS3 firmware file ("4.93"), after a look at whether it's whole.
+fn pup_version(path: &Path) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let name = name_of(path);
+    let not_one = || format!("{name} isn't a PS3 firmware (Sony's file is PS3UPDAT.PUP)");
+    let mut f = fs::File::open(path).with_context(|| format!("opening {name}"))?;
+    // "SCEUF", then big numbers: … how many files, how long the header is, how long the rest is
+    let mut head = [0u8; 48];
+    f.read_exact(&mut head).with_context(not_one)?;
+    if &head[..8] != b"SCEUF\0\0\0" {
+        bail!("{}", not_one());
+    }
+    let num = |b: &[u8], at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
+    let (count, header, data) = (num(&head, 24), num(&head, 32), num(&head, 40));
+    let (have, whole) = (size(path), header.saturating_add(data));
+    if have < whole {
+        bail!("{name} is incomplete ({} of {}): download it again", human(have), human(whole));
+    }
+    // each file: its number, where it is, how long; 0x100 is the version
+    let mut entry = [0u8; 32];
+    for _ in 0..count.min(64) {
+        f.read_exact(&mut entry).with_context(not_one)?;
+        if num(&entry, 0) == 0x100 {
+            let mut text = String::new();
+            f.seek(SeekFrom::Start(num(&entry, 8)))?;
+            (&mut f).take(num(&entry, 16).min(64)).read_to_string(&mut text).with_context(not_one)?;
+            let v = text.lines().next().unwrap_or("").trim().to_string();
+            if v.starts_with(|c: char| c.is_ascii_digit()) {
+                return Ok(v);
+            }
+        }
+    }
+    bail!("{}", not_one())
+}
+
+/// The firmware version installed in a `dev_flash` folder: `release:04.9300:` → 4.93.
+fn ps3_installed(dev_flash: &Path) -> Option<String> {
+    let text = fs::read_to_string(dev_flash.join("vsh/etc/version.txt")).ok()?;
+    let v = text.lines().find_map(|l| l.strip_prefix("release:"))?.split(':').next()?.trim().to_string();
+    let (a, b) = v.split_once('.')?;
+    let a = a.trim_start_matches('0');
+    Some(format!("{}.{}", if a.is_empty() { "0" } else { a }, b.get(..2).unwrap_or(b)))
+}
+
+/// Install a PS3 firmware: the shelf's RPCS3 does it on this PC, without a window, and the
+/// result goes to the shelf with its other data, for every Linux PC.
+pub fn install_ps3_firmware(cfg: &Config, source: &Path, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&crate::transfer::Progress)) -> Result<String> {
+    if emulators::this_os() != "linux" {
+        bail!("on this system, install it in RPCS3 itself: File > Install Firmware");
+    }
+    if !cfg.shelf_online() {
+        bail!("the shelf isn't reachable, so the firmware wouldn't reach it: try again when it is");
+    }
+    let d = emulators::def("rpcs3").context("RPCS3 isn't known")?;
+    let (root, _unpacked) = open_source(source, cancel)?;
+    let pup = if root.is_file() {
+        root
+    } else {
+        let mut pups: Vec<PathBuf> = files_in(&root).into_iter().filter(|p| is_ext(p, &["pup"])).collect();
+        match pups.len() {
+            0 => bail!("there's no PS3UPDAT.PUP in {}", name_of(source)),
+            1 => pups.remove(0),
+            _ => bail!("{} has more than one .PUP file: pick the one you want", name_of(source)),
+        }
+    };
+    let version = pup_version(&pup)?;
+    let pup = pup.canonicalize()?;
+
+    let ready = emulators::prepare(cfg, d, cancel, status, cb)?;
+    let Some((home, _)) = ready.data.first().cloned() else {
+        bail!("put RPCS3 on the shelf first (Get, in the list above): the firmware goes with it");
+    };
+    let have = emulators::version_in_name(&name_of(Path::new(&ready.command[0])));
+    if let Some(v) = have.filter(|v| emulators::is_newer(RPCS3_ALONE, v) == Some(true)) {
+        bail!("the shelf's RPCS3 is {v}, too old to install a firmware by itself: update RPCS3 first (Check for updates, in the list above), then add the firmware again");
+    }
+    emulators::pull_data(cfg, d, &ready)?;
+
+    status(&format!("RPCS3 is installing firmware {version}"));
+    let dev_flash = home.join(".config/rpcs3/dev_flash");
+    let started = std::time::SystemTime::now();
+    let mut rpcs3 = std::process::Command::new(&ready.command[0]);
+    emulators::own_home(&mut rpcs3, &ready);
+    let mut child = rpcs3
+        .args(["--headless", "--installfw"])
+        .arg(&pup)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("RPCS3 didn't start")?;
+    let code = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("stopped");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    // it ends the same way whether that worked or not: what's there now, and its log, say so
+    if let Some(why) = rpcs3_said(&home, started) {
+        bail!("RPCS3 couldn't install it: {why}");
+    }
+    match ps3_installed(&dev_flash) {
+        Some(v) if v == version => {}
+        Some(v) => bail!("RPCS3 still has firmware {v}, not {version}: install it in RPCS3 itself (File > Install Firmware)"),
+        None => bail!("RPCS3 ended ({code}) without installing it: install it in RPCS3 itself (File > Install Firmware)"),
+    }
+    // the files keep Sony's dates: as new now, they replace an earlier firmware's everywhere
+    let now = std::time::SystemTime::now();
+    for f in walkdir::WalkDir::new(&dev_flash).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+        if let Ok(f) = fs::File::options().write(true).open(f.path()) {
+            let _ = f.set_modified(now);
+        }
+    }
+    status("putting it on the shelf");
+    emulators::push_data(cfg, d, &ready)?;
+    Ok(format!("PS3 firmware {version} is on the shelf: each Linux PC gets it the next time it plays"))
+}
+
+/// Why RPCS3 couldn't install a firmware, from the log it wrote since `since`.
+fn rpcs3_said(home: &Path, since: std::time::SystemTime) -> Option<String> {
+    let log = [".cache/rpcs3/RPCS3.log", ".config/rpcs3/RPCS3.log"].iter().map(|p| home.join(p)).find(|p| p.is_file())?;
+    // (a log's date can be a moment before the clock's)
+    if fs::metadata(&log).and_then(|m| m.modified()).ok()? + std::time::Duration::from_secs(2) < since {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&fs::read(&log).ok()?).into_owned();
+    ["Error while installing firmware: ", "Error opening PUP file "].iter().find_map(|m| {
+        let at = text.find(m)?;
+        let line = text[at..].lines().next()?;
+        Some(line.strip_prefix("Error while installing firmware: ").unwrap_or(line).trim_end_matches('.').to_string())
+    })
 }
 
 enum Temp {
     Dir(#[allow(dead_code)] Scratch),
-    Import,
+    Import(#[allow(dead_code)] crate::import::Unpacked),
 }
 
 /// A folder to unpack into, gone when done.
@@ -570,7 +733,94 @@ mod tests {
         assert!(bios.join("SCPH-70012.bin").is_file() && bios.join("SCPH-70012.nvm").is_file() && !bios.join("scph5501.bin").exists());
         let s = state(&cfg);
         assert_eq!(s.iter().find(|h| h.emulator == "pcsx2").unwrap().files, ["SCPH-70012.bin"]);
-        // RPCS3 installs its own
+        // RPCS3 installs its own, on a PC
         assert!(add(&cfg, "rpcs3", "firmware", &ps1, &Cancel::default()).unwrap_err().to_string().contains("File > Install Firmware"));
+    }
+
+    /// A file built like Sony's: its header, and a version.txt.
+    fn pup(path: &Path, version: &str) {
+        let text = format!("{version}\n");
+        let mut b = b"SCEUF\0\0\0".to_vec();
+        for n in [1u64, 1, 1, 80, text.len() as u64, 0x100, 80, text.len() as u64, 0] {
+            b.extend(n.to_be_bytes());
+        }
+        b.extend(text.as_bytes());
+        fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn a_ps3_firmware_file_is_checked_first() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("PS3UPDAT.PUP");
+        pup(&p, "4.93");
+        assert_eq!(pup_version(&p).unwrap(), "4.93");
+        let whole = fs::read(&p).unwrap();
+        fs::write(&p, &whole[..whole.len() - 2]).unwrap();
+        assert!(pup_version(&p).unwrap_err().to_string().contains("is incomplete"));
+        fs::write(&p, "<html>a web page, not a firmware, long enough to be one</html>").unwrap();
+        assert!(pup_version(&p).unwrap_err().to_string().contains("isn't a PS3 firmware"));
+        fs::write(&p, "").unwrap();
+        assert!(pup_version(&p).unwrap_err().to_string().contains("isn't a PS3 firmware"));
+        let flash = t.path().join("dev_flash");
+        assert_eq!(ps3_installed(&flash), None);
+        fs::create_dir_all(flash.join("vsh/etc")).unwrap();
+        fs::write(flash.join("vsh/etc/version.txt"), "release:04.9300:\nbuild:1,1:x\n").unwrap();
+        assert_eq!(ps3_installed(&flash).as_deref(), Some("4.93"));
+    }
+
+    /// With a stand-in for RPCS3 that does what it does: the right place, or a line in its log.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rpcs3_installs_a_firmware_and_the_shelf_gets_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::env_lock();
+        let (t, mut cfg) = setup();
+        fs::create_dir_all(cfg.shelf().join("roms")).unwrap();
+        cfg.rom_local = t.path().join("pc").to_string_lossy().into_owned();
+        let d = emulators::def("rpcs3").unwrap();
+        let file = t.path().join("PS3UPDAT.PUP");
+        pup(&file, "4.93");
+        let put = |name: &str, script: &str| {
+            let app = t.path().join(name);
+            fs::write(&app, script).unwrap();
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+            emulators::place(&cfg, d, "linux", &app, emulators::BY_HAND, &Cancel::default(), &mut |_| {}).unwrap();
+        };
+        let install = |from: &Path| install_ps3_firmware(&cfg, from, &Cancel::default(), &mut |_| {}, &mut |_| {});
+        let count = || on_this_pc(state(&cfg)).into_iter().find(|h| h.emulator == "rpcs3").map(|h| (h.addable, h.count)).unwrap();
+
+        // the one from 2021 would open a window and ask: said so instead
+        put("rpcs3-v0.0.18-12817-fff0c96b_linux64.AppImage", "#!/bin/sh\nexit 1\n");
+        let e = install(&file).unwrap_err().to_string();
+        assert!(e.contains("0.0.18-12817, too old") && e.contains("update RPCS3 first"), "{e}");
+        assert_eq!(count(), (true, 0));
+
+        // a new one that says no: its reason, though it ends as if all were well
+        put(
+            "rpcs3-v0.0.44-20783-127867be_linux64.AppImage",
+            "#!/bin/sh\nmkdir -p \"$0.home/.cache/rpcs3\"\necho 'E 0:00:01 GUI: Error while installing firmware: Hash check failed.' > \"$0.home/.cache/rpcs3/RPCS3.log\"\n",
+        );
+        let e = install(&file).unwrap_err().to_string();
+        assert_eq!(e, "RPCS3 couldn't install it: Hash check failed");
+        assert_eq!(count(), (true, 0));
+
+        // and one that installs it (from the folder it's in, too)
+        put(
+            "rpcs3-v0.0.45-20900-00000000_linux64.AppImage",
+            "#!/bin/sh\n[ \"$1 $2\" = '--headless --installfw' ] && [ -f \"$3\" ] || exit 0\nmkdir -p \"$0.home/.config/rpcs3/dev_flash/vsh/etc\" \"$0.home/.cache/rpcs3\"\necho ok > \"$0.home/.cache/rpcs3/RPCS3.log\"\necho 'release:04.9300:' > \"$0.home/.config/rpcs3/dev_flash/vsh/etc/version.txt\"\ntouch -d 2020-01-01 \"$0.home/.config/rpcs3/dev_flash/vsh/etc/version.txt\"\n",
+        );
+        let dl = t.path().join("dl");
+        fs::create_dir_all(&dl).unwrap();
+        fs::copy(&file, dl.join("PS3UPDAT.PUP")).unwrap();
+        // an earlier firmware on the shelf, with a newer date than Sony's
+        let flash = emulators::shelf_data(&cfg, "rpcs3", "linux").join(".config/rpcs3/dev_flash/vsh/etc");
+        fs::create_dir_all(&flash).unwrap();
+        fs::write(flash.join("version.txt"), "release:04.9100:\n").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(flash.join("version.txt")).unwrap().set_modified(earlier).unwrap();
+        let msg = install(&dl).unwrap();
+        assert!(msg.contains("PS3 firmware 4.93 is on the shelf"), "{msg}");
+        assert_eq!(fs::read_to_string(flash.join("version.txt")).unwrap(), "release:04.9300:\n", "the new one replaces it");
+        assert_eq!(count(), (true, 1));
     }
 }
