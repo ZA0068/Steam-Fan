@@ -27,10 +27,16 @@ pub fn exe_name(name: &str) -> String {
 pub fn default_steam_root() -> String {
     #[cfg(target_os = "windows")]
     {
-        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         if let Ok(k) = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam") {
             if let Ok(p) = k.get_value::<String, _>("SteamPath") {
                 return p.replace('/', "\\");
+            }
+        }
+        // installed, but this Windows user hasn't opened it yet
+        if let Ok(k) = winreg::RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey("SOFTWARE\\WOW6432Node\\Valve\\Steam") {
+            if let Ok(p) = k.get_value::<String, _>("InstallPath") {
+                return p;
             }
         }
         return "C:\\Program Files (x86)\\Steam".into();
@@ -151,6 +157,43 @@ pub fn start_steam(cfg: &Config, url: Option<&str>) {
         let _ = Command::new("open").args(["-a", "Steam"]).args(url).spawn();
     } else if steam_env(Command::new("setsid").args(["-f", "steam"]).args(url)).spawn().is_err() {
         let _ = steam_env(Command::new("steam").args(url)).spawn();
+    }
+}
+
+/// Start a program on its own: it keeps running when Steam-Fan ends, and on Windows no black
+/// console window opens for it.
+pub fn start_apart(program: &Path, args: &[&str]) -> std::io::Result<()> {
+    let mut c = Command::new(program);
+    c.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = c.spawn()?;
+    // (noticed when it ends: it would stay in the list of programs otherwise)
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Have Steam do what a `steam://` address says (start a game). On Windows Steam's own program is
+/// asked: the address may belong to nothing there, and then nothing would happen.
+pub fn ask_steam(cfg: &Config, url: &str) -> Result<()> {
+    if !WINDOWS {
+        open(url);
+        return Ok(());
+    }
+    let exe = steam_exe(cfg);
+    match Command::new(&exe).arg(url).spawn() {
+        Ok(_) => Ok(()),
+        Err(_) if !exe.is_file() => bail!("Steam wasn't found on this PC (looked for {}). Install Steam and sign in with your own account", exe.display()),
+        Err(e) => bail!("Steam didn't start: {e}"),
     }
 }
 

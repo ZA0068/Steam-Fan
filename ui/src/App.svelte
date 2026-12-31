@@ -160,6 +160,7 @@
     try {
       const l = await api.library();
       me.guest = !!l.guest;
+      me.os = l.os ?? "linux";
       lib = l;
     } finally {
       loaded = true;

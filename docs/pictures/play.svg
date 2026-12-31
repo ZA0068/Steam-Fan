@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">What happens when you press Play</title>
+  <desc id="d">1: press Play in Steam. 2: the game comes from the shelf with your saves, if it isn't on this PC yet. 3: you play. 4: the saves go back to the shelf.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a46d68f" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#46d68f"/></marker><marker id="a5a9dff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#5a9dff"/></marker>
+  </defs>
+  <rect width="1200" height="400" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="60" width="241" height="230" rx="20" fill="#b993ff" fill-opacity=".11" stroke="#b993ff" stroke-width="2.5"/>
+  <text x="160.5" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">▶️</text>
+  <text x="160.5" y="180" font-size="25" fill="#ffffff" font-weight="700" text-anchor="middle">Press Play</text>
+  <text x="160.5" y="216" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">in Steam, like any</text>
+  <text x="160.5" y="245" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">other game</text>
+  <circle cx="44" cy="64" r="24" fill="#b993ff"/>
+  <text x="44" y="73" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">1</text>
+  <rect class="card" x="333" y="60" width="241" height="230" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="453.5" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">📦</text>
+  <text x="453.5" y="180" font-size="25" fill="#ffffff" font-weight="700" text-anchor="middle">The game comes</text>
+  <text x="453.5" y="216" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">from the shelf, with</text>
+  <text x="453.5" y="245" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">your saves</text>
+  <circle cx="337" cy="64" r="24" fill="#5a9dff"/>
+  <text x="337" y="73" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">2</text>
+  <path d="M290 175H320" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <rect class="card" x="626" y="60" width="241" height="230" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="746.5" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🎮</text>
+  <text x="746.5" y="180" font-size="25" fill="#ffffff" font-weight="700" text-anchor="middle">You play</text>
+  <text x="746.5" y="216" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">from your own disk,</text>
+  <text x="746.5" y="245" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">at full speed</text>
+  <circle cx="630" cy="64" r="24" fill="#46d68f"/>
+  <text x="630" y="73" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">3</text>
+  <path d="M583 175H613" fill="none" stroke="#46d68f" stroke-width="5" stroke-linecap="round" marker-end="url(#a46d68f)"/>
+  <rect class="card" x="919" y="60" width="241" height="230" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="1039.5" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">💾</text>
+  <text x="1039.5" y="180" font-size="25" fill="#ffffff" font-weight="700" text-anchor="middle">Saves go back</text>
+  <text x="1039.5" y="216" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">to the shelf, all</text>
+  <text x="1039.5" y="245" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">by themselves</text>
+  <circle cx="923" cy="64" r="24" fill="#5a9dff"/>
+  <text x="923" y="73" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">4</text>
+  <path d="M876 175H906" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <rect class="card" x="40" y="318" width="1120" height="56" rx="16" fill="#46d68f" fill-opacity=".14"/>
+  <text x="600.0" y="354.0" font-size="22" fill="#ffffff" font-weight="600" text-anchor="middle">⚡ Is the game on this PC already? Then it starts right away.</text>
+</svg>

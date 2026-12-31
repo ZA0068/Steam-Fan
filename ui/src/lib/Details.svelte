@@ -249,7 +249,7 @@
     { id: "icon", label: "Icon", hint: "Square", ratio: "1 / 1" },
   ];
   const kindText = $derived(
-    game.kind === "Steam" ? "Steam" : game.kind === "Rom" ? `Emulator · ${game.system}` : game.platform === "Linux" ? "Linux" : "Windows · Proton",
+    game.kind === "Steam" ? "Steam" : game.kind === "Rom" ? `Emulator · ${game.system}` : game.platform === "Linux" ? "Linux" : me.os === "linux" ? "Windows · Proton" : "Windows",
   );
   // a game kept in several versions: Play uses the one chosen here (or the newest)
   let picker = $state(null);
@@ -824,7 +824,7 @@
     <div class="modal small">
       <header><h2>Add it to Steam now?</h2></header>
       <div class="body">
-        <p><b>{toSteam.name}</b> isn't in Steam yet, and Steam starts your games.</p>
+        <p>Steam starts your games, and this PC's Steam doesn't have <b>{toSteam.name}</b> ready yet.</p>
         {#if !status.shelf_online}
           <p>The shelf is offline. The game can be added when it's back.</p>
         {:else if steamBusy}
@@ -836,9 +836,11 @@
           <p>Steam-Fan adds it, then Steam opens and starts it.</p>
           <p class="muted">Other changes waiting for Steam's library are made too.</p>
         {/if}
+        {#if me.os !== "linux"}<p class="muted">It plays <b>without Steam</b> too: then there's no Steam overlay, and Steam doesn't count the playtime.</p>{/if}
       </div>
       <footer>
         <button class="btn" onclick={() => (toSteam = null)}>Cancel</button>
+        {#if me.os !== "linux"}<button class="btn" onclick={() => { const { id } = toSteam; toSteam = null; run(api.play(id, true)); }}>Play without Steam</button>{/if}
         <button class="btn primary" disabled={!status.shelf_online || steamBusy} onclick={() => { const { id } = toSteam; toSteam = null; run(api.playAdding(id)); }}>
           {status.steam_running ? "Restart Steam & play" : "Add & play"}</button>
       </footer>

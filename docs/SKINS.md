@@ -1,5 +1,7 @@
 # Skins
 
+**📑 Index:** [Making your own](#making-your-own) · [Sharing](#sharing) · [Safety](#safety)
+
 A skin changes how the whole of Steam-Fan looks. It can set:
 
 - the colors and sizes,

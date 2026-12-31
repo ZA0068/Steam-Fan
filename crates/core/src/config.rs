@@ -95,14 +95,41 @@ impl Default for Emulator {
     }
 }
 
+/// Where Linux has the NAS's share, unless told otherwise.
+const LINUX_SHELF: &str = "/mnt/nas-games";
+
+/// A folder in this person's Games folder, written the way this system writes folders:
+/// `~/Games/Recomps`, on Windows `C:\Users\Name\Games\Recomps`.
+fn in_games(rel: &str) -> String {
+    games_folder(&home(), rel, crate::platform::WINDOWS)
+}
+
+fn games_folder(home: &Path, rel: &str, windows: bool) -> String {
+    if windows {
+        format!("{}\\Games\\{}", home.display().to_string().trim_end_matches('\\'), rel.replace('/', "\\"))
+    } else {
+        format!("~/Games/{rel}")
+    }
+}
+
+/// The shelf as a folder on this PC, for who has no NAS.
+pub fn own_shelf() -> String {
+    in_games("Shelf")
+}
+
+/// `/mnt/…` is a place on Linux only.
+fn default_shelf(linux: bool) -> String {
+    if linux { LINUX_SHELF.into() } else { own_shelf() }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
-            shelf: "/mnt/nas-games".into(),
-            fan_local: "~/Games/NonSteam".into(),
-            nonsteam_local: "~/Games/NonSteam/Non-Steam Games".into(),
-            recomp_local: "~/Games/Recomps".into(),
-            rom_local: "~/Games/Emulation".into(),
+            shelf: default_shelf(crate::platform::LINUX),
+            fan_local: in_games("NonSteam"),
+            nonsteam_local: in_games("NonSteam/Non-Steam Games"),
+            recomp_local: in_games("Recomps"),
+            rom_local: in_games("Emulation"),
             steam_root: crate::platform::default_steam_root(),
             proton: String::new(),
             steam_api_key: String::new(),
@@ -162,10 +189,18 @@ impl Config {
             Ok(s) => {
                 let mut c: Config = toml::from_str(&s).with_context(|| format!("{} has a mistake", p.display()))?;
                 c.known_emulators();
+                c.right_shelf(crate::platform::LINUX);
                 Ok(c)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", p.display())),
+        }
+    }
+
+    /// Up to 0.6.0, Windows and Mac got Linux's folder for the shelf, which isn't there.
+    fn right_shelf(&mut self, linux: bool) {
+        if !linux && self.shelf == LINUX_SHELF {
+            self.shelf = default_shelf(linux);
         }
     }
 
@@ -200,8 +235,14 @@ impl Config {
     pub fn shelf(&self) -> PathBuf {
         expand(&self.shelf)
     }
+    /// Steam's folder. The one in the settings; when Steam isn't there (it was installed after
+    /// Steam-Fan, or moved), where the system says it is.
     pub fn steam_root(&self) -> PathBuf {
-        expand(&self.steam_root)
+        let set = expand(&self.steam_root);
+        if !crate::platform::WINDOWS || crate::steam::found(&set) {
+            return set;
+        }
+        Some(expand(&crate::platform::default_steam_root())).filter(|d| crate::steam::found(d)).unwrap_or(set)
     }
     pub fn emulator(&self, system: &str) -> Option<&Emulator> {
         self.emulators.iter().find(|e| e.system.eq_ignore_ascii_case(system))
@@ -246,6 +287,20 @@ impl Config {
         self.shelf_online()
     }
 
+    /// A shelf on this PC starts as an empty folder, or as one that isn't there yet. An empty
+    /// folder counts as "not reachable" (a NAS that isn't mounted looks like that), so the
+    /// shelf's first folder is made here.
+    pub fn start_shelf(&self) -> Result<()> {
+        let shelf = self.shelf();
+        let fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+        if !self.servers.is_empty() || !may_start(&shelf, &expand(&own_shelf()), &fstab) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(shelf.join("fangames")).with_context(|| format!("cannot make the folder {}", shelf.display()))?;
+        self.recheck_shelf();
+        Ok(())
+    }
+
     /// How the shelf is reached right now, in words.
     pub fn shelf_via(&self) -> String {
         if self.servers.is_empty() {
@@ -277,6 +332,19 @@ pub fn shelf_online(shelf: &Path) -> bool {
     crate::reach::ask(&folder_key(shelf), std::time::Duration::from_secs(2), move || folder_answers(&p).then(String::new)).is_some()
 }
 
+/// May a new shelf be started in this folder? It's empty, or it's this PC's own one (`own`) and
+/// not there yet. Never where a NAS is to be mounted: games put there would be hidden by it.
+fn may_start(shelf: &Path, own: &Path, fstab: &str) -> bool {
+    let mounted = fstab.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split_whitespace().nth(1).is_some_and(|m| Path::new(m) == shelf));
+    if mounted || shelf == Path::new(LINUX_SHELF) {
+        return false;
+    }
+    match std::fs::read_dir(shelf) {
+        Ok(mut d) => d.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && shelf == own,
+    }
+}
+
 fn folder_key(shelf: &Path) -> String {
     format!("folder:{}", shelf.display())
 }
@@ -294,6 +362,45 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_system_gets_folders_of_its_own_kind() {
+        assert_eq!(games_folder(Path::new("/home/zed"), "NonSteam/Non-Steam Games", false), "~/Games/NonSteam/Non-Steam Games");
+        assert_eq!(games_folder(Path::new("C:\\Users\\Zed"), "NonSteam/Non-Steam Games", true), "C:\\Users\\Zed\\Games\\NonSteam\\Non-Steam Games");
+        assert_eq!(default_shelf(true), "/mnt/nas-games");
+        assert_eq!(default_shelf(false), own_shelf());
+        // settings from before that: only the folder that can't be there is replaced
+        let with = |shelf: &str, linux: bool| {
+            let mut c = Config { shelf: shelf.into(), ..Default::default() };
+            c.right_shelf(linux);
+            c.shelf
+        };
+        assert_eq!(with("/mnt/nas-games", true), "/mnt/nas-games");
+        assert_eq!(with("/mnt/nas-games", false), own_shelf());
+        assert_eq!(with("\\\\NAS\\steam-games", false), "\\\\NAS\\steam-games");
+    }
+
+    #[test]
+    fn a_shelf_on_this_pc_is_started_but_a_nas_place_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let (own, usb, nas) = (t.path().join("Games/Shelf"), t.path().join("usb"), t.path().join("nas"));
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        let fstab = format!("# {0} x\n//192.168.1.41/games {1} cifs defaults 0 0\n", usb.display(), nas.display());
+        assert!(may_start(&own, &own, &fstab), "its own folder, not there yet");
+        assert!(may_start(&usb, &own, &fstab), "an empty folder");
+        assert!(!may_start(&nas, &own, &fstab), "a NAS goes there");
+        assert!(!may_start(&t.path().join("typo"), &own, &fstab), "no such folder");
+        assert!(!may_start(Path::new(LINUX_SHELF), &own, ""));
+        let mut c = Config { shelf: usb.to_string_lossy().into(), servers: vec!["http://127.0.0.1:9".into()], ..Default::default() };
+        c.start_shelf().unwrap();
+        assert!(!usb.join("fangames").exists(), "the games come from a server");
+        c.servers.clear();
+        assert!(!c.shelf_online());
+        c.start_shelf().unwrap();
+        assert!(c.shelf_online(), "right away");
+        assert!(!may_start(&usb, &own, ""), "it has something in it now");
+    }
 
     #[test]
     fn falls_back_to_the_mounted_shelf_when_no_server_answers() {
@@ -436,8 +543,11 @@ impl Config {
         let s = secrets::get(secrets::STEAM_API);
         if s.is_empty() { self.steam_api_key.clone() } else { s }
     }
+    /// The 64-bit Steam id that goes with the key: the one put in, else the account signed in to
+    /// Steam on this PC.
     pub fn steam_id(&self) -> String {
         let s = secrets::get(secrets::STEAM_ID);
-        if s.is_empty() { self.steam_id.clone() } else { s }
+        let s = if s.is_empty() { self.steam_id.clone() } else { s };
+        if s.is_empty() { crate::steam::account(&self.steam_root()).map(|a| a.id.to_string()).unwrap_or_default() } else { s }
     }
 }

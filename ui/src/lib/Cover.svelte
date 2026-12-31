@@ -2,6 +2,11 @@
   // A game's cover: the picture if there is one, else a tile drawn from its name and group.
   let { game, size = "card" } = $props();
   let broken = $state(false);
+  // the library was read again: a picture that couldn't be fetched gets another try
+  $effect(() => {
+    game;
+    broken = false;
+  });
 
   function hue(s) {
     let h = 0;

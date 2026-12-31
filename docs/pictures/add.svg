@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">Adding a game</title>
+  <desc id="d">Drop a download on the window, say what kind of game it is, and it is unpacked on the shelf, gets a cover and appears in Steam.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a5a9dff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#5a9dff"/></marker><marker id="ab993ff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#b993ff"/></marker><marker id="aff8fb8" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#ff8fb8"/></marker>
+  </defs>
+  <rect width="1200" height="480" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="100" width="230" height="250" rx="20" fill="#f7b955" fill-opacity=".11" stroke="#f7b955" stroke-width="2.5"/>
+  <text x="155.0" y="172.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">📥</text>
+  <text x="155.0" y="220" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Drop it</text>
+  <text x="155.0" y="256" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">zip, 7z, rar,</text>
+  <text x="155.0" y="286" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">a folder</text>
+  <text x="155.0" y="316" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">or a ROM</text>
+  <circle cx="44" cy="104" r="24" fill="#f7b955"/>
+  <text x="44" y="113" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">1</text>
+  <rect class="card" x="330" y="40" width="280" height="370" rx="20" fill="#ff8fb8" fill-opacity=".11" stroke="#ff8fb8" stroke-width="2.5"/>
+  <text x="470.0" y="92" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">What is it?</text>
+  <circle cx="334" cy="44" r="24" fill="#ff8fb8"/>
+  <text x="334" y="53" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">2</text>
+  <rect class="card" x="350" y="128" width="240" height="52" rx="26.0" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="470.0" y="161.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">⭐ Fan game</text>
+  <rect class="card" x="350" y="194" width="240" height="52" rx="26.0" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="470.0" y="227.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">💠 Non-Steam game</text>
+  <rect class="card" x="350" y="260" width="240" height="52" rx="26.0" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="470.0" y="293.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🛠️ Recomp</text>
+  <rect class="card" x="350" y="326" width="240" height="52" rx="26.0" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="470.0" y="359.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🕹️ Emulator game</text>
+  <rect class="card" x="670" y="100" width="230" height="250" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="785.0" y="172.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🗄️</text>
+  <text x="785.0" y="220" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">On the shelf</text>
+  <text x="785.0" y="256" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">unpacked and</text>
+  <text x="785.0" y="286" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">checked, with a</text>
+  <text x="785.0" y="316" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">cover</text>
+  <circle cx="674" cy="104" r="24" fill="#5a9dff"/>
+  <text x="674" y="113" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">3</text>
+  <rect class="card" x="960" y="100" width="200" height="250" rx="20" fill="#b993ff" fill-opacity=".11" stroke="#b993ff" stroke-width="2.5"/>
+  <text x="1060.0" y="172.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🎮</text>
+  <text x="1060.0" y="220" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">In Steam</text>
+  <text x="1060.0" y="256" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">ready for</text>
+  <text x="1060.0" y="286" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">Play</text>
+  <circle cx="964" cy="104" r="24" fill="#b993ff"/>
+  <text x="964" y="113" font-size="26" fill="#0b1424" font-weight="800" text-anchor="middle">4</text>
+  <path d="M280 225H316" fill="none" stroke="#ff8fb8" stroke-width="5" stroke-linecap="round" marker-end="url(#aff8fb8)"/>
+  <path d="M620 225H656" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <path d="M910 225H946" fill="none" stroke="#b993ff" stroke-width="5" stroke-linecap="round" marker-end="url(#ab993ff)"/>
+  <text x="600" y="450" font-size="21" fill="#b993ff" font-weight="600" text-anchor="middle">🟪 Is Steam open? Then the game shows up after “Restart Steam &amp; update”.</text>
+</svg>

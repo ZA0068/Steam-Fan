@@ -1095,29 +1095,92 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
 /// The pictures the server has for a game, as last heard from it (no network).
 /// None: nothing heard from a server about this game.
 pub fn art_kinds(g: &Game) -> Option<Vec<Art>> {
-    let t = fs::read_to_string(artwork::cache_dir(g).join(REMOTE_ART)).ok()?;
-    let want: Vec<(Art, i64)> = serde_json::from_str(&t).ok()?;
-    Some(want.into_iter().map(|(a, _)| a).collect())
+    Some(listed(&artwork::cache_dir(g))?.into_iter().map(|(a, _)| a).collect())
 }
 
-/// Does a game's picture cache lack something the server has, or hold one it removed?
-/// Only then is the server asked (no network here). A cached picture is shown right away,
-/// even when the server is away.
-pub fn art_stale(g: &Game) -> bool {
-    if crate::pending::waiting(&g.title_id()) {
-        return false;
-    }
-    let dir = artwork::cache_dir(g);
-    let Some(want) = fs::read_to_string(dir.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str::<Vec<(Art, i64)>>(&t).ok()) else {
-        return false;
-    };
-    Art::all().into_iter().any(|a| {
-        let have = artwork::local(g, a);
-        match want.iter().find(|(k, _)| *k == a) {
-            None => have.is_some(),
-            Some((_, mtime)) => !have.map_or(false, |p| crate::shelf::mtime(&p) / 1_000_000_000 >= *mtime),
+/// The pictures the server has, as last heard from it, with their dates: read from a picture
+/// cache folder. None: nothing heard about this one.
+pub(crate) fn listed(dir: &Path) -> Option<Vec<(Art, i64)>> {
+    serde_json::from_str(&fs::read_to_string(dir.join(REMOTE_ART)).ok()?).ok()
+}
+
+/// One thread at a time brings a picture: what's on screen and the "artwork" job can want the
+/// same one, and the second then finds it there.
+fn bringing(dir: &Path, stem: &str) -> std::sync::MutexGuard<'static, ()> {
+    static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let n = crc32fast::hash(format!("{}/{stem}", dir.display()).as_bytes()) as usize;
+    LOCKS[n % LOCKS.len()].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// At most this many pictures for the window are fetched at once.
+const ON_SCREEN: u32 = 6;
+static FETCHING: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct Turn;
+impl Turn {
+    fn take() -> Turn {
+        let mut n = FETCHING.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= ON_SCREEN {
+            n = FETCHING.1.wait(n).unwrap_or_else(|e| e.into_inner());
         }
-    })
+        *n += 1;
+        Turn
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *FETCHING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FETCHING.1.notify_one();
+    }
+}
+
+/// Is a picture from the server here, as new as the server's?
+fn is_fresh(p: &Path, date: i64) -> bool {
+    p.is_file() && crate::shelf::mtime(p) / 1_000_000_000 >= date
+}
+
+/// Keep a picture from the server, with the server's date: whole or not at all, since the window
+/// may be reading it. One of another type with the same name goes.
+pub(crate) fn keep_picture(dir: &Path, stem: &str, bytes: &[u8], date: i64) -> Result<PathBuf> {
+    let ext = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        Ok(image::ImageFormat::WebP) => "webp",
+        _ => "png",
+    };
+    let (p, part) = (dir.join(format!("{stem}.{ext}")), dir.join(format!(".{stem}.part")));
+    fs::write(&part, bytes)?;
+    fs::File::options().write(true).open(&part)?.set_modified(UNIX_EPOCH + Duration::from_secs(date.max(0) as u64))?;
+    fs::rename(&part, &p)?;
+    for e in artwork::EXTS.iter().filter(|e| **e != ext) {
+        let _ = fs::remove_file(dir.join(format!("{stem}.{e}")));
+    }
+    artwork::forget_views(dir, stem);
+    Ok(p)
+}
+
+/// Bring one of a game's pictures (`want`: what the server has), if it isn't here yet or the
+/// server's is newer; one the server took away goes. Returns whether anything changed.
+fn bring(cfg: &Config, g: &Game, a: Art, want: &[(Art, i64)]) -> Result<bool> {
+    let dir = artwork::cache_dir(g);
+    let _one = bringing(&dir, a.name());
+    let have = artwork::local(g, a);
+    let small = dir.join("cover-thumb.jpg");
+    let Some((_, date)) = want.iter().find(|(k, _)| *k == a) else {
+        if a == Art::Cover {
+            let _ = fs::remove_file(small);
+        }
+        return Ok(have.is_some_and(|p| fs::remove_file(p).is_ok()));
+    };
+    if have.is_some_and(|p| is_fresh(&p, *date)) {
+        return Ok(false);
+    }
+    let bytes = require(cfg)?.get_bytes(&format!("/art?id={}&kind={}", q(&g.title_id()), a.name()))?;
+    keep_picture(&dir, a.name(), &bytes, *date)?;
+    // (the small copy that came before it, with the same date, is of this one)
+    if a == Art::Cover && crate::shelf::mtime(&small) / 1_000_000_000 != *date {
+        let _ = fs::remove_file(small);
+    }
+    Ok(true)
 }
 
 /// Bring a game's pictures from the server into the artwork cache (only new or changed ones).
@@ -1127,48 +1190,122 @@ pub fn fetch_art(cfg: &Config, g: &Game) -> Result<bool> {
     if crate::pending::waiting(&g.title_id()) {
         return Ok(false);
     }
-    let dir = artwork::cache_dir(g);
-    let want: Vec<(Art, i64)> = fs::read_to_string(dir.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(want) = listed(&artwork::cache_dir(g)) else { return Ok(false) };
     let mut changed = false;
-    let mut server = None;
     for a in Art::all() {
-        let have = artwork::local(g, a);
-        match want.iter().find(|(k, _)| *k == a) {
-            None => {
-                if let Some(p) = have {
-                    let _ = fs::remove_file(p);
-                    changed = true;
-                }
-            }
-            Some((_, mtime)) => {
-                let fresh = have.as_ref().map_or(false, |p| crate::shelf::mtime(p) / 1_000_000_000 >= *mtime);
-                if fresh {
-                    continue;
-                }
-                if server.is_none() {
-                    server = Some(require(cfg)?);
-                }
-                let bytes = server.as_ref().unwrap().get_bytes(&format!("/art?id={}&kind={}", q(&g.title_id()), a.name()))?;
-                if let Some(p) = have {
-                    let _ = fs::remove_file(p);
-                }
-                artwork::forget_views(&dir, a.name());
-                let ext = match image::guess_format(&bytes) {
-                    Ok(image::ImageFormat::Jpeg) => "jpg",
-                    Ok(image::ImageFormat::WebP) => "webp",
-                    _ => "png",
-                };
-                let p = dir.join(format!("{}.{ext}", a.name()));
-                fs::write(&p, &bytes)?;
-                fs::File::options().write(true).open(&p)?.set_modified(UNIX_EPOCH + Duration::from_secs(*mtime as u64))?;
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        let _ = fs::remove_file(dir.join("cover-thumb.jpg"));
+        changed |= bring(cfg, g, a, &want)?;
     }
     Ok(changed)
+}
+
+/// `fetch_art` for one picture: the one that's on screen. When it's here already, the server
+/// isn't asked.
+pub fn fetch_one(cfg: &Config, g: &Game, a: Art) -> Result<bool> {
+    if crate::pending::waiting(&g.title_id()) {
+        return Ok(false);
+    }
+    let Some(want) = listed(&artwork::cache_dir(g)) else { return Ok(false) };
+    let here = artwork::local(g, a);
+    match want.iter().find(|(k, _)| *k == a) {
+        None if here.is_none() => return Ok(false),
+        Some((_, date)) if here.is_some_and(|p| is_fresh(&p, *date)) => return Ok(false),
+        _ => {}
+    }
+    let _turn = Turn::take();
+    bring(cfg, g, a, &want)
+}
+
+/// The small copy of a game's cover, from the server, while the cover itself isn't here yet: it's
+/// thirty times smaller, so a new PC shows its library right away.
+pub fn small_cover(cfg: &Config, g: &Game) -> Option<PathBuf> {
+    if crate::pending::waiting(&g.title_id()) || artwork::local(g, Art::Cover).is_some() {
+        return None;
+    }
+    let dir = artwork::cache_dir(g);
+    let date = listed(&dir)?.into_iter().find(|(k, _)| *k == Art::Cover)?.1;
+    let p = dir.join("cover-thumb.jpg");
+    let here = || p.is_file() && crate::shelf::mtime(&p) / 1_000_000_000 == date;
+    if here() {
+        return Some(p);
+    }
+    let _turn = Turn::take();
+    let _one = bringing(&dir, "cover-thumb");
+    if here() {
+        return Some(p);
+    }
+    let bytes = require(cfg).ok()?.get_bytes(&format!("/art?id={}&kind=thumb", q(&g.title_id()))).ok()?;
+    if !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Jpeg)) {
+        return None;
+    }
+    keep_picture(&dir, "cover-thumb", &bytes, date).ok()
+}
+
+/// Every game's pictures from the server: all the covers first, then everything else (also what
+/// single versions have of their own), several games at a time. One after the other, a new PC
+/// was busy with the fan games for a long time before it got to the recomps.
+/// Returns how each game went, in the order of `titles`.
+pub fn fetch_all(cfg: &Config, titles: &[crate::library::Title], status: &mut dyn FnMut(&str)) -> Vec<Result<bool>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let mut out: Vec<Result<bool>> = titles.iter().map(|_| Ok(false)).collect();
+    // the games on this PC come first, then the recomps (few, and the ones people look for)
+    let mut order: Vec<usize> = (0..titles.len()).collect();
+    order.sort_by_cached_key(|i| {
+        let t = &titles[*i];
+        let here = t.game.kind != crate::shelf::Kind::Steam && std::iter::once(&t.game).chain(&t.versions).any(|g| crate::library::is_installed(cfg, g));
+        (!here, t.game.kind != crate::shelf::Kind::Recomp)
+    });
+    let order = &order;
+    for covers in [true, false] {
+        let what = if covers { "covers" } else { "pictures" };
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                let (tx, next) = (tx.clone(), &next);
+                sc.spawn(move || {
+                    while let Some((i, t)) = { order.get(next.fetch_add(1, Relaxed)).map(|i| (*i, &titles[*i])) } {
+                        let r = if covers {
+                            fetch_one_of_many(cfg, &t.game)
+                        } else {
+                            t.versions.iter().try_fold(false, |any, v| Ok(any | crate::own::fetch(cfg, v)?)).and_then(|any| Ok(any | fetch_art(cfg, &t.game)?))
+                        };
+                        let _ = tx.send((i, r));
+                    }
+                });
+            }
+            drop(tx);
+            for (done, (i, r)) in rx.into_iter().enumerate() {
+                if done % 10 == 0 {
+                    status(&format!("{what} from the server: {done} of {}", titles.len()));
+                }
+                out[i] = r.map(|new| new | out[i].as_ref().is_ok_and(|b| *b));
+            }
+        });
+    }
+    out
+}
+
+/// Everything there is to see of one game: its pictures and screenshots, and the version's own.
+fn pictures_of(cfg: &Config, g: &Game) -> Result<()> {
+    fetch_art(cfg, g)?;
+    let mut all = vec![artwork::Shots::Game(g)];
+    if !g.version.is_empty() {
+        crate::own::fetch(cfg, g)?;
+        all.push(artwork::Shots::Version(g));
+    }
+    for s in all {
+        for name in artwork::shot_names(s) {
+            shot(cfg, s, &name)?;
+        }
+    }
+    Ok(())
+}
+
+fn fetch_one_of_many(cfg: &Config, g: &Game) -> Result<bool> {
+    match listed(&artwork::cache_dir(g)) {
+        Some(want) if !crate::pending::waiting(&g.title_id()) => bring(cfg, g, Art::Cover, &want),
+        _ => Ok(false),
+    }
 }
 
 /// After a change: this entry's info, picture list and screenshots again from the server.
@@ -1304,6 +1441,10 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
         }
     }
     db.log(&g.id, &format!("download started from the server ({} of {} files)", todo.len(), m.files.len()));
+    // its pictures come with it: a game that's on a PC has them there, also without the server
+    if let Err(e) = pictures_of(cfg, g) {
+        db.log(&g.id, &format!("not every picture came along: {e:#}"));
+    }
     let s = s.pooled();
     let system = system(cfg);
     let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &system, &g.id, f, &dst.join(&f.path), stop, on);
@@ -2197,6 +2338,102 @@ mod tests {
         // one that's really away: a few tries, then the error
         let mut n = 0;
         assert!(steady::<()>(|| { n += 1; Err(Lost("away".into()).into()) }).is_err() && n == 4);
+    }
+
+    /// A new PC: what's on screen comes at once (the small cover, then only the picture asked
+    /// for), and the job brings every game's cover before anything else.
+    #[test]
+    fn a_new_pc_gets_covers_first_and_what_is_on_screen_at_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_DATA_HOME", t.path().join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", t.path().join("config"));
+        let bytes = |f: image::ImageFormat, w: u32| {
+            let mut b = std::io::Cursor::new(vec![]);
+            image::DynamicImage::from(image::RgbImage::new(w, w)).write_to(&mut b, f).unwrap();
+            b.into_inner()
+        };
+        let (png, jpg) = (bytes(image::ImageFormat::Png, 40), bytes(image::ImageFormat::Jpeg, 4));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let (seen, big, small) = (asked.clone(), png.clone(), jpg.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let (mut code, mut body) = ("200 OK", b"Steam-Fan-Server".to_vec());
+                if first.contains("/api/art") {
+                    seen.lock().unwrap().push(first.split("id=").nth(1).unwrap().split(' ').next().unwrap().replace("recomp%3AZelda%2F", ""));
+                    body = if first.contains("kind=thumb") { small.clone() } else { big.clone() };
+                    if first.contains("Broken") {
+                        (code, body) = ("404 Not Found", b"no such picture".to_vec());
+                    }
+                }
+                write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                c.write_all(&body).unwrap();
+            }
+        });
+        let dir = |n: &str| t.path().join(n).to_string_lossy().into_owned();
+        let cfg = Config { shelf: dir("none"), recomp_local: dir("Recomps"), fan_local: dir("Fan"), nonsteam_local: dir("Non"), rom_local: dir("Roms"), steam_root: dir("Steam"), servers: vec![base], ..Default::default() };
+        forget();
+        let game = |n: &str| Game {
+            id: format!("recomp:Zelda/{n}"), kind: crate::shelf::Kind::Recomp, rel: format!("Zelda/{n}"), system: String::new(), name: n.into(), version: String::new(),
+            group: "Zelda".into(), program: "game.exe".into(), platform: crate::Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+        };
+        const DATE: i64 = 1_700_000_000;
+        let known = |n: &str| {
+            let d = artwork::cache_dir(&game(n));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(REMOTE_ART), serde_json::to_string(&[(Art::Cover, DATE), (Art::Logo, DATE)]).unwrap()).unwrap();
+            d
+        };
+        let take = || std::mem::take(&mut *asked.lock().unwrap());
+
+        // on screen: the small cover, once
+        let (g, d) = (game("One"), known("One"));
+        let p = small_cover(&cfg, &g).unwrap();
+        assert_eq!((fs::read(&p).unwrap(), crate::shelf::mtime(&p) / 1_000_000_000), (jpg.clone(), DATE));
+        assert_eq!(small_cover(&cfg, &g), Some(p.clone()));
+        assert_eq!(take(), ["One&kind=thumb"]);
+        // its page: the logo, and nothing else
+        assert!(fetch_one(&cfg, &g, Art::Logo).unwrap());
+        assert!(!fetch_one(&cfg, &g, Art::Logo).unwrap());
+        assert!(!fetch_one(&cfg, &g, Art::Hero).unwrap(), "the server has none");
+        assert_eq!(take(), ["One&kind=logo"]);
+        // the cover itself: the small one that came before still fits it
+        assert!(fetch_one(&cfg, &g, Art::Cover).unwrap());
+        assert_eq!((artwork::thumb(&g), small_cover(&cfg, &g)), (Some(p.clone()), None));
+        assert_eq!(fs::read(&p).unwrap(), jpg);
+        take();
+        // a game nothing was heard about: left as it is
+        let own = artwork::cache_dir(&game("Mine"));
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("cover.png"), &png).unwrap();
+        assert!(!fetch_one(&cfg, &game("Mine"), Art::Cover).unwrap() && !fetch_art(&cfg, &game("Mine")).unwrap() && own.join("cover.png").is_file());
+
+        // all of them: the covers come first, and one that fails doesn't stop the others
+        for n in ["Two", "Three", "Broken", "Four"] {
+            known(n);
+        }
+        let titles = crate::library::titles(["One", "Two", "Three", "Broken", "Four"].map(game).to_vec());
+        let got = fetch_all(&cfg, &titles, &mut |_| {});
+        assert_eq!(got.iter().map(|r| r.as_ref().ok().copied()).collect::<Vec<_>>(), [Some(false), Some(true), Some(true), None, Some(true)]);
+        let order = take();
+        let last_cover = order.iter().rposition(|a| a.contains("kind=cover") && !a.contains("Broken")).unwrap();
+        let first_logo = order.iter().position(|a| a.contains("kind=logo")).unwrap();
+        assert!(last_cover < first_logo, "{order:?}");
+        // a picture the server took away goes
+        fs::write(d.join(REMOTE_ART), "[]").unwrap();
+        assert!(fetch_art(&cfg, &g).unwrap() && artwork::local(&g, Art::Cover).is_none() && !p.exists());
+        std::env::remove_var("XDG_DATA_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
     }
 
     /// A server that's too busy to answer isn't an old one: asked again, and what it said before counts.

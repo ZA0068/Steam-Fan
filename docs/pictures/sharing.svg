@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">Your own PC and a guest's PC</title>
+  <desc id="d">Your own PC is paired with a 6-digit code and can change the shelf. A guest's PC is paired with the guest code: it can only download and play, and its saves stay there.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a46d68f" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#46d68f"/></marker><marker id="a5a9dff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#5a9dff"/></marker>
+  </defs>
+  <rect width="1200" height="620" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="50" width="320" height="210" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="200.0" y="122.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🔑</text>
+  <text x="200.0" y="170" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Hard: your own PCs</text>
+  <text x="200.0" y="206" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">paired with a</text>
+  <text x="200.0" y="236" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">6-digit code</text>
+  <rect class="card" x="465" y="50" width="270" height="210" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="600.0" y="122.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🗄️</text>
+  <text x="600.0" y="170" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">The shelf</text>
+  <text x="600.0" y="206" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">your NAS</text>
+  <rect class="card" x="840" y="50" width="320" height="210" rx="20" fill="#ff8fb8" fill-opacity=".11" stroke="#ff8fb8" stroke-width="2.5"/>
+  <text x="1000.0" y="122.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🎟️</text>
+  <text x="1000.0" y="170" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Soft: a guest's PC</text>
+  <text x="1000.0" y="206" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">paired with the</text>
+  <text x="1000.0" y="236" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">guest code</text>
+  <path d="M456 125H376" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <path d="M370 195H450" fill="none" stroke="#46d68f" stroke-width="5" stroke-linecap="round" marker-end="url(#a46d68f)"/>
+  <text x="413" y="104" font-size="19" fill="#5a9dff" font-weight="700" text-anchor="middle">games</text>
+  <text x="413" y="230" font-size="19" fill="#46d68f" font-weight="700" text-anchor="middle">saves</text>
+  <path d="M745 155H825" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <text x="787" y="134" font-size="19" fill="#5a9dff" font-weight="700" text-anchor="middle">games</text>
+  <rect class="card" x="40" y="300" width="540" height="270" rx="20" fill="#46d68f" fill-opacity=".09" stroke="#46d68f" stroke-opacity=".5" stroke-width="2"/>
+  <text x="80" y="357" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">✅ Download and play</text>
+  <text x="80" y="413" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">✅ Add, rename, delete games</text>
+  <text x="80" y="469" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">✅ Saves go to the shelf</text>
+  <text x="80" y="525" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">✅ Your Steam games too</text>
+  <rect class="card" x="620" y="300" width="540" height="270" rx="20" fill="#ff8fb8" fill-opacity=".09" stroke="#ff8fb8" stroke-opacity=".5" stroke-width="2"/>
+  <text x="660" y="357" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">✅ Download and play</text>
+  <text x="660" y="413" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">⛔ Can't change the shelf</text>
+  <text x="660" y="469" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">💾 Saves stay on that PC</text>
+  <text x="660" y="525" font-size="25" fill="#ffffff" font-weight="600" text-anchor="start">⛔ No Steam games</text>
+</svg>

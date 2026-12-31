@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 96" role="img" aria-labelledby="t" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">NAS: Docker</title>
+  <rect width="300" height="96" rx="22" fill="#0f1d36"/>
+  <rect class="card" x="2" y="2" width="296" height="92" rx="20" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-width="3"/>
+  <text x="24" y="62" font-size="40">🗄️</text>
+  <text x="86" y="45" font-size="26" font-weight="700" fill="#ffffff">NAS</text>
+  <text x="86" y="72" font-size="18" fill="#c9d6ee">Docker</text>
+</svg>

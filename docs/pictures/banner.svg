@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-labelledby="t" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">Steam-Fan: all your games in one place at home, and all of them in Steam</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1424"/><stop offset=".55" stop-color="#1c3f7a"/><stop offset="1" stop-color="#5b3fa8"/></linearGradient>
+    <linearGradient id="blade" gradientUnits="userSpaceOnUse" x1="150" y1="150" x2="150" y2="30">
+      <stop offset="0" stop-color="#0b2a5c"/>
+      <stop offset="1" stop-color="#2a6bb3"/>
+    </linearGradient>
+    <radialGradient id="hub" cx="0.38" cy="0.32" r="0.8">
+      <stop offset="0" stop-color="#3a72b4"/>
+      <stop offset="1" stop-color="#0a2250"/>
+    </radialGradient>
+    
+    <g id="arm">
+      
+      <path d="M 124 158
+               C 104 128 100 96 116 70
+               A 38 38 0 0 1 186 66
+               C 170 92 168 118 176 140 Z" fill="url(#blade)"/>
+      
+      <circle cx="150" cy="62" r="36" fill="#002c64"/>
+      <circle cx="150" cy="62" r="23" fill="#ffffff"/>
+      <circle cx="150" cy="62" r="11" fill="#22366c"/>
+    </g>
+  </defs>
+  <rect width="1200" height="300" rx="28" fill="url(#sky)"/>
+  <circle cx="210" cy="150" r="122" fill="#fff"/>
+  <g transform="translate(108 45) scale(.68)"><g transform="translate(0 22)">
+  <use href="#arm"/>
+  <use href="#arm" transform="rotate(120 150 150)"/>
+  <use href="#arm" transform="rotate(240 150 150)"/>
+  
+  <circle cx="150" cy="150" r="40" fill="#ffffff"/>
+  <circle cx="150" cy="150" r="34" fill="url(#hub)"/>
+  <circle cx="150" cy="150" r="19" fill="#ffffff"/>
+  <circle cx="150" cy="150" r="9" fill="#002c64"/>
+  </g></g>
+  <text x="390" y="112" font-size="74" font-weight="800" fill="#fff">Steam-Fan</text>
+  <text x="394" y="160" font-size="27" fill="#d5e2f8">All your games in one place, and all of them in Steam</text>
+  <rect x="392" y="196" width="245" height="50" rx="25" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-width="2"/><text x="514.5" y="228" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">🗄️ one shelf at home</text><rect x="652" y="196" width="225" height="50" rx="25" fill="#46d68f" fill-opacity=".2" stroke="#46d68f" stroke-width="2"/><text x="764.5" y="228" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">▶️ Play from Steam</text><rect x="892" y="196" width="265" height="50" rx="25" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-width="2"/><text x="1024.5" y="228" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">💾 saves that follow you</text>
+</svg>

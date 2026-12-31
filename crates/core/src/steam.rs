@@ -74,22 +74,65 @@ pub fn installed(steam_root: &Path, appid: u32) -> Option<(PathBuf, Manifest)> {
     })
 }
 
+/// Is Steam installed in this folder?
+pub fn found(steam_root: &Path) -> bool {
+    ["steam.exe", "steamapps", "userdata", "config"].iter().any(|p| steam_root.join(p).exists())
+}
+
+/// A Steam account that signed in on this PC.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Account {
+    /// The 64-bit Steam id, as Steam's own pages give it.
+    pub id: u64,
+    pub name: String,
+}
+
+/// 64-bit ids are this plus the account's number, which its folder in `userdata` is called.
+const FIRST_ID: u64 = 76_561_197_960_265_728;
+
+/// The account that signed in to Steam last on this PC: every PC has its own.
+pub fn account(steam_root: &Path) -> Option<Account> {
+    let t = vdf::text_load(&fs::read_to_string(steam_root.join("config/loginusers.vdf")).ok()?).ok()?;
+    let users = t.block("users")?.0.iter().filter_map(|(id, v)| match v {
+        TValue::Block(b) => Some((id.parse::<u64>().ok().filter(|i| *i > FIRST_ID)?, b)),
+        _ => None,
+    });
+    let (id, b) = users.max_by_key(|(_, b)| (b.str("MostRecent") == Some("1"), b.str("timestamp").and_then(|t| t.parse::<u64>().ok())))?;
+    let name = b.str("PersonaName").filter(|n| !n.is_empty()).or_else(|| b.str("AccountName")).unwrap_or("").to_string();
+    Some(Account { id, name })
+}
+
 /// The config folder of the Steam user who logged in last.
 pub fn user_config_dir(steam_root: &Path) -> Result<PathBuf> {
     let ud = steam_root.join("userdata");
+    if !found(steam_root) {
+        bail!(
+            "Steam wasn't found on this PC (looked in {}). Install Steam and sign in with your own account; if it's \
+             installed somewhere else, put its folder into Settings > This PC > Steam folder",
+            steam_root.display()
+        );
+    }
+    // several accounts on this PC: the one that uses Steam now
+    if let Some(dir) = account(steam_root).map(|a| ud.join((a.id - FIRST_ID).to_string())).filter(|d| d.is_dir()) {
+        let p = dir.join("config");
+        fs::create_dir_all(&p)?;
+        return Ok(p);
+    }
     let best = fs::read_dir(&ud)
-        .with_context(|| format!("no Steam users in {}; start Steam once and log in", ud.display()))?
+        .context(NOBODY)?
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
             n.chars().all(|c| c.is_ascii_digit()) && n != "0"
         })
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-        .context("no Steam user found; start Steam once and log in")?;
+        .context(NOBODY)?;
     let p = best.path().join("config");
     fs::create_dir_all(&p)?;
     Ok(p)
 }
+
+const NOBODY: &str = "nobody has signed in to Steam on this PC yet: open Steam, sign in with your own account, then try again";
 
 /// Steam's id for a non-Steam shortcut.
 pub fn shortcut_appid(exe: &str, name: &str) -> u32 {
@@ -360,22 +403,27 @@ pub fn sync_shortcuts_renamed(
     Ok(report)
 }
 
+/// Steam's non-Steam games on this PC.
+fn entries(cfg: &Config) -> Vec<BMap> {
+    let read = || {
+        let b = fs::read(user_config_dir(&cfg.steam_root()).ok()?.join("shortcuts.vdf")).ok()?;
+        let sc = vdf::binary_load(&b).ok()?;
+        Some(sc.map("shortcuts")?.0.iter().filter_map(|(_, v)| if let BValue::Map(e) = v { Some(e.clone()) } else { None }).collect())
+    };
+    read().unwrap_or_default()
+}
+
 /// The shortcut ids Steam-Fan made, by game id (to start a game from the app).
 pub fn shortcut_ids(cfg: &Config) -> std::collections::HashMap<String, u32> {
-    let mut out = std::collections::HashMap::new();
-    let Ok(dir) = user_config_dir(&cfg.steam_root()) else { return out };
-    let Ok(b) = fs::read(dir.join("shortcuts.vdf")) else { return out };
-    let Ok(sc) = vdf::binary_load(&b) else { return out };
-    if let Some(list) = sc.map("shortcuts") {
-        for (_, v) in &list.0 {
-            if let BValue::Map(e) = v {
-                if let Some(id) = id_from_launch(e.str("LaunchOptions")) {
-                    out.insert(id, e.i32("appid").unwrap_or(0) as u32);
-                }
-            }
-        }
-    }
-    out
+    entries(cfg).iter().filter_map(|e| Some((id_from_launch(e.str("LaunchOptions"))?, e.i32("appid").unwrap_or(0) as u32))).collect()
+}
+
+/// Can Windows start this entry? It starts nothing whose "Start in" folder isn't there (up to
+/// 0.6.0 that was the game's folder, which only comes with the first Play), or whose program is
+/// gone (Steam-Fan was installed somewhere else since). Updating Steam's library puts it right.
+pub fn can_start(cfg: &Config, appid: u32) -> bool {
+    let there = |e: &BMap, k: &str| Path::new(e.str(k).trim_matches('"')).exists();
+    entries(cfg).iter().filter(|e| e.i32("appid").unwrap_or(0) as u32 == appid).all(|e| there(e, "StartDir") && there(e, "Exe"))
 }
 
 #[cfg(test)]
@@ -453,6 +501,63 @@ mod tests {
         fs::write(dir.join("shortcuts.vdf"), vdf::binary_dump(&all)).unwrap();
         let r = sync_shortcuts_renamed(&cfg, &want, &renames, true, true).unwrap();
         assert_eq!((r.added.len(), r.updated.len(), r.removed), (0, 0, vec![ids[2].to_string()]));
+    }
+
+    /// Every PC has its own Steam: its account is found, and where nobody signed in (or Steam
+    /// isn't installed) it says so.
+    #[test]
+    fn this_pcs_own_steam() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("Steam");
+        let no = || format!("{:#}", user_config_dir(&root).unwrap_err());
+        assert!(!found(&root) && no().contains("wasn't found"), "{}", no());
+        fs::create_dir_all(root.join("config")).unwrap();
+        assert!(found(&root) && no().contains("nobody has signed in"), "{}", no());
+        fs::create_dir_all(root.join("userdata/0")).unwrap();
+        assert!(no().contains("nobody has signed in"));
+        assert_eq!(account(&root), None);
+
+        // two accounts share the PC: the one signed in now, whichever folder was written last
+        fs::create_dir_all(root.join("userdata/11")).unwrap();
+        fs::create_dir_all(root.join("userdata/22")).unwrap();
+        let users = |recent: [&str; 2]| {
+            let one = |n: u64, name: &str, r: &str, at: u32| format!("\"{}\"\n{{\n\"AccountName\" \"x\"\n\"PersonaName\" \"{name}\"\n{r}\n\"timestamp\" \"{at}\"\n}}\n", FIRST_ID + n);
+            fs::write(root.join("config/loginusers.vdf"), format!("\"users\"\n{{\n{}{}}}\n", one(11, "Anna", recent[0], 200), one(22, "Bo", recent[1], 100))).unwrap();
+        };
+        users(["\"MostRecent\" \"0\"", "\"MostRecent\" \"1\""]);
+        assert_eq!(account(&root).unwrap(), Account { id: FIRST_ID + 22, name: "Bo".into() });
+        assert_eq!(user_config_dir(&root).unwrap(), root.join("userdata/22/config"));
+        // Steam doesn't always say which: the later one
+        users(["", ""]);
+        assert_eq!(account(&root).unwrap().name, "Anna");
+        assert_eq!(user_config_dir(&root).unwrap(), root.join("userdata/11/config"));
+    }
+
+    /// An entry whose folder or program isn't there needs Steam's library updated first.
+    #[test]
+    fn entries_windows_refuses() {
+        let t = tempfile::tempdir().unwrap();
+        let s = |p: &str| t.path().join(p).to_string_lossy().into_owned();
+        let cfg = Config { steam_root: s("steam"), ..Default::default() };
+        fs::create_dir_all(t.path().join("steam/userdata/1/config")).unwrap();
+        fs::write(t.path().join("steam-fan.exe"), "").unwrap();
+        let put = |exe: &str, dir: &str| {
+            let mut e = BMap::default();
+            e.set("appid", BValue::I32(5));
+            for (k, v) in [("Exe", quote(&s(exe))), ("StartDir", quote(&s(dir))), ("LaunchOptions", "launch \"fan:a\"".into())] {
+                e.set(k, BValue::Str(v));
+            }
+            let mut all = BMap::default();
+            all.map_mut("shortcuts").set("0", BValue::Map(e));
+            fs::write(t.path().join("steam/userdata/1/config/shortcuts.vdf"), vdf::binary_dump(&all)).unwrap();
+        };
+        put("steam-fan.exe", "games/not here yet");
+        assert_eq!(shortcut_ids(&cfg)["fan:a"], 5);
+        assert!(!can_start(&cfg, 5));
+        put("old/steam-fan.exe", "steam");
+        assert!(!can_start(&cfg, 5));
+        put("steam-fan.exe", "steam");
+        assert!(can_start(&cfg, 5));
     }
 
     #[test]

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">How Steam-Fan works</title>
+  <desc id="d">New games go from the stores to the shelf, your NAS. Press Play and a game goes from the shelf to your PC. Its saves go back to the shelf. Steam games also come straight from Steam.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a46d68f" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#46d68f"/></marker><marker id="a5a9dff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#5a9dff"/></marker><marker id="ab993ff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#b993ff"/></marker><marker id="af7b955" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f7b955"/></marker>
+  </defs>
+  <rect width="1200" height="640" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="150" width="270" height="260" rx="20" fill="#f7b955" fill-opacity=".11" stroke="#f7b955" stroke-width="2.5"/>
+  <text x="175.0" y="222.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🏬</text>
+  <text x="175.0" y="270" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">The stores</text>
+  <text x="175.0" y="306" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">Steam, GitHub,</text>
+  <text x="175.0" y="336" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">fan game sites,</text>
+  <text x="175.0" y="366" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">SteamGridDB</text>
+  <rect class="card" x="450" y="50" width="300" height="430" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="600.0" y="131.04" font-size="64" fill="#c9d6ee" font-weight="400" text-anchor="middle">🗄️</text>
+  <text x="600.0" y="180" font-size="32" fill="#ffffff" font-weight="700" text-anchor="middle">The shelf</text>
+  <text x="600.0" y="216" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">your NAS, at home</text>
+  <rect class="card" x="472" y="246" width="256" height="46" rx="23.0" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="600.0" y="276.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🎮 every game</text>
+  <rect class="card" x="472" y="301" width="256" height="46" rx="23.0" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="600.0" y="331.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">💾 all your saves</text>
+  <rect class="card" x="472" y="356" width="256" height="46" rx="23.0" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="600.0" y="386.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">⏪ earlier saves</text>
+  <rect class="card" x="472" y="411" width="256" height="46" rx="23.0" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="600.0" y="441.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🖼️ covers and pictures</text>
+  <rect class="card" x="890" y="150" width="270" height="260" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="1025.0" y="222.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">💻</text>
+  <text x="1025.0" y="270" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Your PC</text>
+  <text x="1025.0" y="306" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">only the games</text>
+  <text x="1025.0" y="336" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">you're playing</text>
+  <text x="1025.0" y="366" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">right now</text>
+  <path d="M322 280H434" fill="none" stroke="#f7b955" stroke-width="5" stroke-linecap="round" marker-end="url(#af7b955)"/>
+  <text x="380" y="238" font-size="19" fill="#f7b955" font-weight="600" text-anchor="middle">new games</text>
+  <text x="380" y="262" font-size="19" fill="#f7b955" font-weight="600" text-anchor="middle">and updates</text>
+  <path d="M762 240H874" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <text x="820" y="222" font-size="20" fill="#5a9dff" font-weight="700" text-anchor="middle">▶️ Play</text>
+  <path d="M878 330H766" fill="none" stroke="#46d68f" stroke-width="5" stroke-linecap="round" marker-end="url(#a46d68f)"/>
+  <text x="820" y="366" font-size="20" fill="#46d68f" font-weight="700" text-anchor="middle">💾 saves</text>
+  <path d="M175 424C175 570 300 548 600 548S1025 570 1025 428" fill="none" stroke="#b993ff" stroke-width="5" stroke-linecap="round" stroke-dasharray="2 13" marker-end="url(#ab993ff)"/>
+  <text x="600" y="600" font-size="22" fill="#b993ff" font-weight="600" text-anchor="middle">🟪 Steam games can also come straight from Steam, as always</text>
+</svg>

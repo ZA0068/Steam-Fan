@@ -117,9 +117,21 @@
       await api.setSecret(name, keys[name]);
       keys[name] = "";
       await load();
-      saved = "Key saved";
-      setTimeout(() => (saved = ""), 2500);
+      saved = "Saved";
+      if (name !== "STEAMGRIDDB_API_KEY" && s.keys.STEAM_API_KEY.masked) await tryKey();
+      else setTimeout(() => (saved = ""), 2500);
     } catch (e) {
+      error = String(e);
+    }
+  }
+  // does Steam take this PC's own key?
+  async function tryKey() {
+    saved = "Asking Steam…";
+    try {
+      const n = await api.steamKeyCheck();
+      saved = n ? `The key works: ${n} games in this Steam account.` : "Steam takes the key, but shows no games for this Steam id. Is it the same account's?";
+    } catch (e) {
+      saved = "";
       error = String(e);
     }
   }
@@ -127,6 +139,7 @@
     error = "";
     try {
       await api.saveSettings($state.snapshot(c));
+      api.shelfReachable(c.shelf).then((r) => (reachable = r));
       onsaved();
     } catch (e) {
       error = String(e);
@@ -134,11 +147,15 @@
   }
   const words = (a) => a.map((w) => (w.includes(" ") ? `"${w}"` : w)).join(" ");
   const split = (t) => (t.match(/"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^"|"$/g, ""));
-  const keyInfo = [
-    { name: "STEAMGRIDDB_API_KEY", label: "SteamGridDB API key", help: "Covers, banners, logos and icons.", link: "https://www.steamgriddb.com/profile/preferences/api" },
-    { name: "STEAM_API_KEY", label: "Steam Web API key", help: "Optional: list owned games that aren't archived yet.", link: "https://steamcommunity.com/dev/apikey" },
-    { name: "STEAM_ID", label: "Steam id (64-bit)", help: "Optional, with the key above." },
-  ];
+  const steamKeys = $derived([
+    { name: "STEAM_API_KEY", label: "Steam Web API key", help: "Of the Steam account used on this PC.", link: "https://steamcommunity.com/dev/apikey" },
+    { name: "STEAM_ID", label: "Steam id (64-bit)", help: s?.steam.id ? `Leave it empty: this PC's account (${s.steam.id}) is used.` : "Of the same account as the key." },
+  ]);
+  const gridKey = $derived({
+    name: "STEAMGRIDDB_API_KEY", label: "SteamGridDB API key", link: "https://www.steamgriddb.com/profile/preferences/api",
+    help: s?.guest ? "Not needed on a guest PC: the pictures come from the shelf, with the games." : "Covers, banners, logos and icons.",
+  });
+  const keyInfo = $derived(s?.guest ? [...steamKeys, gridKey] : [gridKey, ...steamKeys]);
 </script>
 
 <div class="page">
@@ -221,14 +238,20 @@
       {#if !s.guest}
       <section>
         <h3>Shelf</h3>
-        <p class="muted">Where all your games are stored: the NAS share mounted on this PC, or any folder.</p>
+        {#if c.servers.length}
+          <p class="muted">You don't need this: your games come from Steam-Fan-Server (above). It's only used when the server doesn't answer{#if s.os === "linux"}, and for Steam games from the shelf{/if}.</p>
+        {:else if s.os === "windows"}
+          <p class="muted">Do you have Steam-Fan-Server? Then pair this PC above and leave this as it is. Without it: the folder all your games are stored in, on this PC or on a NAS (like <span class="mono">{"\\\\NAS\\steam-games"}</span>).</p>
+        {:else}
+          <p class="muted">Where all your games are stored: the NAS share mounted on this PC, or any folder.</p>
+        {/if}
         <div class="line">
           <input class="input" bind:value={c.shelf} />
           <button class="btn" onclick={() => browse("shelf")}>Browse…</button>
         </div>
         <div class="line small">
-          <button class="btn small" onclick={() => (c.shelf = "/mnt/nas-games")}>NAS (/mnt/nas-games)</button>
-          <button class="btn small" onclick={() => (c.shelf = "~/Games/Shelf")}>Folder on this PC</button>
+          {#if s.os === "linux"}<button class="btn small" onclick={() => (c.shelf = "/mnt/nas-games")}>NAS (/mnt/nas-games)</button>{/if}
+          <button class="btn small" onclick={() => (c.shelf = s.own_shelf)}>Folder on this PC</button>
           <span class="pill"><span class="dot" class:good={reachable} class:bad={reachable === false}></span>{reachable ? "reachable" : "not reachable"}</span>
         </div>
       </section>
@@ -238,10 +261,14 @@
 
       <Appearance />
 
-      {#if !s.guest}
       <section>
-        <h3>API keys</h3>
-        <p class="muted">Kept in <span class="mono">{s.secrets_path}</span>, readable only by you. An environment variable with the same name takes priority.</p>
+        <h3>Steam and API keys</h3>
+        <p>
+          {#if !s.steam.found}<span class="dot warn"></span> Steam wasn't found on this PC. {#if s.os !== "linux"}Games start without it. To have them in Steam, install{:else}Install{/if} Steam and sign in with your own account; if it's already there, put its folder into <b>Steam folder</b> below.
+          {:else if !s.steam.id}<span class="dot warn"></span> Nobody has signed in to Steam on this PC yet. {#if s.os !== "linux"}Games start without it. To have them in Steam, open{:else}Open{/if} Steam and sign in with your own account.
+          {:else}<span class="dot good"></span> Games start through this PC's own Steam, signed in as <b>{s.steam.name || s.steam.id}</b>. No key is needed for that.{/if}
+        </p>
+        <p class="muted">Every PC has its own keys: they stay on this PC, are never sent to the shelf, and other PCs don't get them. All of them are optional{#if s.guest}, and none of them shows your own Steam library here: Steam-Fan only lists the shelf's games{/if}. Kept in <span class="mono">{s.secrets_path}</span>{#if s.os !== "windows"}, readable only by you{/if}. An environment variable with the same name takes priority.</p>
         {#each keyInfo as k}
           {@const cur = s.keys[k.name]}
           <div class="key">
@@ -257,9 +284,9 @@
             </div>
           </div>
         {/each}
+        {#if s.keys.STEAM_API_KEY.masked}<button class="btn" onclick={() => { error = ""; tryKey(); }}>Test the Steam key</button>{/if}
         {#if saved}<p class="good">{saved}</p>{/if}
       </section>
-      {/if}
 
       <section>
         <h3>This PC</h3>
@@ -269,12 +296,14 @@
           <label class="field"><span>Recomps go to</span><input class="input" bind:value={c.recomp_local} /></label>
           <label class="field"><span>Emulator games go to</span><input class="input" bind:value={c.rom_local} /></label>
           <label class="field"><span>Steam folder</span><input class="input" bind:value={c.steam_root} /></label>
-          <label class="field"><span>Proton for Windows games (Linux)</span><input class="input" bind:value={c.proton} placeholder="empty: Steam's default" /></label>
-          <label class="field"><span>Wine for Windows games (Mac)</span><input class="input mono" value={words(c.wine)} oninput={(ev) => (c.wine = split(ev.target.value))} placeholder="empty: CrossOver bottle Steam-Fan, else wine" /></label>
-          <label class="field"><span>Extra settings for Windows games (Linux)</span><input class="input mono" value={words(c.windows_env ?? [])} oninput={(ev) => (c.windows_env = split(ev.target.value))} placeholder="e.g. PROTON_ENABLE_WAYLAND=1" /></label>
-          <label class="field check"><input type="checkbox" bind:checked={c.gamescope} /><span>Start Windows games in <b>gamescope</b> (Linux): the game always gets focus and shows its picture. Needs <span class="mono">gamescope</span> installed.</span></label>
+          {#if s.os === "linux"}<label class="field"><span>Proton for Windows games</span><input class="input" bind:value={c.proton} placeholder="empty: Steam's default" /></label>{/if}
+          {#if s.os !== "windows"}<label class="field"><span>Wine for Windows games{s.os === "linux" ? " (Mac)" : ""}</span><input class="input mono" value={words(c.wine)} oninput={(ev) => (c.wine = split(ev.target.value))} placeholder="empty: CrossOver bottle Steam-Fan, else wine" /></label>{/if}
+          {#if s.os === "linux"}
+          <label class="field"><span>Extra settings for Windows games</span><input class="input mono" value={words(c.windows_env ?? [])} oninput={(ev) => (c.windows_env = split(ev.target.value))} placeholder="e.g. PROTON_ENABLE_WAYLAND=1" /></label>
+          <label class="field check"><input type="checkbox" bind:checked={c.gamescope} /><span>Start Windows games in <b>gamescope</b>: the game always gets focus and shows its picture. Needs <span class="mono">gamescope</span> installed.</span></label>
+          {/if}
         </div>
-        <p class="faint small">Game windows that stay hidden, freeze until you click elsewhere, or don't take the keyboard (Plasma or GNOME on Wayland, especially with NVIDIA): try <span class="mono">PROTON_ENABLE_WAYLAND=1</span> first (Proton 10 or newer), else gamescope.</p>
+        {#if s.os === "linux"}<p class="faint small">Game windows that stay hidden, freeze until you click elsewhere, or don't take the keyboard (Plasma or GNOME on Wayland, especially with NVIDIA): try <span class="mono">PROTON_ENABLE_WAYLAND=1</span> first (Proton 10 or newer), else gamescope.</p>{/if}
       </section>
 
       <Updates {update} onauto={(on) => (c.auto_update = on)} />

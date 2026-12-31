@@ -292,7 +292,7 @@ fn clicked(app: &AppHandle, id: &str) {
                 // off the menu's thread: finding the game in Steam reads its library
                 let (app, game) = (app.clone(), game.to_string());
                 std::thread::spawn(move || {
-                    match crate::play(app.clone(), game) {
+                    match crate::play(app.clone(), game, None) {
                         Ok(true) => {}
                         Ok(false) => {
                             show(&app);

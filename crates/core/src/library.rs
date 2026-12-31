@@ -491,7 +491,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             id: g.title_id(),
             name: title_of(g),
             exe: bin.to_string_lossy().into_owned(),
-            start_dir: local.to_string_lossy().into_owned(),
+            start_dir: start_in(&bin, &local, crate::platform::LINUX),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
             tag: shown_group(g),
             icon,
@@ -502,7 +502,7 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             id: g.title_id(),
             name: title_of(g),
             exe: bin.to_string_lossy().into_owned(),
-            start_dir: local.to_string_lossy().into_owned(),
+            start_dir: start_in(&bin, &local, false),
             launch_options: steam::launch_options(&bin, &g.title_id(), false),
             tag: shown_group(g),
             icon,
@@ -523,6 +523,15 @@ pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
             })
         }
     }
+}
+
+/// The folder Steam starts Steam-Fan in for a game. The game's own folder only comes with the
+/// first Play (and can be a single file); Windows doesn't start a program in a folder that isn't
+/// there, so nothing would happen. Steam-Fan's own folder always is, and Steam-Fan starts the game
+/// in the game's. Steam on Linux takes another folder by itself: entries there stay as they are.
+fn start_in(bin: &Path, local: &Path, linux: bool) -> String {
+    let dir = if linux { local } else { bin.parent().unwrap_or(local) };
+    dir.to_string_lossy().into_owned()
 }
 
 #[derive(Debug, Default)]
@@ -935,10 +944,12 @@ pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bo
     if cfg.server_mode() {
         let mut rep = ArtReport::default();
         status("artwork from the server");
-        let games: Vec<Game> = titles(games.to_vec()).into_iter().map(|t| t.game).collect();
+        let ts = titles(games.to_vec());
+        let got = crate::remote::fetch_all(cfg, &ts, &mut status);
+        let games: Vec<Game> = ts.into_iter().map(|t| t.game).collect();
         let mut in_step = vec![];
-        for g in &games {
-            match crate::remote::fetch_art(cfg, g) {
+        for (g, got) in games.iter().zip(got) {
+            match got {
                 Ok(new) => {
                     rep.copied += new as usize;
                     in_step.push(g);

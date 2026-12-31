@@ -1,5 +1,7 @@
 # Emulators
 
+**📑 Index:** [Setting it up](#setting-it-up) · [System files (keys, firmware, BIOS)](#system-files-keys-firmware-bios) · [Where things are](#where-things-are) · [Updates and DLC](#updates-and-dlc) · [When a game stops](#when-a-game-stops) · [Controllers](#controllers) · [Steam Link (phone, tablet, TV)](#steam-link-phone-tablet-tv)
+
 Emulator games live in `roms/<system>/` on the shelf, for example `roms/wiiu/`, `roms/switch/Games/` or `roms/ps2/`. They show up in Steam like any other game. When you press Play, Steam-Fan:
 
 1. copies the game to this PC if it isn't there yet;

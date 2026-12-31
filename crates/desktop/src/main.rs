@@ -17,6 +17,7 @@ use steam_fan_core::archive;
 use steam_fan_core::artwork::{self, Art};
 use steam_fan_core::config::secrets;
 use steam_fan_core::steam::{self, Manifest};
+use steam_fan_core::into_steam::How;
 use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, trash, transfer, windows, Config, Db, Game, Kind, Platform};
 use tauri::{Emitter, Manager, State};
 
@@ -157,6 +158,8 @@ struct LibraryView {
     configured: bool,
     /// this PC only gets games (`Config::guest`)
     guest: bool,
+    /// "linux", "windows" or "macos": on Linux, Windows games need Steam (Proton)
+    os: &'static str,
 }
 
 fn stamp(p: &std::path::Path) -> Option<u64> {
@@ -171,8 +174,7 @@ const ART: &str = if cfg!(windows) { "http://art.localhost" } else { "art://loca
 /// carrying the file's date, so a changed picture is loaded again.
 fn shown_view(shown: &steam_fan_core::own::Shown, title_id: &str, version: Option<&str>) -> ArtView {
     let url = |a: Art| -> Option<String> {
-        let (p, from) = shown.pick(version, a)?;
-        let ver = stamp(&p)?;
+        let steam_fan_core::own::Picture { date: ver, from, .. } = shown.pick(version, a)?;
         Some(match from {
             Some(folder) => format!("{ART}/{}/{}?own={}&v={ver}", encode(title_id), a.name(), encode(&folder)),
             None => format!("{ART}/{}/{}?v={ver}", encode(title_id), a.name()),
@@ -267,12 +269,13 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
         drop(d);
         let local = local_manifests(&cfg);
         let mut ids = steam_ids(&cfg);
+        let with_server = !cfg.servers.is_empty();
         let views = library::titles(games)
             .into_iter()
             .map(|t| {
                 let pinned = t.pinned;
                 let newest_marked = t.newest_marked;
-                let shown = steam_fan_core::own::Shown::of(&t);
+                let shown = steam_fan_core::own::Shown::of(&t, with_server);
                 let tid = t.id();
                 let versions: Vec<VersionView> = t
                     .versions
@@ -408,6 +411,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
             has_sgdb_key: !artwork::sgdb_key().is_empty(),
             configured: Config::path().exists(),
             guest: cfg.guest(),
+            os: std::env::consts::OS,
         })
     })
     .await
@@ -639,7 +643,7 @@ async fn details(app: State<'_, App>, id: String, version: Option<String>) -> Re
                 let from = from.map(|f| steam_fan_core::shelf::version_label(&v.name, &f));
                 series = steam_fan_core::own::series(&t);
                 series_shots = artwork::shot_names(artwork::Shots::Game(&t.game)).len();
-                game_art = Some(shown_view(&steam_fan_core::own::Shown::of(&t), &t.id(), None));
+                game_art = Some(shown_view(&steam_fan_core::own::Shown::of(&t, !cfg.servers.is_empty()), &t.id(), None));
                 game_art_set = artwork::chosen(&cfg, &t.game);
                 (v.clone(), Some((steam_fan_core::own::effective_info(&t, &v), steam_fan_core::own::info(&v), inherited, steam_fan_core::own::arts(&v))), shots, from)
             }
@@ -1826,6 +1830,40 @@ struct SettingsView {
     paired: bool,
     /// … of a guest: it only gets games
     guest: bool,
+    steam: SteamHere,
+    /// "linux", "windows" or "macos": some settings are only for one of them
+    os: &'static str,
+    /// the shelf as a folder on this PC, for who has no NAS
+    own_shelf: String,
+}
+
+/// This PC's own Steam: what games start through.
+#[derive(Serialize)]
+struct SteamHere {
+    found: bool,
+    folder: String,
+    /// who signed in last, "" when nobody did
+    name: String,
+    /// as text: a 64-bit number is too big for the window
+    id: String,
+}
+
+fn steam_here(cfg: &Config) -> SteamHere {
+    let root = cfg.steam_root();
+    let who = steam::account(&root);
+    SteamHere {
+        found: steam::found(&root),
+        folder: root.display().to_string(),
+        name: who.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        id: who.map(|a| a.id.to_string()).unwrap_or_default(),
+    }
+}
+
+/// Try this PC's own Steam Web API key: how many games its account has.
+#[tauri::command]
+async fn steam_key_check(app: State<'_, App>) -> Res<usize> {
+    let cfg = cfg(&app);
+    blocking(move || steam_fan_core::webapi::owned_games(&cfg.steam_api_key(), &cfg.steam_id()).map(|g| g.len()).map_err(err)).await
 }
 
 #[tauri::command]
@@ -1841,15 +1879,18 @@ fn settings(app: State<'_, App>) -> SettingsView {
         keys,
         paired: !secrets::get(steam_fan_core::remote::TOKEN).is_empty(),
         guest: cfg(&app).guest(),
+        steam: steam_here(&cfg(&app)),
+        os: std::env::consts::OS,
+        own_shelf: steam_fan_core::config::own_shelf(),
     }
 }
 
 #[tauri::command]
-fn settings_save(app: State<'_, App>, config: Config) -> Res<()> {
+async fn settings_save(app: State<'_, App>, config: Config) -> Res<()> {
     config.save().map_err(err)?;
     steam_fan_core::remote::forget();
-    *app.cfg.lock().unwrap() = config;
-    Ok(())
+    *app.cfg.lock().unwrap() = config.clone();
+    blocking(move || config.start_shelf().map_err(err)).await
 }
 
 #[tauri::command]
@@ -2292,10 +2333,12 @@ fn open(target: String) {
     steam_fan_core::platform::open(&target);
 }
 
-/// Start a game through Steam. False: Steam doesn't have it yet (see `play_adding`).
+/// Start a game: through Steam, or by itself where there's no Steam (or when asked to, `direct`).
+/// False: Steam is there but doesn't have it yet (see `play_adding`).
 #[tauri::command]
-fn play(app: tauri::AppHandle, id: String) -> Res<bool> {
+fn play(app: tauri::AppHandle, id: String, direct: Option<bool>) -> Res<bool> {
     let g = find(&id)?;
+    let cfg = Config::load().map_err(err)?;
     let url = if g.kind == Kind::Steam {
         // Steam starts its own games without Steam-Fan: noted here, for "Played lately"
         if let Ok(db) = db() {
@@ -2304,11 +2347,17 @@ fn play(app: tauri::AppHandle, id: String) -> Res<bool> {
         tray::refresh(&app);
         format!("steam://rungameid/{}", g.appid)
     } else {
-        let cfg = Config::load().map_err(err)?;
-        let Some(appid) = into_steam::id_of(&steam_ids(&cfg), &g) else { return Ok(false) };
-        steam::run_url(appid)
+        let how = if direct == Some(true) { How::Direct } else { into_steam::how(&cfg, &steam_ids(&cfg), &g, steam_fan_core::platform::WINDOWS) };
+        match how {
+            How::Steam(appid) => steam::run_url(appid),
+            How::Add => return Ok(false),
+            How::Direct => {
+                into_steam::start_directly(&cfg, &g).map_err(err)?;
+                return Ok(true);
+            }
+        }
     };
-    open(url);
+    steam_fan_core::platform::ask_steam(&cfg, &url).map_err(err)?;
     Ok(true)
 }
 
@@ -2337,7 +2386,8 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
         tauri::http::Response::builder()
             .status(status)
             .header("Content-Type", mime)
-            .header("Cache-Control", "max-age=31536000")
+            // (one that couldn't be fetched is asked for again the next time)
+            .header("Cache-Control", if status == 200 { "max-age=31536000" } else { "no-store" })
             .header("Access-Control-Allow-Origin", "*")
             .body(Cow::Owned(body))
             .unwrap()
@@ -2386,10 +2436,14 @@ fn serve_art(cfg: &Config, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::
     let own = query("own");
     let (file, art) = if kind == "cover-thumb" && own.is_none() {
         let stub = stub_game(&tid);
-        if !cfg.servers.is_empty() && steam_fan_core::remote::art_stale(&stub) {
-            let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
+        let mut small = None;
+        if !cfg.servers.is_empty() {
+            small = steam_fan_core::remote::small_cover(cfg, &stub);
+            if small.is_none() {
+                let _ = steam_fan_core::remote::fetch_one(cfg, &stub, Art::Cover);
+            }
         }
-        (artwork::thumb(&stub).or_else(|| steam_store::picture(cfg, steam_store::appid(&tid)?, Art::Cover)), Some(Art::Cover))
+        (small.or_else(|| artwork::thumb(&stub)).or_else(|| steam_store::picture(cfg, steam_store::appid(&tid)?, Art::Cover)), Some(Art::Cover))
     } else {
         original_picture(cfg, &tid, &kind, own.as_deref())
     };
@@ -2459,10 +2513,10 @@ fn original_picture(cfg: &Config, tid: &str, kind: &str, own: Option<&str>) -> (
         }
         return (artwork::screenshots(&stub).into_iter().find(|p| p.file_name().map_or(false, |f| f.to_string_lossy() == name)), None);
     }
-    if with_server && steam_fan_core::remote::art_stale(&stub) {
-        let _ = steam_fan_core::remote::fetch_art(cfg, &stub);
-    }
     let a = Art::parse(kind);
+    if let (true, Some(a)) = (with_server, a) {
+        let _ = steam_fan_core::remote::fetch_one(cfg, &stub, a);
+    }
     // nothing chosen for a Steam game: Steam's own
     (a.and_then(|a| artwork::local(&stub, a).or_else(|| steam_store::picture(cfg, steam_store::appid(tid)?, a))), a)
 }
@@ -2552,7 +2606,7 @@ fn main() {
         .invoke_handler(for_guests_too(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, steam_key_check, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
             emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change,
             updates::app_update, updates::app_update_look, updates::app_update_restart, updates::app_update_auto

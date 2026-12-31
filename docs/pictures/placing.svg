@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 590" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">Placing a game softly, or moving its folder</title>
+  <desc id="d">Soft: the game is shown in another group while its folder stays where it is. Hard: the folder really moves on the shelf.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a46d68f" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#46d68f"/></marker><marker id="aff8fb8" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#ff8fb8"/></marker>
+  </defs>
+  <rect width="1200" height="590" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="40" width="540" height="430" rx="22" fill="#ff8fb8" fill-opacity=".08" stroke="#ff8fb8" stroke-opacity=".6" stroke-width="2.5"/>
+  <text x="310" y="90" font-size="28" fill="#ffffff" font-weight="700" text-anchor="middle">Soft: only place it there</text>
+  <rect class="card" x="620" y="40" width="540" height="430" rx="22" fill="#46d68f" fill-opacity=".08" stroke="#46d68f" stroke-opacity=".6" stroke-width="2.5"/>
+  <text x="890" y="90" font-size="28" fill="#ffffff" font-weight="700" text-anchor="middle">Hard: move the folder</text>
+  <rect class="card" x="70" y="124" width="215" height="190" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="177.5" y="187.84" font-size="44" fill="#c9d6ee" font-weight="400" text-anchor="middle">📁</text>
+  <text x="177.5" y="234" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Sonic</text>
+  <rect class="card" x="335" y="124" width="215" height="190" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="442.5" y="187.84" font-size="44" fill="#c9d6ee" font-weight="400" text-anchor="middle">📁</text>
+  <text x="442.5" y="234" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Classic</text>
+  <rect class="card" x="650" y="124" width="215" height="190" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="757.5" y="187.84" font-size="44" fill="#c9d6ee" font-weight="400" text-anchor="middle">📁</text>
+  <text x="757.5" y="234" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Sonic</text>
+  <rect class="card" x="915" y="124" width="215" height="190" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="1022.5" y="187.84" font-size="44" fill="#c9d6ee" font-weight="400" text-anchor="middle">📁</text>
+  <text x="1022.5" y="234" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Classic</text>
+  <rect class="card" x="85" y="246" width="185" height="48" rx="24.0" fill="#5a9dff" fill-opacity=".2" stroke="#5a9dff" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="177.5" y="277.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🎮 the game</text>
+  <rect class="card" x="350" y="246" width="185" height="48" rx="24.0" fill="#ff8fb8" fill-opacity=".2" stroke="#ff8fb8" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="442.5" y="277.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">↗ shown here</text>
+  <path d="M178 322C178 372 442 372 442 330" fill="none" stroke="#ff8fb8" stroke-width="5" stroke-linecap="round" stroke-dasharray="2 13" marker-end="url(#aff8fb8)"/>
+  <text x="310" y="402" font-size="21" fill="#ffffff" font-weight="600" text-anchor="middle">nothing moves on the shelf</text>
+  <text x="310" y="438" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">Undo it, or make it real, any time</text>
+  <rect x="665" y="246" width="185" height="48" rx="24" fill="none" stroke="#7f8fb0" stroke-width="2" stroke-dasharray="6 7"/>
+  <text x="757" y="277" font-size="20" fill="#9fb0d0" font-weight="500" text-anchor="middle">empty now</text>
+  <rect class="card" x="930" y="246" width="185" height="48" rx="24.0" fill="#46d68f" fill-opacity=".2" stroke="#46d68f" stroke-opacity=".55" stroke-width="1.5"/>
+  <text x="1022.5" y="277.2" font-size="20" fill="#ffffff" font-weight="600" text-anchor="middle">🎮 the game</text>
+  <path d="M758 322C758 372 1022 372 1022 330" fill="none" stroke="#46d68f" stroke-width="5" stroke-linecap="round" marker-end="url(#a46d68f)"/>
+  <text x="890" y="402" font-size="21" fill="#ffffff" font-weight="600" text-anchor="middle">the folder really moves</text>
+  <text x="890" y="438" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">saves, pictures and Steam entry go along</text>
+  <rect class="card" x="40" y="498" width="1120" height="60" rx="16" fill="#5a9dff" fill-opacity=".14"/>
+  <text x="600.0" y="536.0" font-size="22" fill="#ffffff" font-weight="600" text-anchor="middle">👀 Both ways, every PC and Steam show the game in its new place.</text>
+</svg>

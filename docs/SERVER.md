@@ -1,5 +1,7 @@
 # Steam-Fan-Server
 
+**📑 Index:** [Install on the DS423+](#install-on-the-ds423) · [Pair a PC](#pair-a-pc) · [Reaching it](#reaching-it) · [Settings](#settings) · [API](#api) · [The app as a client](#the-app-as-a-client)
+
 The shelf as a service. It runs in Docker on the NAS, next to the games, and does
 the heavy work so the PC app doesn't have to:
 
@@ -24,8 +26,8 @@ PC (Steam-Fan app)  ── Tailscale ─▶  NAS: steam-fan-server (Docker)  ─
    ◀──────────── game files, pictures, info ──────────────
 ```
 
-Status: **step 1 (the server) is built.** The PC app still reads the shelf through the
-mounted share until step 2 switches it to the server. Both can run at the same time.
+The app gets everything from the server. Is the NAS's share mounted on a PC as well? Then
+the app uses that when no server answers.
 
 ## Install on the DS423+
 

@@ -116,11 +116,26 @@ pub fn retarget(cfg: &Config, g: &Game, cmd: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The game's program that its setup made on this PC (`totk.exe`): the shelf, and Steam's entry,
+/// only know the setup.
+fn made_since(here: &Path, g: &Game) -> Option<String> {
+    if g.kind != Kind::Recomp || g.platform != crate::shelf::Platform::Windows {
+        return None;
+    }
+    crate::recomps::card(here).filter(|c| c.is_built(here)).and_then(|c| c.program(here)).filter(|p| *p != g.program && crate::shelf::is_windows_program(p))
+}
+
 pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i32> {
     // the shelf has another version of it since, whose program is called something else: this PC's
     // copy starts its own
     let here = g.local_path(cfg);
-    let mine = if cmd.is_empty() && !here.join(&g.program).is_file() { crate::shelf::pick_windows_program(&here, &g.name) } else { None };
+    let mine = if !cmd.is_empty() {
+        None
+    } else if here.join(&g.program).is_file() {
+        made_since(&here, g)
+    } else {
+        crate::shelf::pick_windows_program(&here, &g.name)
+    };
     let mine = mine.map(|program| Game { program, platform: crate::shelf::Platform::Windows, ..g.clone() });
     let g = mine.as_ref().unwrap_or(g);
     // Windows and macOS: Steam runs `steam-fan launch <id>` and passes nothing; we start the program
@@ -559,6 +574,26 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::shelf::{Kind, Platform};
+
+    /// The shelf only knows the setup; what that made is what's played from then on.
+    #[test]
+    fn what_the_setup_made_is_started() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let g = crate::shelf::Game {
+            id: "recomp:Zelda/Tears".into(), kind: Kind::Recomp, rel: "Zelda/Tears".into(), system: String::new(), name: "Tears".into(), version: String::new(),
+            group: "Zelda".into(), program: "Setup.exe".into(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+        };
+        let put = |n: &str, x: &str| std::fs::write(d.join(n), x).unwrap();
+        put("Setup.exe", "x");
+        assert_eq!(made_since(d, &g), None);
+        put("recomplauncher.json", r#"{"start": {"program": ["game.exe", "Setup.exe"]}, "prepare": {"done": ["{install}/game.exe"]}}"#);
+        assert_eq!(made_since(d, &g), None, "not made yet");
+        put("game.exe", "x");
+        assert_eq!(made_since(d, &g).as_deref(), Some("game.exe"));
+        assert_eq!(made_since(d, &Game { platform: Platform::Linux, ..g.clone() }), None);
+        assert_eq!(made_since(d, &Game { program: "game.exe".into(), ..g }), None);
+    }
 
     /// An update gave the program another name, and Steam still starts the old one.
     #[test]

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 590" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">One recomp for Linux and Windows</title>
+  <desc id="d">The shelf keeps the big game files once. A Linux PC gets them with the Linux program, a Windows PC gets them with the Windows program.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a46d68f" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#46d68f"/></marker><marker id="a4fd3e6" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#4fd3e6"/></marker><marker id="af7b955" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f7b955"/></marker>
+  </defs>
+  <rect width="1200" height="590" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="40" width="1120" height="270" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="600.0" y="92" font-size="28" fill="#ffffff" font-weight="700" text-anchor="middle">🗄️ On the shelf</text>
+  <rect class="card" x="70" y="118" width="260" height="164" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="200.0" y="178.4" font-size="40" fill="#c9d6ee" font-weight="400" text-anchor="middle">🐧</text>
+  <text x="200.0" y="224" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Linux program</text>
+  <text x="200.0" y="260" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">small</text>
+  <rect class="card" x="370" y="118" width="460" height="164" rx="20" fill="#f7b955" fill-opacity=".11" stroke="#f7b955" stroke-width="2.5"/>
+  <text x="600.0" y="178.4" font-size="40" fill="#c9d6ee" font-weight="400" text-anchor="middle">📀</text>
+  <text x="600.0" y="224" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">The game's files</text>
+  <text x="600.0" y="260" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">gigabytes, kept only once</text>
+  <rect class="card" x="870" y="118" width="260" height="164" rx="20" fill="#4fd3e6" fill-opacity=".11" stroke="#4fd3e6" stroke-width="2.5"/>
+  <text x="1000.0" y="178.4" font-size="40" fill="#c9d6ee" font-weight="400" text-anchor="middle">🪟</text>
+  <text x="1000.0" y="224" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">Windows program</text>
+  <text x="1000.0" y="260" font-size="20" fill="#c9d6ee" font-weight="400" text-anchor="middle">small</text>
+  <rect class="card" x="150" y="420" width="380" height="130" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="340.0" y="472" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">🐧 Linux PC</text>
+  <text x="340.0" y="508" font-size="23" fill="#c9d6ee" font-weight="400" text-anchor="middle">gets 🐧 + 📀</text>
+  <rect class="card" x="670" y="420" width="380" height="130" rx="20" fill="#4fd3e6" fill-opacity=".11" stroke="#4fd3e6" stroke-width="2.5"/>
+  <text x="860.0" y="472" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">🪟 Windows PC</text>
+  <text x="860.0" y="508" font-size="23" fill="#c9d6ee" font-weight="400" text-anchor="middle">gets 📀 + 🪟</text>
+  <path d="M200 322V404" fill="none" stroke="#46d68f" stroke-width="5" stroke-linecap="round" marker-end="url(#a46d68f)"/>
+  <path d="M480 322V404" fill="none" stroke="#f7b955" stroke-width="5" stroke-linecap="round" marker-end="url(#af7b955)"/>
+  <path d="M720 322V404" fill="none" stroke="#f7b955" stroke-width="5" stroke-linecap="round" marker-end="url(#af7b955)"/>
+  <path d="M1000 322V404" fill="none" stroke="#4fd3e6" stroke-width="5" stroke-linecap="round" marker-end="url(#a4fd3e6)"/>
+</svg>

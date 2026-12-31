@@ -34,7 +34,14 @@ pub struct Card {
     /// Saves and settings.
     keep: Vec<PathBuf>,
     mods: Vec<PathBuf>,
+    /// Its setup, when that's a program with a name of its own (`"steam_fan": {"setup": …}`, for a
+    /// card written by hand: many a project's own says nothing about it).
+    setup: Option<PathBuf>,
 }
+
+/// What tells such programs where their things are. That's so before it's built, too: the setup
+/// then finds the game's files that came with it, and builds next to them.
+const ROOTS: [&str; 5] = [NX_ROOT, "LARECOMP_DATA_ROOT", "SAVAGEWIND_DATA_ROOT", "ODYSSEY_DATA_ROOT", "RECOMPLAUNCHER_DATA"];
 
 /// `{install}/data/user/save` → `data/user/save`. None: it's somewhere else.
 fn inside(s: &str) -> Option<PathBuf> {
@@ -140,6 +147,7 @@ pub fn card(dir: &Path) -> Option<Card> {
         keep,
         mods,
         programs,
+        setup: v["steam_fan"]["setup"].as_str().and_then(|s| inside(&format!("{{install}}/{s}"))),
     })
 }
 
@@ -149,11 +157,19 @@ impl Card {
         self.programs.iter().find(|p| inside(&format!("{{install}}/{p}")).is_some_and(|p| dir.join(p).is_file())).cloned()
     }
 
+    /// What it says it builds is there.
+    pub fn is_built(&self, dir: &Path) -> bool {
+        self.built.as_ref().is_some_and(|b| made_there(dir, b))
+    }
+
     /// Not built yet, so it can't be played: its own launcher (`Super3D` comes with a
     /// `Super3D-launcher`), where that's done.
     pub fn setup(&self, dir: &Path) -> Option<PathBuf> {
         if !self.built.as_ref().is_some_and(|b| !made_there(dir, b)) {
             return None;
+        }
+        if let Some(p) = self.setup.as_ref().map(|p| dir.join(p)).filter(|p| p.is_file()) {
+            return Some(p);
         }
         let program = dir.join(self.program(dir)?);
         let (stem, exe) = match program.extension() {
@@ -164,12 +180,13 @@ impl Card {
         p.is_file().then_some(p)
     }
 
-    /// What its program is started with: nothing until it's built.
+    /// What its program is started with: until it's built, only where its things are.
     pub fn start(&self, dir: &Path) -> (Vec<String>, Vec<(String, String)>) {
-        if self.built.as_ref().is_some_and(|b| !made_there(dir, b)) {
-            return Default::default();
-        }
         let here = |s: &String| s.replace("{install}", &dir.to_string_lossy());
+        if self.built.as_ref().is_some_and(|b| !made_there(dir, b)) {
+            let root = |(k, v): &&(String, String)| ROOTS.contains(&k.as_str()) && (v == "{install}" || inside(v).is_some());
+            return (vec![], self.env.iter().filter(root).map(|(k, v)| (k.clone(), here(v))).collect());
+        }
         // `{input:…}`, `{setting:…}`: only its own launcher can fill those in. Without them, and the
         // `--game` before it, it goes by its settings.
         let known = |s: &String| !s.contains('{');
@@ -802,7 +819,8 @@ mod tests {
         fs::write(d.join("Super3D"), "x").unwrap();
         let c = card(d).unwrap();
         assert_eq!(c.program(d).as_deref(), Some("Super3D"));
-        assert_eq!((c.start(d), c.setup(d)), ((vec![], vec![]), None), "not built yet");
+        let root = vec![("NX_DATA_ROOT".to_string(), format!("{}/data", d.display()))];
+        assert_eq!((c.start(d), c.setup(d), c.is_built(d)), ((vec![], root), None, false), "not built yet: only where its things are");
         fs::write(d.join("Super3D-launcher"), "x").unwrap();
         assert_eq!(c.setup(d), Some(d.join("Super3D-launcher")));
         fs::create_dir_all(d.join("data/game")).unwrap();
@@ -821,6 +839,24 @@ mod tests {
         ] {
             assert_eq!(skip(Path::new(rel)), no, "{rel}");
         }
+        // a setup with a name of its own, until the game is built; nothing but its folders is told before
+        let other = tempfile::tempdir().unwrap();
+        let d2 = other.path();
+        fs::write(
+            d2.join(CARD),
+            r#"{"start": {"program": ["Game.exe", "Setup.exe"], "args": ["--play"], "env": {"NX_DATA_ROOT": "{install}", "LARECOMP_DATA_ROOT": "/etc", "NO_CHECK": "1"}},
+                "prepare": {"done": ["{install}/game/libgame.so"]}, "steam_fan": {"setup": "Setup.exe"}}"#,
+        )
+        .unwrap();
+        fs::write(d2.join("Setup.exe"), "x").unwrap();
+        let c = card(d2).unwrap();
+        assert_eq!((c.program(d2).unwrap().as_str(), c.setup(d2)), ("Setup.exe", Some(d2.join("Setup.exe"))));
+        assert_eq!(c.start(d2), (vec![], vec![("NX_DATA_ROOT".to_string(), d2.display().to_string())]));
+        fs::create_dir_all(d2.join("game")).unwrap();
+        fs::write(d2.join("game/game.dll"), "x").unwrap();
+        fs::write(d2.join("Game.exe"), "x").unwrap();
+        assert_eq!((c.program(d2).unwrap().as_str(), c.setup(d2), c.is_built(d2)), ("Game.exe", None, true));
+        assert_eq!((c.start(d2).0.len(), c.start(d2).1.len()), (1, 3));
         // one that points outside its folder, or can't be read
         fs::write(d.join(CARD), r#"{"start": {"program": "../../bin/sh"}, "prepare": {"done": "/etc/x"}, "saves": ["{install}/../.."]}"#).unwrap();
         let c = card(d).unwrap();

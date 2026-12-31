@@ -83,6 +83,8 @@ pub fn update(cfg: &Config, db: &mut Db, app: &dyn App, play: Option<&Game>, can
     if cancel.is_cancelled() {
         bail!("stopped");
     }
+    // no Steam here, or nobody signed in: said before anything is closed
+    steam::user_config_dir(&cfg.steam_root())?;
     let ran = app.running();
     if ran {
         status("quitting Steam");
@@ -111,6 +113,41 @@ pub fn update(cfg: &Config, db: &mut Db, app: &dyn App, play: Option<&Game>, can
         id.with_context(|| format!("{} didn't get into Steam's library", g.name))?;
     }
     Ok(Done { sync, restarted: ran })
+}
+
+/// How Play starts a game.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum How {
+    /// Steam has it under this id.
+    Steam(u32),
+    /// Steam is there, but doesn't have it ready: it's added first (`update`), or played without.
+    Add,
+    /// No Steam on this PC, or nobody signed in: Steam-Fan starts it itself.
+    Direct,
+}
+
+/// Fan games, recomps and emulator games don't need Steam: without one they start all the same.
+pub fn how(cfg: &Config, ids: &HashMap<String, u32>, g: &Game, windows: bool) -> How {
+    if steam::user_config_dir(&cfg.steam_root()).is_err() {
+        return How::Direct;
+    }
+    match id_of(ids, g) {
+        Some(id) if !windows || steam::can_start(cfg, id) => How::Steam(id),
+        _ => How::Add,
+    }
+}
+
+/// Start a game without Steam: `steam-fan launch`, what Steam would run too. It copies the game
+/// first if it isn't on this PC, and looks after its saves.
+pub fn start_directly(cfg: &Config, g: &Game) -> Result<()> {
+    if started(g) {
+        bail!("{} is running already", g.name);
+    }
+    // on Linux a Windows game needs Steam's Proton (or a Wine from the settings): said here
+    if g.kind != crate::Kind::Rom {
+        platform::game_command(cfg, &g.local_path(cfg).join(&g.program), g.platform)?;
+    }
+    platform::start_apart(&library::self_exe(), &["launch", &g.title_id()]).with_context(|| format!("{} didn't start", g.name))
 }
 
 /// The game that's being played now, if one is: quitting Steam would close it.
@@ -265,6 +302,13 @@ mod tests {
         assert_eq!(no(&app, &mut db, &g, &c), "stopped");
         assert!(app.log.borrow().is_empty());
 
+        // nobody signed in to Steam on this PC yet
+        let nobody = Config { steam_root: t.path().join("pc").to_string_lossy().into(), ..cfg.clone() };
+        fs::create_dir_all(t.path().join("pc/config")).unwrap();
+        let e = update(&nobody, &mut db, &app, None, &Cancel::default(), |_| {}).err().unwrap();
+        assert!(format!("{e:#}").contains("sign in with your own account"));
+        assert!(app.log.borrow().is_empty());
+
         // it doesn't quit
         let app = Made { runs: Cell::new(true), stuck: true, ..Default::default() };
         assert!(no(&app, &mut db, &g, &Cancel::default()).contains("didn't quit"));
@@ -288,6 +332,35 @@ mod tests {
     #[ignore]
     fn playing_now() {
         println!("{:?}", playing_in(platform::processes().iter().map(|p| p.cmd.as_str())));
+    }
+
+    /// Steam starts games where it can; a PC without one, or where nobody signed in, plays too.
+    #[test]
+    fn games_start_without_steam_too() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        let cfg = shelf(t.path());
+        let mut db = Db::in_memory().unwrap();
+        library::refresh(&cfg, &mut db, false, |_| {}).unwrap();
+        let g = game(&db, "fan:Mario/SM63");
+        let how = |cfg: &Config, db: &Db, windows| how(cfg, &ids(cfg, db), &g, windows);
+        // Steam is here, the game isn't in it yet
+        assert_eq!(how(&cfg, &db, true), How::Add);
+        update(&cfg, &mut db, &Made::default(), Some(&g), &Cancel::default(), |_| {}).unwrap();
+        let id = id_of(&ids(&cfg, &db), &g).unwrap();
+        assert_eq!(how(&cfg, &db, false), How::Steam(id));
+        // an entry Windows wouldn't start (its folder isn't there): put right first
+        assert_eq!(how(&cfg, &db, true), How::Add);
+        // nobody signed in, then no Steam at all
+        let without = |p: &str| Config { steam_root: t.path().join(p).to_string_lossy().into(), ..cfg.clone() };
+        fs::create_dir_all(t.path().join("fresh/config")).unwrap();
+        assert_eq!(how(&without("fresh"), &db, true), How::Direct);
+        assert_eq!(how(&without("none"), &db, true), How::Direct);
+        // Linux can't play a Windows game without Proton: that's said, nothing is started
+        if platform::LINUX {
+            assert!(format!("{:#}", start_directly(&cfg, &g).unwrap_err()).contains("Proton"));
+        }
+        std::env::remove_var("XDG_DATA_HOME");
     }
 
     #[test]

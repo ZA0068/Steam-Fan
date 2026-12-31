@@ -108,6 +108,8 @@ export const api = {
   settings: () => call("settings"),
   saveSettings: (config) => call("settings_save", { config }),
   setSecret: (name, value) => call("secret_set", { name, value }),
+  // how many games the account of this PC's Steam key has
+  steamKeyCheck: () => call("steam_key_check"),
   shelfReachable: (path) => call("shelf_reachable", { path }),
   themeLoad: () => call("theme_load"),
   themeSave: (json) => call("theme_save", { json }),
@@ -141,8 +143,9 @@ export const api = {
   appUpdateRestart: () => call("app_update_restart"),
   appUpdateAuto: (on) => call("app_update_auto", { on }),
   open: (target) => call("open", { target }),
-  // false: Steam doesn't have it yet, playAdding puts it there and starts it
-  play: (id) => call("play", { id }),
+  // false: Steam doesn't have it yet, playAdding puts it there and starts it. Without Steam on
+  // this PC (or with direct) the game is started by itself
+  play: (id, direct = false) => call("play", { id, direct }),
   playAdding: (id) => call("play_adding", { id }),
 };
 

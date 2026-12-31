@@ -1,6 +1,15 @@
 const mockTheme = { now: "", prev: "" };
 // localStorage "mock-guest" = "1": this PC is a guest
+const mockKeys = {};
+// localStorage "mock-steam-here": "none" = Steam isn't installed, "nobody" = nobody signed in
+const mockSteam = () => {
+  const m = typeof localStorage !== "undefined" ? localStorage.getItem("mock-steam-here") : "";
+  return { found: m !== "none", folder: mockOs() === "windows" ? "C:\\Program Files (x86)\\Steam" : "~/.local/share/Steam", name: m ? "" : "Player One", id: m ? "" : "76561190000000000" };
+};
 const mockGuest = () => typeof localStorage !== "undefined" && localStorage.getItem("mock-guest") === "1";
+// localStorage "mock-os" = "windows" or "macos": the settings of such a PC; "mock-new" = "1": no server set yet
+const mockOs = () => localStorage.getItem("mock-os") || "linux";
+const mockDir = (rel) => (mockOs() === "windows" ? `C:\\Users\\Zed\\Games\\${rel.replace("/", "\\")}` : `~/Games/${rel}`);
 // Steam-Fan's own update in the demo: localStorage "mock-update" = ready, by-hand, soon, failed, found, installed
 const mockUpdate = { here: "0.5.0", state: "newest", version: "", page: "https://github.com/ZA0068/Steam-Fan/releases/latest", fraction: null, text: "", was: null, asks: false, auto: true };
 {
@@ -297,14 +306,14 @@ export function mock(cmd, args = {}) {
       setTimeout(() => (st.mods = st.mods.filter((m) => m.key !== args.key)), 900);
       return mockJob(`Removing ${args.name}`, "mod", args.id, 1000);
     }
-    case "play": return !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
+    case "play": return args.direct || !mockSteam().id || !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
     case "play_adding": {
       const g = games.find((x) => x.id === args.id);
       if (g?.name === "Rog and Roll") throw "New Super Mario Bros U Deluxe is running, and would be closed with Steam: save and close it first, then press Play again";
       setTimeout(() => { g.steam_id = 99; tell("library-changed"); }, 3000);
       return mockJob(`Adding ${g?.name} to Steam`, "steam", args.id, 5000);
     }
-    case "library": return { games: mockGuest() ? games.filter((g) => g.kind !== "Steam") : games, guest: mockGuest(), folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
+    case "library": return { games: mockGuest() ? games.filter((g) => g.kind !== "Steam") : games, guest: mockGuest(), os: mockOs(), folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
     case "relocate": case "relocate_title": return mockMove(args.id, args.kind, args.group, args.name);
     case "rename": {
       const g = games.find((x) => x.id === args.id);
@@ -393,7 +402,9 @@ export function mock(cmd, args = {}) {
       };
     }
     case "groups": return { fan: ["Kirby", "Sonic The Hedgehog", "Super Mario Bros"], nonsteam: ["Demos"], rom: ["wii", "WIIU", "Switch"] };
-    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false, auto_update: mockUpdate.auto }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: true, guest: mockGuest() };
+    case "settings": return { os: mockOs(), own_shelf: mockDir("Shelf"), config: { shelf: mockOs() === "linux" ? "/mnt/nas-games" : mockDir("Shelf"), fan_local: mockDir("NonSteam"), nonsteam_local: mockDir("NonSteam/Non-Steam Games"), recomp_local: mockDir("Recomps"), rom_local: mockDir("Emulation"), steam_root: mockOs() === "windows" ? "C:\\Program Files (x86)\\Steam" : "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: localStorage.getItem("mock-new") === "1" ? [] : ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false, auto_update: mockUpdate.auto }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: Object.fromEntries(["STEAMGRIDDB_API_KEY", "STEAM_API_KEY", "STEAM_ID"].map((k) => [k, mockKeys[k] ? { masked: "••••", source: "secrets.env" } : { masked: "", source: "not set" }])), paired: true, guest: mockGuest(), steam: mockSteam() };
+    case "secret_set": mockKeys[args.name] = args.value; return;
+    case "steam_key_check": if (mockKeys.STEAM_API_KEY === "wrong") throw "Steam doesn't accept this key"; return 42;
     case "server_pair": return [args.url];
     case "app_update": return { ...mockUpdate };
     case "app_update_look": {

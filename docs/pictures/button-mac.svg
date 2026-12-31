@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 96" role="img" aria-labelledby="t" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">Mac: .dmg</title>
+  <rect width="300" height="96" rx="22" fill="#0f1d36"/>
+  <rect class="card" x="2" y="2" width="296" height="92" rx="20" fill="#b993ff" fill-opacity=".2" stroke="#b993ff" stroke-width="3"/>
+  <text x="24" y="62" font-size="40">🍎</text>
+  <text x="86" y="45" font-size="26" font-weight="700" fill="#ffffff">Mac</text>
+  <text x="86" y="72" font-size="18" fill="#c9d6ee">.dmg</text>
+</svg>

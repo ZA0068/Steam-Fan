@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif">
+  <title id="t">How games stay healthy</title>
+  <desc id="d">Verify repairs a broken game on your PC from the shelf. The server repairs the shelf from the game's download link. Repairs only go in this direction.</desc>
+  <defs>
+    <radialGradient id="glow" cx=".7" cy="0" r="1"><stop offset="0" stop-color="#1c3a6b"/><stop offset="1" stop-color="#0b1424"/></radialGradient>
+    <marker id="a5a9dff" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#5a9dff"/></marker><marker id="af7b955" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f7b955"/></marker>
+  </defs>
+  <rect width="1200" height="440" rx="28" fill="url(#glow)"/>
+  <rect class="card" x="40" y="60" width="280" height="230" rx="20" fill="#f7b955" fill-opacity=".11" stroke="#f7b955" stroke-width="2.5"/>
+  <text x="180.0" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🌐</text>
+  <text x="180.0" y="180" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Download link</text>
+  <text x="180.0" y="216" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">where the game</text>
+  <text x="180.0" y="246" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">came from</text>
+  <rect class="card" x="460" y="60" width="280" height="230" rx="20" fill="#5a9dff" fill-opacity=".11" stroke="#5a9dff" stroke-width="2.5"/>
+  <text x="600.0" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">🗄️</text>
+  <text x="600.0" y="180" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">The shelf</text>
+  <text x="600.0" y="216" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">knows how every</text>
+  <text x="600.0" y="246" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">file should be</text>
+  <rect class="card" x="880" y="60" width="280" height="230" rx="20" fill="#46d68f" fill-opacity=".11" stroke="#46d68f" stroke-width="2.5"/>
+  <text x="1020.0" y="132.44" font-size="54" fill="#c9d6ee" font-weight="400" text-anchor="middle">💻</text>
+  <text x="1020.0" y="180" font-size="27" fill="#ffffff" font-weight="700" text-anchor="middle">Your PC</text>
+  <text x="1020.0" y="216" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">a game won't start?</text>
+  <text x="1020.0" y="246" font-size="21" fill="#c9d6ee" font-weight="400" text-anchor="middle">Press Verify</text>
+  <path d="M332 185H446" fill="none" stroke="#f7b955" stroke-width="5" stroke-linecap="round" marker-end="url(#af7b955)"/>
+  <text x="388" y="146" font-size="20" fill="#f7b955" font-weight="700" text-anchor="middle">🔧 repairs</text>
+  <text x="388" y="232" font-size="18" fill="#f7b955" font-weight="600" text-anchor="middle">server check</text>
+  <path d="M752 185H866" fill="none" stroke="#5a9dff" stroke-width="5" stroke-linecap="round" marker-end="url(#a5a9dff)"/>
+  <text x="808" y="146" font-size="20" fill="#5a9dff" font-weight="700" text-anchor="middle">🔧 repairs</text>
+  <text x="808" y="232" font-size="18" fill="#5a9dff" font-weight="600" text-anchor="middle">Verify</text>
+  <rect class="card" x="40" y="334" width="1120" height="60" rx="16" fill="#5a9dff" fill-opacity=".14"/>
+  <text x="600.0" y="372.0" font-size="21" fill="#ffffff" font-weight="600" text-anchor="middle">🛡️ Repairs only go this way, so a broken PC can't damage the shelf. Your saves are left alone.</text>
+</svg>

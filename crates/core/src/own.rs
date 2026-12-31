@@ -318,24 +318,14 @@ pub fn fetch(cfg: &Config, v: &Game) -> Result<bool> {
         return Ok(false);
     }
     let c = cache(v);
-    let want: Vec<(Art, i64)> = fs::read_to_string(c.join(REMOTE_ART)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut changed = false;
-    for (a, mtime) in want {
+    for (a, mtime) in crate::remote::listed(&c).unwrap_or_default() {
         let have = local(v, a);
         if have.as_ref().map_or(false, |p| crate::shelf::mtime(p) / 1_000_000_000 >= mtime) {
             continue;
         }
         let bytes = crate::remote::require(cfg)?.get_bytes(&format!("/art?id={}&kind={}&own=1", crate::remote::q(&v.id), a.name()))?;
-        let ext = match image::guess_format(&bytes) {
-            Ok(image::ImageFormat::Jpeg) => "jpg",
-            Ok(image::ImageFormat::WebP) => "webp",
-            _ => "png",
-        };
-        clear(&c, a);
-        artwork::forget_views(&c, a.name());
-        let p = c.join(format!("{}.{ext}", a.name()));
-        fs::write(&p, &bytes)?;
-        fs::File::options().write(true).open(&p)?.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime.max(0) as u64))?;
+        crate::remote::keep_picture(&c, a.name(), &bytes, mtime)?;
         changed = true;
     }
     Ok(changed)
@@ -428,34 +418,71 @@ pub fn effective_art(t: &Title, v: &Game, a: Art) -> Option<(PathBuf, Option<Str
 /// Every picture a game and its versions show, with each picture folder read once
 /// (the library asks for hundreds of games at a time).
 pub struct Shown {
-    game: Vec<(String, PathBuf)>,
+    game: Pictures,
     /// each version's own pictures, newest version first
-    versions: Vec<(String, String, Vec<(String, PathBuf)>)>,
+    versions: Vec<(String, String, Pictures)>,
+}
+
+/// The pictures in one picture folder, and what the server has beside them.
+struct Pictures {
+    here: Vec<(String, PathBuf)>,
+    there: Vec<(Art, i64)>,
+}
+
+/// One picture to show.
+#[derive(Debug, PartialEq)]
+pub struct Picture {
+    /// None: it isn't on this PC yet, the server has it.
+    pub path: Option<PathBuf>,
+    /// Its date (Unix seconds): the same before and after it's fetched.
+    pub date: u64,
+    /// The version folder it comes from (None: the game's own).
+    pub from: Option<String>,
+}
+
+impl Pictures {
+    fn of(dir: &std::path::Path, server: bool) -> Pictures {
+        let here = artwork::pictures_in(dir);
+        // (the list is only needed when something isn't here)
+        let whole = Art::all().into_iter().all(|a| artwork::pick(&here, &[a.name()]).is_some());
+        let there = if server && !whole { crate::remote::listed(dir).unwrap_or_default() } else { vec![] };
+        Pictures { here, there }
+    }
+
+    fn get(&self, a: Art) -> Option<(Option<PathBuf>, u64)> {
+        if let Some(p) = artwork::pick(&self.here, &[a.name()]) {
+            let date = (crate::shelf::mtime(&p) / 1_000_000_000).max(0) as u64;
+            return Some((Some(p), date));
+        }
+        self.there.iter().find(|(k, _)| *k == a).map(|(_, date)| (None, (*date).max(0) as u64))
+    }
 }
 
 impl Shown {
-    pub fn of(t: &Title) -> Shown {
+    /// `server`: the games come from a server. Pictures it has and this PC doesn't yet are
+    /// shown too: the window fetches those when they're on screen.
+    pub fn of(t: &Title, server: bool) -> Shown {
         Shown {
-            game: artwork::pictures_in(&artwork::cache_dir(&t.game)),
-            versions: t.versions.iter().map(|v| (v.id.clone(), v.version.clone(), artwork::pictures_in(&cache(v)))).collect(),
+            game: Pictures::of(&artwork::cache_dir(&t.game), server),
+            versions: t.versions.iter().map(|v| (v.id.clone(), v.version.clone(), Pictures::of(&cache(v), server))).collect(),
         }
     }
 
     /// The picture shown for the game (`version` None) or one version: its own, the newest
-    /// version's, the game's. With the version folder it came from (None: the game's).
-    pub fn pick(&self, version: Option<&str>, a: Art) -> Option<(PathBuf, Option<String>)> {
+    /// version's, the game's.
+    pub fn pick(&self, version: Option<&str>, a: Art) -> Option<Picture> {
         if let Some(id) = version {
-            let mut chain: Vec<&(String, String, Vec<(String, PathBuf)>)> = self.versions.iter().filter(|(vid, _, _)| vid == id).collect();
+            let mut chain: Vec<&(String, String, Pictures)> = self.versions.iter().filter(|(vid, _, _)| vid == id).collect();
             if let Some(n) = self.versions.first().filter(|(vid, _, _)| vid != id) {
                 chain.push(n);
             }
             for (_, folder, pics) in chain {
-                if let Some(p) = artwork::pick(pics, &[a.name()]) {
-                    return Some((p, Some(folder.clone())));
+                if let Some((path, date)) = pics.get(a) {
+                    return Some(Picture { path, date, from: Some(folder.clone()) });
                 }
             }
         }
-        artwork::pick(&self.game, &[a.name()]).map(|p| (p, None))
+        self.game.get(a).map(|(path, date)| Picture { path, date, from: None })
     }
 
     /// The pictures a version has of its own.
@@ -463,7 +490,7 @@ impl Shown {
         self.versions
             .iter()
             .find(|(vid, _, _)| vid == id)
-            .map(|(_, _, pics)| Art::all().into_iter().filter(|a| artwork::pick(pics, &[a.name()]).is_some()).collect())
+            .map(|(_, _, pics)| Art::all().into_iter().filter(|a| pics.get(*a).is_some()).collect())
             .unwrap_or_default()
     }
 }
@@ -535,11 +562,20 @@ mod tests {
         png(&cache(&old), "logo");
         assert_eq!(effective_art(&title, &old, Art::Logo).unwrap().1.as_deref(), Some("0.0.1"));
         assert_eq!(arts(&old), vec![Art::Logo]);
-        let shown = Shown::of(&title);
-        assert_eq!(shown.pick(Some(&old.id), Art::Logo).unwrap().1.as_deref(), Some("0.0.1"));
+        let shown = Shown::of(&title, false);
+        assert_eq!(shown.pick(Some(&old.id), Art::Logo).unwrap().from.as_deref(), Some("0.0.1"));
         assert_eq!(shown.pick(Some(&old.id), Art::Cover), None);
-        assert_eq!(shown.pick(None, Art::Logo).unwrap().1, None);
+        assert_eq!(shown.pick(None, Art::Logo).unwrap().from, None);
         assert_eq!(shown.own(&old.id), vec![Art::Logo]);
+
+        // the server has more than this PC: shown too, with the date it'll have here
+        fs::write(cache(&new).join(REMOTE_ART), r#"[["logo", 5], ["cover", 1700000000]]"#).unwrap();
+        assert_eq!(Shown::of(&title, false).pick(Some(&old.id), Art::Cover), None, "no server is set up");
+        let shown = Shown::of(&title, true);
+        assert_eq!(shown.pick(Some(&old.id), Art::Cover), Some(Picture { path: None, date: 1_700_000_000, from: Some("3.2.1".into()) }));
+        assert!(shown.pick(Some(&new.id), Art::Logo).unwrap().path.is_some(), "what's here is used");
+        assert_eq!(shown.own(&new.id), vec![Art::Cover, Art::Logo]);
+        assert_eq!(shown.pick(None, Art::Cover), None);
     }
 
     /// Poker Boll was a game of its own with a description, then became a version of the series.

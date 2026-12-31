@@ -67,6 +67,12 @@ pub fn launch(id: &str, command: &[String]) -> i32 {
     let secs = started.elapsed().as_secs();
     match res {
         // closed within seconds: almost always a crash; say so instead of nothing happening
+        // (without Proton: on Windows itself every game is started like that)
+        Ok(rc) if secs < 15 && rc != 0 && !steam_fan_core::platform::LINUX && g.kind != Kind::Rom => {
+            let program = g.local_path(&cfg).join(&g.program);
+            show_error("The game closed right away", &format!("{} closed {secs} seconds after starting (code {rc}).\n\nIts program:\n{}", g.full_name(), program.display()));
+            rc
+        }
         Ok(rc) if secs < 15 && rc != 0 && g.platform == Platform::Linux && g.kind != Kind::Rom => {
             let program = g.local_path(&cfg).join(&g.program);
             let msg = format!(
@@ -77,7 +83,7 @@ pub fn launch(id: &str, command: &[String]) -> i32 {
             show_error("The game closed right away", &msg);
             rc
         }
-        Ok(rc) if secs < 15 && g.kind != Kind::Rom && g.platform != Platform::Linux => {
+        Ok(rc) if secs < 15 && steam_fan_core::platform::LINUX && g.kind != Kind::Rom && g.platform != Platform::Linux => {
             let mut msg = format!("{} closed {secs} seconds after starting.", g.full_name());
             match launch::log_summary(&g, 12) {
                 Some((path, lines)) => {
