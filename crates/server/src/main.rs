@@ -8,6 +8,8 @@
 //! ```text
 //! steam-fan-server            run the server (the default)
 //! steam-fan-server pair       print a 6-digit code to pair a PC (valid 10 minutes)
+//! steam-fan-server guest      print the guest code: PCs paired with it only get games
+//!                             (`guest new`: another code, `guest off`: none)
 //! steam-fan-server devices    list paired PCs
 //! steam-fan-server revoke N   unpair the PC named N
 //! steam-fan-server build-info  what this program is (JSON: version, code stamp, build time)
@@ -16,6 +18,7 @@
 //! Settings come from environment variables (see `docker/compose.yaml`).
 
 mod auth;
+mod guests;
 mod jobs;
 mod selfupdate;
 mod updates;
@@ -28,7 +31,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -160,14 +163,31 @@ fn token_of(req: &Request) -> String {
         .to_string()
 }
 
-async fn require_token(State(app): State<App>, req: Request, next: Next) -> Response {
+async fn require_token(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let tok = token_of(&req);
     let auth = app.auth.clone();
-    let ok = tokio::task::spawn_blocking(move || auth.check(&tok)).await.ok().flatten();
-    match ok {
-        Some(_) => next.run(req).await,
-        None => ApiError(StatusCode::UNAUTHORIZED, "not paired: pair this PC with the server first".into()).into_response(),
+    let ok = tokio::task::spawn_blocking(move || auth.check(&tok).map(|w| (w.guest.then(|| auth.guests()), w))).await.ok().flatten();
+    let Some((guest, who)) = ok else {
+        return ApiError(StatusCode::UNAUTHORIZED, "not paired: pair this PC with the server first".into()).into_response();
+    };
+    // a guest: only what's on its list
+    if let Some(g) = guest {
+        #[derive(Deserialize)]
+        struct Id {
+            #[serde(default)]
+            id: String,
+        }
+        let id = match Query::<Id>::try_from_uri(req.uri()) {
+            Ok(Query(q)) => q.id,
+            Err(e) => return ApiError(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+        match guests::may(&g, req.method(), req.uri().path(), &id) {
+            Ok(g) => req.extensions_mut().insert(g),
+            Err(why) => return ApiError(StatusCode::FORBIDDEN, why.into()).into_response(),
+        };
     }
+    req.extensions_mut().insert(who);
+    next.run(req).await
 }
 
 #[derive(Deserialize)]
@@ -190,8 +210,39 @@ async fn pair(State(app): State<App>, Json(r): Json<PairReq>) -> Res<Json<serde_
 }
 
 async fn devices(State(app): State<App>) -> Json<serde_json::Value> {
-    let d: Vec<_> = app.auth.devices().into_iter().map(|d| serde_json::json!({ "name": d.name, "paired": d.paired, "last_seen": d.last_seen })).collect();
+    let d: Vec<_> = app.auth.devices().into_iter().map(|d| serde_json::json!({ "name": d.name, "paired": d.paired, "last_seen": d.last_seen, "guest": d.guest })).collect();
     Json(serde_json::json!(d))
+}
+
+/// The guest code, and the PCs paired with it.
+fn guests_view(auth: &auth::Auth) -> steam_fan_core::remote::Guests {
+    let g = auth.guests();
+    let pcs = auth.devices().into_iter().filter(|d| d.guest).map(|d| steam_fan_core::remote::GuestPc { name: d.name, paired: d.paired, last_seen: d.last_seen }).collect();
+    steam_fan_core::remote::Guests { code: g.code, steam: g.steam, pcs }
+}
+
+async fn guests_get(State(app): State<App>) -> Json<steam_fan_core::remote::Guests> {
+    Json(guests_view(&app.auth))
+}
+
+/// Change something about guests (only a PC that can do everything gets here).
+async fn guests_set(State(app): State<App>, Json(r): Json<steam_fan_core::remote::GuestsChange>) -> Res<Json<steam_fan_core::remote::Guests>> {
+    use steam_fan_core::remote::GuestsChange::*;
+    blocking(move || {
+        match r {
+            NewCode => drop(app.auth.new_guest_code(true)?),
+            NoCode => drop(app.auth.new_guest_code(false)?),
+            Steam(on) => drop(app.auth.set_guests_steam(on)?),
+            Remove(name) => {
+                if !app.auth.devices().iter().any(|d| d.guest && d.name == name) {
+                    bail!("no guest PC is called {name}");
+                }
+                app.auth.revoke(&name)?;
+            }
+        }
+        Ok(Json(guests_view(&app.auth)))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------- catalog
@@ -216,7 +267,7 @@ struct Health {
 /// What this server can do, for PCs to ask before they ask for it. `emulator-sources`: it knows
 /// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds. `newest-release`: it
 /// finds the newest build in a list that isn't in date order (RPCS3's).
-const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files", save_history::FEATURE, folders::TRASH_FEATURE];
+const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files", save_history::FEATURE, folders::TRASH_FEATURE, steam_fan_core::remote::GUESTS];
 
 async fn health(State(app): State<App>) -> Res<Json<Health>> {
     let cfg = app.cfg.clone();
@@ -1448,18 +1499,28 @@ fn entry_parts(g: &Game) -> (Info, Vec<(Art, i64)>, Vec<String>) {
     (info, pics, shots)
 }
 
+/// Where a game is downloaded from is the server's business (a link can be a private one).
+fn without_link(guest: Option<guests::Guest>, i: &mut Info) {
+    if guest.is_some() {
+        i.download.clear();
+        i.download_stamp.clear();
+    }
+}
+
 /// The whole library for a PC: it keeps this, and asks for files and pictures as needed.
-async fn snapshot() -> Res<Json<Snapshot>> {
+async fn snapshot(guest: Option<Extension<guests::Guest>>) -> Res<Json<Snapshot>> {
+    let guest = guest.map(|g| g.0);
     blocking(move || {
         let db = Db::open_default()?;
-        let (games, folders) = (db.games()?, db.folders()?);
+        let (games, folders) = (guests::seen(guest, db.games()?), db.folders()?);
         let mut info: std::collections::BTreeMap<String, Info> = Default::default();
         let (mut art, mut screenshots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
         let (mut own, mut own_shots) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
         for t in library::titles(games.clone()) {
             let id = t.id();
             for v in &t.versions {
-                let (i, pics) = steam_fan_core::own::parts(v);
+                let (mut i, pics) = steam_fan_core::own::parts(v);
+                without_link(guest, &mut i);
                 if i != Info::default() || !pics.is_empty() {
                     own.insert(v.id.clone(), (i, pics));
                 }
@@ -1468,7 +1529,8 @@ async fn snapshot() -> Res<Json<Snapshot>> {
                     own_shots.insert(v.id.clone(), shots);
                 }
             }
-            let (i, pics, shots) = entry_parts(&t.game);
+            let (mut i, pics, shots) = entry_parts(&t.game);
+            without_link(guest, &mut i);
             if i != Info::default() {
                 info.insert(id.clone(), i);
             }
@@ -1618,16 +1680,23 @@ async fn emulator_file(State(app): State<App>, Query(q): Query<EmuFileQ>, body: 
     started(r)
 }
 
-async fn saves_list(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Vec<FileOut>>> {
+async fn saves_list(State(app): State<App>, guest: Option<Extension<guests::Guest>>, Query(q): Query<IdQ>) -> Res<Json<Vec<FileOut>>> {
     blocking(move || {
         let root = save_root(&app.cfg, &q.id)?;
-        Ok(Json(if root.is_dir() { list_files(&root, None)? } else { vec![] }))
+        let mut files = if root.is_dir() { list_files(&root, None)? } else { vec![] };
+        if let Some(Extension(g)) = guest {
+            files.retain(|f| g.may_have(&app.cfg, &q.id, &f.path));
+        }
+        Ok(Json(files))
     })
     .await
 }
 
-async fn save_get(State(app): State<App>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
+async fn save_get(State(app): State<App>, guest: Option<Extension<guests::Guest>>, Query(q): Query<FileQ>, req: Request) -> Res<Response> {
     let cfg = app.cfg.clone();
+    if guest.is_some_and(|g| !g.may_have(&cfg, &q.id, &q.path)) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "saves aren't shared with guests".into()));
+    }
     let p = blocking(move || resolve(&save_root(&cfg, &q.id)?, &q.path)).await?;
     serve(p, req).await
 }
@@ -1874,6 +1943,7 @@ fn router(app: App) -> Router {
         .route("/job", get(job_get))
         .route("/job/cancel", post(job_cancel))
         .route("/devices", get(devices))
+        .route("/guests", get(guests_get).post(guests_set))
         .route("/snapshot", get(snapshot))
         .route("/entry", get(entry))
         .route("/saves", get(saves_list))
@@ -1955,9 +2025,23 @@ fn main() -> Result<()> {
             println!("Pairing code: {code}  (valid 10 minutes; type it into Steam-Fan on the PC)");
             return Ok(());
         }
+        Some("guest") => {
+            let g = match args.get(1).map(String::as_str) {
+                None if !auth.guests().code.is_empty() => auth.guests(),
+                None | Some("new") => auth.new_guest_code(true)?,
+                Some("off") => auth.new_guest_code(false)?,
+                Some(other) => bail!("unknown: {other}. Use guest, guest new or guest off"),
+            };
+            if g.code.is_empty() {
+                println!("There's no guest code now. PCs that are guests already stay so: `revoke <name>` removes one");
+            } else {
+                println!("Guest code: {}  (it stays the same; a PC paired with it can download and play games, and change nothing here)", g.code);
+            }
+            return Ok(());
+        }
         Some("devices") => {
             for d in auth.devices() {
-                println!("{}  paired {}  last seen {}", d.name, d.paired, d.last_seen);
+                println!("{}{}  paired {}  last seen {}", d.name, if d.guest { "  (guest)" } else { "" }, d.paired, d.last_seen);
             }
             return Ok(());
         }
@@ -1966,7 +2050,7 @@ fn main() -> Result<()> {
             println!("{}", if auth.revoke(name)? { "unpaired" } else { "no device with that name" });
             return Ok(());
         }
-        Some(other) => bail!("unknown command {other}: use serve, pair, devices or revoke"),
+        Some(other) => bail!("unknown command {other}: use serve, pair, guest, devices or revoke"),
     }
 
     // a newer program sent by a PC runs instead of this one (this call doesn't come back then)

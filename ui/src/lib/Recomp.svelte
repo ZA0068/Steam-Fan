@@ -2,6 +2,7 @@
   // A recomp (a console game made into a PC program), on its page: it's set up once from the
   // player's own game files. What that builds can go to the shelf, so it plays right after a download.
   import { api, human } from "./api.js";
+  import { me } from "./me.svelte.js";
 
   let { id, jobs = [], held = false, waitFor = "", online = false } = $props();
 
@@ -64,6 +65,8 @@
         {look.finished ? "It plays from this PC." : ""}
       {:else if look.shelf.finished}
         The shelf has the finished game: it plays right after it's copied to a PC, without your game files or keys.
+      {:else if look.finished && me.guest}
+        It's set up on this PC. Removed from it, it has to be set up again.
       {:else if look.finished}
         Put the finished game on the shelf too, and it never has to be set up again: not after removing it from this PC, and not on another one.
       {:else}
@@ -71,7 +74,7 @@
       {/if}
     </p>
     {#if look.why}<p class="note warn small">{online ? "" : "The shelf isn't reachable: "}{look.why}</p>{/if}
-    {#if look.files && !sending}
+    {#if look.files && !sending && !me.guest}
       <button class="btn small" class:primary={!look.shelf.finished} disabled={held || !online} title={held ? waitFor : "Saves and settings are kept with your saves; logs and what's made for this graphics card stay here"} onclick={send}>
         {look.shelf.finished ? `Send what's new (${human(look.size)})` : `Put the finished game on the shelf (${human(look.size)})`}
       </button>

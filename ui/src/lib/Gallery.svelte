@@ -1,6 +1,7 @@
 <script>
   import { api, pickFile } from "./api.js";
   import PagePictures from "./PagePictures.svelte";
+  import { me } from "./me.svelte.js";
   // `version`: a version's id (its own screenshots); `from`: whose they are when it has none
   // of its own (the newest version's label). `offer`: how many screenshots the game itself has
   // from before it was kept in versions (no version shows them; one can take them as its own).
@@ -91,8 +92,10 @@
           <button class:on={layout === "grid"} onclick={() => setLayout("grid")} title="All of them, scrolling down with the page">Grid</button>
         </div>
       {/if}
+      {#if !me.guest}
       <button class="btn small" onclick={() => (fromPage = !fromPage)}>🌐 From a web page…</button>
       <button class="btn small" onclick={async () => add(await pickFile({ images: true, multiple: true }))}>＋ Add screenshots…</button>
+      {/if}
     </div>
   </div>
   {#if fromPage}
@@ -102,7 +105,7 @@
     </div>
   {/if}
   {#if borrowed && shots.length}
-    <p class="faint small">{label} has none of its own: these are {from}'s (the newest version). Adding one gives {label} its own; {from} keeps its.</p>
+    <p class="faint small">{label} has none of its own: these are {from}'s (the newest version).{#if !me.guest} Adding one gives {label} its own; {from} keeps its.{/if}</p>
   {/if}
   {#if shots.length}
     <div class={layout === "grid" ? "grid" : "strip"}>
@@ -111,8 +114,8 @@
       {/each}
     </div>
   {:else}
-    <p class="muted">No screenshots yet. Add some, or drop pictures onto this page.</p>
-    {#if version && offer}
+    <p class="muted">No screenshots yet.{#if !me.guest} Add some, or drop pictures onto this page.{/if}</p>
+    {#if version && offer && !me.guest}
       <p class="faint small offer">{game.name} has {offer} screenshot{offer === 1 ? "" : "s"} from before it was kept in versions; no version shows them.
         <button class="btn small" disabled={adopting} onclick={adopt}>{adopting ? "Copying…" : `Use them for ${label}`}</button></p>
     {/if}
@@ -128,7 +131,7 @@
       <button class="btn small" onclick={() => (open = (open - 1 + shots.length) % shots.length)}>←</button>
       <span>{open + 1} / {shots.length}</span>
       <button class="btn small" onclick={() => (open = (open + 1) % shots.length)}>→</button>
-      {#if !borrowed}<button class="btn small danger" onclick={() => remove(shots[open][0])}>Remove</button>{/if}
+      {#if !borrowed && !me.guest}<button class="btn small danger" onclick={() => remove(shots[open][0])}>Remove</button>{/if}
       <button class="btn small" onclick={() => (open = -1)}>Close</button>
     </div>
   </div>

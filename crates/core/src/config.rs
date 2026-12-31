@@ -219,7 +219,17 @@ impl Config {
         if self.servers.is_empty() {
             return false;
         }
+        // (a folder would let a guest change what's in it)
+        if self.guest() {
+            return true;
+        }
         crate::remote::active(self).is_some() || !shelf_online(&self.shelf())
+    }
+
+    /// Is this PC a guest of the server's shelf (paired with its guest code)? It downloads and
+    /// plays games; it changes nothing there, and its saves stay on this PC.
+    pub fn guest(&self) -> bool {
+        !self.servers.is_empty() && crate::remote::guest_token()
     }
 
     /// Ask now whether the shelf is there (Update library, "Check now"), instead of using what
@@ -239,7 +249,8 @@ impl Config {
             return format!("folder {}", self.shelf().display());
         }
         match crate::remote::active(self) {
-            Some(s) => format!("Steam-Fan-Server at {}", s.base),
+            Some(s) => format!("Steam-Fan-Server at {}{}", s.base, if self.guest() { ", as a guest" } else { "" }),
+            None if self.guest() => "nothing: the server isn't answering".into(),
             None if shelf_online(&self.shelf()) => format!("folder {} (the server isn't answering)", self.shelf().display()),
             None => "nothing: the server isn't answering and the shelf folder isn't mounted".into(),
         }

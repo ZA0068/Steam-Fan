@@ -160,7 +160,7 @@ pub fn remove(what: &str) -> i32 {
     let Ok((cfg, db)) = setup() else { return 2 };
     match find(&db, what).and_then(|g| library::remove(&cfg, &db, &g).map(|_| g)) {
         Ok(g) => {
-            println!("Removed {} from this PC. Saves are on the shelf; it copies again when you press Play.", g.name);
+            println!("Removed {} from this PC ({}); it copies again when you press Play.", g.name, library::saves_are(&cfg));
             0
         }
         Err(e) => fail(e),
@@ -485,7 +485,7 @@ pub fn saves(what: &str, back: Option<usize>) -> i32 {
         Err(e) => return fail(e),
     };
     let Some(st) = save_history::look(&cfg, &g) else {
-        return fail(anyhow::anyhow!("Steam keeps the saves of its games itself"));
+        return fail(anyhow::anyhow!(if cfg.guest() { "this PC is a guest: its saves aren't on the shelf, so there are no earlier ones to go back to" } else { "Steam keeps the saves of its games itself" }));
     };
     if !st.why.is_empty() {
         return fail(anyhow::anyhow!("{}", st.why));

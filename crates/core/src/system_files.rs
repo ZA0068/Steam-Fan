@@ -139,6 +139,26 @@ fn places(cfg: &Config, d: &Def, n: &Need) -> Vec<(&'static str, PathBuf)> {
     d.builds.iter().filter_map(|b| Some((b.os, folder(n, &emulators::shelf_data(cfg, d.id, b.os), b.os)?))).collect()
 }
 
+/// Is this one of them: a file of an emulator's data on the shelf (`rel`: its path in there) that
+/// games need to start? Everything else in there is somebody's saves and settings.
+pub fn is_one(cfg: &Config, emulator: &str, os: &str, rel: &str) -> bool {
+    let data = emulators::shelf_data(cfg, emulator, os);
+    let rel = Path::new(rel);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let file = data.join(rel);
+    NEEDS.iter().filter(|n| n.emulator == emulator).any(|n| {
+        let Some(inside) = folder(n, &data, os).and_then(|d| file.strip_prefix(d).ok().map(Path::to_path_buf)) else { return false };
+        match n.k {
+            // whole folders
+            Kind::SwitchFirmware | Kind::Ps3Firmware => true,
+            // files by name, next to others
+            _ => inside.components().count() == 1 && named(n, &inside.to_string_lossy()),
+        }
+    })
+}
+
 /// What the shelf has of a kind of file.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Have {
@@ -173,21 +193,24 @@ fn present(n: &Need, dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = rd
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| {
-            let low = name.to_lowercase();
-            match n.k {
-                Kind::SwitchKeys => low.ends_with(".keys"),
-                Kind::SwitchFirmware => low.ends_with(".nca") && dir.join(name).join("00").is_file(),
-                Kind::Ps2Bios | Kind::Ps1Bios => low.ends_with(".bin") || low.ends_with(".rom0"),
-                Kind::WiiUKeys => low == "keys.txt",
-                Kind::N3dsKeys => low == "aes_keys.txt",
-                // a firmware installed: its system modules are there
-                Kind::Ps3Firmware => low == "vsh",
-            }
-        })
+        .filter(|name| named(n, name) && (n.k != Kind::SwitchFirmware || dir.join(name).join("00").is_file()))
         .collect();
     v.sort();
     v
+}
+
+/// Has this kind of file such a name?
+fn named(n: &Need, name: &str) -> bool {
+    let low = name.to_lowercase();
+    match n.k {
+        Kind::SwitchKeys => low.ends_with(".keys"),
+        Kind::SwitchFirmware => low.ends_with(".nca"),
+        Kind::Ps2Bios | Kind::Ps1Bios => low.ends_with(".bin") || low.ends_with(".rom0"),
+        Kind::WiiUKeys => low == "keys.txt",
+        Kind::N3dsKeys => low == "aes_keys.txt",
+        // a firmware installed: its system modules are there
+        Kind::Ps3Firmware => low == "vsh",
+    }
 }
 
 // ---------------------------------------------------------------- adding
@@ -680,6 +703,36 @@ mod tests {
         assert!(e.to_string().contains("isn't a keys file"), "{e}");
         let e = add(&cfg, "ryujinx", "keys", &pick.join("readme.txt"), &Cancel::default()).unwrap_err();
         assert!(e.to_string().contains("no prod.keys"), "{e}");
+    }
+
+    /// Of an emulator's data, guests get what games need to start: no saves, no settings.
+    #[test]
+    fn what_games_need_is_told_from_saves() {
+        let (_t, cfg) = setup();
+        let is = |emu: &str, os: &str, rel: &str| is_one(&cfg, emu, os, rel);
+        assert!(is("ryujinx", "linux", "Ryujinx/system/prod.keys"));
+        assert!(is("ryujinx", "windows", "system/title.keys"));
+        assert!(is("ryujinx", "linux", "Ryujinx/bis/system/Contents/registered/0a.nca/00"));
+        for rel in ["Ryujinx/Config.json", "Ryujinx/system/Profiles.json", "Ryujinx/system/save/prod.keys", "Ryujinx/bis/user/save/0000000000000001/0/a.sav", "Ryujinx/system/../Config.json", "/Ryujinx/system/prod.keys", "", "."] {
+            assert!(!is("ryujinx", "linux", rel), "{rel}");
+        }
+        assert!(!is("ryujinx", "windows", "Ryujinx/system/prod.keys") && !is("nothing", "linux", "prod.keys"));
+        // every kind the shelf can have is let through where `add` puts it
+        for n in NEEDS {
+            for b in emulators::def(n.emulator).unwrap().builds {
+                let Some(dir) = folder(n, &emulators::shelf_data(&cfg, n.emulator, b.os), b.os) else { continue };
+                let name = match n.k {
+                    Kind::SwitchKeys => "prod.keys",
+                    Kind::SwitchFirmware => "0a.nca/00",
+                    Kind::Ps2Bios | Kind::Ps1Bios => "BIOS.bin",
+                    Kind::WiiUKeys => "keys.txt",
+                    Kind::N3dsKeys => "aes_keys.txt",
+                    Kind::Ps3Firmware => "vsh/module/a.self",
+                };
+                let rel = dir.join(name).strip_prefix(emulators::shelf_data(&cfg, n.emulator, b.os)).unwrap().to_string_lossy().into_owned();
+                assert!(is(n.emulator, b.os, &rel), "{} {} {rel}", n.emulator, b.os);
+            }
+        }
     }
 
     #[test]

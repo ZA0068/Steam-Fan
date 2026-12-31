@@ -650,15 +650,19 @@ fn ready(cfg: &Config, g: &Game) -> Result<()> {
     if g.kind == Kind::Steam {
         bail!("Steam keeps the saves of its games itself");
     }
+    if cfg.guest() {
+        bail!("this PC is a guest: its saves aren't on the shelf, so there are no earlier ones to go back to");
+    }
     if !cfg.shelf_online() {
         bail!("the shelf isn't reachable");
     }
     Ok(())
 }
 
-/// For the game's page. None: this kind of game has none.
+/// For the game's page. None: this kind of game has none, or this PC is a guest (its saves aren't
+/// on the shelf).
 pub fn look(cfg: &Config, g: &Game) -> Option<State> {
-    if g.kind == Kind::Steam {
+    if g.kind == Kind::Steam || cfg.guest() {
         return None;
     }
     let r = ready(cfg, g).and_then(|_| if cfg.server_mode() { crate::remote::save_history(cfg, g) } else { on_shelf(cfg, g, emulators::this_os()) });

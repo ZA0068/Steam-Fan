@@ -1,4 +1,7 @@
 const mockTheme = { now: "", prev: "" };
+// localStorage "mock-guest" = "1": this PC is a guest
+const mockGuest = () => typeof localStorage !== "undefined" && localStorage.getItem("mock-guest") === "1";
+const mockGuests = { code: "KX7M2Q", steam: false, n: 1, pcs: [{ name: "living-room", paired: 1798500000, last_seen: 1798700000 }] };
 const storeAsked = new Set(); // Steam games whose store page the demo "read"
 // A demo library for working on the design in a plain browser (npm run dev).
 const kinds = { fan: "Fan games", nonsteam: "Non-Steam games", recomp: "Recomps", rom: "Emulator games", steam: "Steam archive" };
@@ -274,7 +277,7 @@ export function mock(cmd, args = {}) {
       setTimeout(() => { g.steam_id = 99; tell("library-changed"); }, 3000);
       return mockJob(`Adding ${g?.name} to Steam`, "steam", args.id, 5000);
     }
-    case "library": return { games, folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
+    case "library": return { games: mockGuest() ? games.filter((g) => g.kind !== "Steam") : games, guest: mockGuest(), folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
     case "relocate": case "relocate_title": return mockMove(args.id, args.kind, args.group, args.name);
     case "rename": {
       const g = games.find((x) => x.id === args.id);
@@ -363,8 +366,17 @@ export function mock(cmd, args = {}) {
       };
     }
     case "groups": return { fan: ["Kirby", "Sonic The Hedgehog", "Super Mario Bros"], nonsteam: ["Demos"], rom: ["wii", "WIIU", "Switch"] };
-    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: false };
+    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: true, guest: mockGuest() };
     case "server_pair": return [args.url];
+    case "guests": return mockGuests;
+    case "guests_change": {
+      const c = args.change;
+      if (c === "new-code") mockGuests.code = ["KX7M2Q", "W3RHTE", "B9FJ4N"][mockGuests.n++ % 3];
+      else if (c === "no-code") mockGuests.code = "";
+      else if (c.steam !== undefined) mockGuests.steam = c.steam;
+      else if (c.remove) mockGuests.pcs = mockGuests.pcs.filter((p) => p.name !== c.remove);
+      return { ...mockGuests };
+    }
     case "theme_load": return { json: mockTheme.now, forced_default: false, path: "~/.config/steam-fan/theme.json", previous: mockTheme.prev };
     case "emulators_info": return {
       os: "linux", server: true,

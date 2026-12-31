@@ -126,6 +126,10 @@ export const api = {
   serverDiscover: () => call("server_discover"),
   serverBuilds: () => call("server_builds"),
   serverUpdate: () => call("server_update"),
+  // the guest code and the PCs that came in with it: { code, steam, pcs }
+  guests: () => call("guests"),
+  // "new-code", "no-code", { steam: true } or { remove: a PC's name }
+  guestsChange: (change) => call("guests_change", { change }),
   open: (target) => call("open", { target }),
   // false: Steam doesn't have it yet, playAdding puts it there and starts it
   play: (id) => call("play", { id }),

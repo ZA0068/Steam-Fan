@@ -7,6 +7,7 @@ Emulator games live in `roms/<system>/` on the shelf, for example `roms/wiiu/`, 
 3. brings the emulator's newer saves, save states and settings from the shelf;
 4. starts the game full screen;
 5. after it closes, sends the emulator's newer saves, states and settings back to the shelf.
+   Saves beside the game's file go too; games, updates, DLC and archives someone put there don't.
 
 So you can play on one PC and continue on another, or on the same PC over Steam Link.
 

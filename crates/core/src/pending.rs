@@ -44,8 +44,9 @@ thread_local! {
 }
 
 /// Is a change to be kept on this PC for later (the shelf can't be reached right now)?
+/// (Never for a guest: the shelf wouldn't take it.)
 pub(crate) fn later(cfg: &Config) -> bool {
-    on() && !cfg.shelf_online()
+    on() && !cfg.shelf_online() && !cfg.guest()
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

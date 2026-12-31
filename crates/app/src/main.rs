@@ -212,7 +212,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ServerCmd {
-    /// Pair this PC with the code from `steam-fan-server pair`, and add the address.
+    /// Pair this PC with the code from `steam-fan-server pair` (or as a guest, with the guest code),
+    /// and add the address.
     Pair { url: String, code: String },
     /// Add another address of the same server (tried in order).
     Add { url: String },
@@ -364,7 +365,7 @@ fn server(cmd: ServerCmd) -> anyhow::Result<()> {
                 cfg.servers.insert(0, url);
             }
             cfg.save()?;
-            println!("Paired. Run `steam-fan sync` to read the library from the server.");
+            println!("Paired{}. Run `steam-fan sync` to read the library from the server.", if cfg.guest() { " as a guest: this PC can download and play the games there, and its saves stay here" } else { "" });
         }
         ServerCmd::Add { url } => {
             let url = clean(&url);

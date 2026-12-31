@@ -3,6 +3,7 @@
 // browser's drag and drop: the window's own file drop (downloads from the file manager)
 // can't get in the way, on any system.
 import { foldered } from "./folders.js";
+import { me } from "./me.svelte.js";
 
 export const drag = $state({ on: false, game: null, x: 0, y: 0, over: null });
 
@@ -30,7 +31,7 @@ function targetAt(x, y, dragged) {
 
 /** A cover was pressed: a drag starts once the pointer has moved a bit. */
 export function press(e, game) {
-  if (e.button !== 0 || !foldered(game.kind)) return;
+  if (e.button !== 0 || !foldered(game.kind) || me.guest) return;
   start = { x: e.clientX, y: e.clientY, game };
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);

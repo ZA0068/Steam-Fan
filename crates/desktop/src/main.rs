@@ -154,6 +154,8 @@ struct LibraryView {
     unknown_systems: Vec<String>,
     has_sgdb_key: bool,
     configured: bool,
+    /// this PC only gets games (`Config::guest`)
+    guest: bool,
 }
 
 fn stamp(p: &std::path::Path) -> Option<u64> {
@@ -404,6 +406,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
             unknown_systems: steam_fan_core::shelf::unknown_systems(&cfg),
             has_sgdb_key: !artwork::sgdb_key().is_empty(),
             configured: Config::path().exists(),
+            guest: cfg.guest(),
         })
     })
     .await
@@ -572,6 +575,7 @@ fn send_saves(handle: &tauri::AppHandle, cfg: &Config) {
         let cfg = cfg.clone();
         app.jobs.start(handle, &format!("Backing up {name}'s saves"), On::light("saves", Some(on)), move |_| {
             match steam_fan_core::unsent::send(&cfg, &Db::open_default()?, &id) {
+                Ok(true) if cfg.guest() => Ok("The saves are put aside on this PC (Steam-Fan had been stopped together with the game)".into()),
                 Ok(true) => Ok("The saves are on the shelf (Steam-Fan had been stopped together with the game)".into()),
                 Ok(false) => Ok("Already done".into()),
                 Err(e) => {
@@ -789,7 +793,7 @@ fn remove(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res<u64>
     Ok(app.jobs.start(&handle, &format!("Removing {}", g.name), On::light("remove", Some(id)), move |_| {
         let db = Db::open_default()?;
         library::remove(&cfg, &db, &g)?;
-        Ok(format!("Removed {} from this PC; saves are on the shelf", g.name))
+        Ok(format!("Removed {} from this PC; {}", g.name, library::saves_are(&cfg)))
     }))
 }
 
@@ -1795,6 +1799,8 @@ struct SettingsView {
     keys: HashMap<&'static str, Key>,
     /// whether this PC holds a server token
     paired: bool,
+    /// … of a guest: it only gets games
+    guest: bool,
 }
 
 #[tauri::command]
@@ -1809,6 +1815,7 @@ fn settings(app: State<'_, App>) -> SettingsView {
         secrets_path: secrets::path().display().to_string(),
         keys,
         paired: !secrets::get(steam_fan_core::remote::TOKEN).is_empty(),
+        guest: cfg(&app).guest(),
     }
 }
 
@@ -2200,6 +2207,19 @@ async fn server_pair(app: State<'_, App>, url: String, code: String) -> Res<Vec<
     Ok(list)
 }
 
+/// The guest code, and the PCs that came in with it.
+#[tauri::command]
+async fn guests(app: State<'_, App>) -> Res<steam_fan_core::remote::Guests> {
+    let cfg = cfg(&app);
+    blocking(move || steam_fan_core::remote::guests(&cfg).map_err(err)).await
+}
+
+#[tauri::command]
+async fn guests_change(app: State<'_, App>, change: steam_fan_core::remote::GuestsChange) -> Res<steam_fan_core::remote::Guests> {
+    let cfg = cfg(&app);
+    blocking(move || steam_fan_core::remote::guests_change(&cfg, &change).map_err(err)).await
+}
+
 /// Steam-Fan-Servers on the home network.
 #[tauri::command]
 async fn server_discover() -> Res<Vec<String>> {
@@ -2447,6 +2467,29 @@ fn picture_bytes(cfg: &Config, url: &str, crop: Option<artwork::Crop>) -> Res<Ve
     }
 }
 
+/// What changes the shelf, or shows how it's kept. On a guest's PC the window doesn't offer these;
+/// asked for anyway, they end here, before anything is done on this PC. (The server refuses a
+/// guest whatever its Steam-Fan asks.)
+const NOT_FOR_GUESTS: &[&str] = &[
+    "archive_upload", "art_set_url", "art_set_file", "art_remove", "import_place", "add_version", "place_set", "place_make_real", "tags_set", "info_save",
+    "screenshots_add", "screenshots_add_urls", "screenshot_remove", "screenshots_adopt", "relocate", "relocate_title", "rename", "make_versions",
+    "folder_make", "folder_rename", "folder_left", "folder_delete", "set_newest", "set_separate", "redownload", "check_update", "own_update_check", "own_update", "own_update_undo",
+    "mod_add", "mod_remove", "save_back", "kept_list", "kept_add", "kept_get", "kept_sort", "kept_remove", "recomp_send", "server_update",
+    "emulator_get", "emulator_add", "emulator_system_add", "trash_remove", "trash_list", "trash_restore", "trash_delete", "guests", "guests_change",
+];
+
+type Handler = dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync;
+
+fn for_guests_too(handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static) -> Box<Handler> {
+    Box::new(move |invoke| {
+        if NOT_FOR_GUESTS.contains(&invoke.message.command()) && invoke.message.webview_ref().state::<App>().cfg.lock().unwrap().guest() {
+            invoke.resolver.reject(steam_fan_core::remote::GUEST_NO);
+            return true;
+        }
+        handler(invoke)
+    })
+}
+
 fn main() {
     // already running (in the tray): that one comes forward
     if tray::one::already_running() {
@@ -2465,13 +2508,13 @@ fn main() {
             std::thread::spawn(move || responder.respond(serve_art(&cfg, &req)));
         })
         .manage(App { cfg: Mutex::new(cfg), jobs: Jobs::default() })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(for_guests_too(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
             import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
-            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human
-        ])
+            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change
+        ]))
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title("Steam-Fan");

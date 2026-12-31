@@ -266,7 +266,7 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
     let rc = status.code().unwrap_or(1);
     db.log(&g.id, &format!("exited ({rc})"));
     shelf_follows(cfg, db, g, &local, began);
-    if unfinished && !crate::recomps::unfinished(cfg, g) {
+    if unfinished && !cfg.guest() && !crate::recomps::unfinished(cfg, g) {
         db.log(&g.id, "it's set up on this PC now: its page can put the finished game on the shelf");
         crate::notify(&format!("{} is set up", g.name), "Its page in Steam-Fan can put the finished game on the shelf, so it never has to be set up again.");
     }
@@ -284,7 +284,10 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         }
     } else if let Err(e) = saves::backup(cfg, g) {
         db.log(&g.id, &format!("saves not backed up: {e:#}"));
-        crate::notify(&format!("{}: saves not backed up", g.name), "The shelf isn't reachable. Steam-Fan sends them when it's back.");
+        // (a guest's are on this PC anyway)
+        if !cfg.guest() {
+            crate::notify(&format!("{}: saves not backed up", g.name), "The shelf isn't reachable. Steam-Fan sends them when it's back.");
+        }
     } else {
         db.log(&g.id, "saves backed up");
         if let Some(p) = playing {
@@ -350,7 +353,7 @@ fn no_crash_file(command: &mut Command) {
 /// `updater/`): the shelf gets the same update, which the server downloads from the game's update
 /// server itself (nothing goes over this PC's network). It only does when there's a newer version.
 fn shelf_follows(cfg: &Config, db: &Db, g: &Game, local: &Path, began: std::time::SystemTime) {
-    if crate::game_updater::here(local).is_none() {
+    if cfg.guest() || crate::game_updater::here(local).is_none() {
         return;
     }
     let touched = std::fs::read_dir(local.join("updater"))
@@ -520,6 +523,7 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     let mut sent = true;
     if let Some((d, ready)) = &kept {
         match crate::emulators::push_data(cfg, d, ready) {
+            Ok(_) if cfg.guest() => {}
             Ok(n) => db.log(&g.id, &format!("{n} {} files (saves, states, settings) backed up", d.name)),
             Err(e) => {
                 sent = false;
@@ -539,7 +543,7 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
         p.sent();
     }
     if hung {
-        let how = if sent { "Your saves are backed up." } else { "Your saves are on this PC; Steam-Fan sends them to the shelf when it can." };
+        let how = if cfg.guest() { "Your saves are on this PC." } else if sent { "Your saves are backed up." } else { "Your saves are on this PC; Steam-Fan sends them to the shelf when it can." };
         crate::notify("Ryujinx was stuck, so Steam-Fan closed it", how);
     }
     Ok(rc)

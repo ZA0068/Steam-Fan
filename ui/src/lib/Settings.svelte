@@ -4,6 +4,7 @@
   import Appearance from "./Appearance.svelte";
   import Emulators from "./Emulators.svelte";
   import Trash from "./Trash.svelte";
+  import Guests from "./Guests.svelte";
 
   let { games = [], onsaved } = $props();
   let s = $state(null);
@@ -17,7 +18,12 @@
     const r = await api.settings();
     c = JSON.parse(JSON.stringify(r.config));
     s = r;
-    if (r.config.servers.length) loadBuilds();
+    if (r.config.servers.length && !r.guest) loadBuilds();
+    // a PC that isn't paired yet: its server is most likely on the same network
+    if (!r.config.servers.length && !r.paired && found === null) {
+      await find();
+      if (!newServer && found?.length === 1) newServer = found[0];
+    }
   }
 
   // the code the server runs, and the server program this PC can send it
@@ -52,6 +58,7 @@
   let newServer = $state("");
   let code = $state("");
   let pairing = $state(false);
+  const canPair = $derived(!!newServer.trim() && code.replace(/[^a-z0-9]/gi, "").length >= 6 && !pairing);
   let up = $state({});
   $effect(() => {
     if (!c) return;
@@ -64,6 +71,8 @@
       c.servers = await api.serverPair(newServer, code);
       newServer = code = "";
       await load();
+      // nothing here yet: straight to the library
+      if (!games.length || s.guest) return onsaved();
       saved = "Paired with the server";
       setTimeout(() => (saved = ""), 2500);
     } catch (e) {
@@ -137,7 +146,11 @@
     <div class="scroll">
       <section>
         <h3>Steam-Fan-Server</h3>
-        <p class="muted">With a server, the shelf is on it: games, pictures and saves come over the network, and the shelf setting below is not used. Addresses are tried in order (e.g. the home network first, then Tailscale). Leave empty to use the shelf folder directly.</p>
+        {#if s.guest}
+          <p class="muted"><span class="dot good"></span> This PC is a <b>guest</b> of this shelf: you can download its games and play them. Your saves stay on this PC, and nothing on the shelf can be changed from here.</p>
+        {:else}
+          <p class="muted">With a server, the shelf is on it: games, pictures and saves come over the network, and the shelf setting below is not used. Addresses are tried in order (e.g. the home network first, then Tailscale). Leave empty to use the shelf folder directly.</p>
+        {/if}
         {#each c.servers as u, i}
           <div class="line">
             <span class="pill"><span class="dot" class:good={up[u]} class:bad={up[u] === false}></span>{up[u] == null ? "checking…" : up[u] ? "answers" : "no answer"}</span>
@@ -158,15 +171,19 @@
         </div>
         <div class="line">
           <input class="input" placeholder="http://192.168.1.41:8484" bind:value={newServer} />
-          <input class="input code" placeholder="pairing code" maxlength="6" bind:value={code} />
-          <button class="btn" disabled={!newServer.trim() || code.trim().length < 6 || pairing} onclick={pair}>{pairing ? "Pairing…" : "Pair"}</button>
+          <input class="input code" placeholder="code" maxlength="12" autocomplete="off" spellcheck="false" bind:value={code} onkeydown={(e) => e.key === "Enter" && canPair && pair()} />
+          <button class="btn" disabled={!canPair} onclick={pair}>{pairing ? "Pairing…" : "Pair"}</button>
           <button class="btn ghost" disabled={!newServer.trim()} onclick={addServer}>Add without pairing</button>
         </div>
         <p class="faint small">
-          {#if s.paired}<span class="dot good"></span> This PC is paired.{:else}Not paired yet.{/if}
-          Get a code on the NAS with <span class="mono">docker exec steam-fan-server steam-fan-server pair</span>. Another address of the same server needs no new code.
+          {#if s.guest}
+            To be able to change the shelf from this PC too, type a 6-digit code from the NAS here.
+          {:else}
+            {#if s.paired}<span class="dot good"></span> This PC is paired and can do everything.{:else}Not paired yet. With a <b>guest code</b> (letters in it) this PC can download and play games. With a 6-digit code it can do everything.{/if}
+            Get a 6-digit code on the NAS with <span class="mono">docker exec steam-fan-server steam-fan-server pair</span>. Another address of the same server needs no new code.
+          {/if}
         </p>
-        {#if s.config.servers.length}
+        {#if s.config.servers.length && !s.guest}
           <div class="build">
             <span class="dot" class:good={builds?.state === "same"}></span>
             <div class="grow">
@@ -198,6 +215,9 @@
         {/if}
       </section>
 
+      {#if s.paired && s.config.servers.length && !s.guest}<Guests servers={s.config.servers} />{/if}
+
+      {#if !s.guest}
       <section>
         <h3>Shelf</h3>
         <p class="muted">Where all your games are stored: the NAS share mounted on this PC, or any folder.</p>
@@ -213,9 +233,11 @@
       </section>
 
       <Trash />
+      {/if}
 
       <Appearance />
 
+      {#if !s.guest}
       <section>
         <h3>API keys</h3>
         <p class="muted">Kept in <span class="mono">{s.secrets_path}</span>, readable only by you. An environment variable with the same name takes priority.</p>
@@ -236,6 +258,7 @@
         {/each}
         {#if saved}<p class="good">{saved}</p>{/if}
       </section>
+      {/if}
 
       <section>
         <h3>This PC</h3>

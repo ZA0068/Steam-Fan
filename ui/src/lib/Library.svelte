@@ -7,6 +7,7 @@
   import { jobsUi, dock } from "./jobsui.svelte.js";
   import { onMount } from "svelte";
   import { look } from "./look.svelte.js";
+  import { me } from "./me.svelte.js";
   import { drag, press } from "./drag.svelte.js";
   import { shownFolder, realFolder, within, foldered, parentOf, roomInside, isSystem, shownPath, maxParts } from "./folders.js";
 
@@ -152,6 +153,7 @@
   function openMenu(e, t) {
     e.preventDefault();
     e.stopPropagation();
+    if (me.guest) return;
     menu = { x: Math.min(e.clientX, innerWidth - 240), y: Math.min(e.clientY, innerHeight - 210), t };
   }
   function newFolder(parent) {
@@ -200,7 +202,7 @@
     onfolderdeleted?.(kind, path);
   }
   // a folder on the shelf without games (nor any that a search or a filter hides, or shown there softly)
-  const hollow = (path) => realPaths.has(path) && !games.some((g) => g.kind === view && (within(realFolder(g), path) || within(shownFolder(g), path)));
+  const hollow = (path) => !me.guest && realPaths.has(path) && !games.some((g) => g.kind === view && (within(realFolder(g), path) || within(shownFolder(g), path)));
   function focus(node) {
     node.focus();
     node.select();
@@ -227,7 +229,7 @@
   });
 
   const tileTitle = (t) =>
-    `${shownPath(t.path)}: ${t.n} game${t.n === 1 ? "" : "s"}. ${t.virtual ? "Placed here softly." : "Drop games here to put them in; right-click for more."}`;
+    `${shownPath(t.path)}: ${t.n} game${t.n === 1 ? "" : "s"}. ${me.guest ? "" : t.virtual ? "Placed here softly." : "Drop games here to put them in; right-click for more."}`;
 
   function badge(g) {
     if (g.kind === "Steam") {
@@ -255,12 +257,12 @@
       <input class="input" placeholder="Search games or groups" bind:value={search} />
     </div>
     <div class="actions">
-      {#if foldered(view) && (folder ? roomInside(view, folder) : view !== "Rom")}
+      {#if !me.guest && foldered(view) && (folder ? roomInside(view, folder) : view !== "Rom")}
         <button class="btn" disabled={!online} onclick={() => newFolder(folder)}
           title={online ? (folder ? `A folder inside ${shownPath(folder)}` : "A folder on the shelf to keep games in") : "The shelf is offline"}><Icon name="folder" /> New folder</button>
       {/if}
       <button class="btn" disabled={running("read") || !status.shelf_online} onclick={() => api.refresh(false)} title="Look for new or changed games on the shelf"><Icon name="refresh" /> Read shelf</button>
-      <button class="btn" disabled={running("art") || !status.shelf_online} onclick={() => api.refreshArt(false)} title="Copy artwork from the shelf and find missing covers on SteamGridDB"><Icon name="artwork" /> Artwork</button>
+      <button class="btn" disabled={running("art") || !status.shelf_online} onclick={() => api.refreshArt(false)} title={me.guest ? "Copy artwork from the shelf" : "Copy artwork from the shelf and find missing covers on SteamGridDB"}><Icon name="artwork" /> Artwork</button>
       {#if status.steam_running}
         <button class="btn primary" disabled={running("steam") || !status.shelf_online}
           onclick={() => (askRestart = true)}
@@ -276,7 +278,7 @@
     </div>
   </header>
 
-  {#if !hasKey && (view === "all" || view !== "Steam")}
+  {#if !hasKey && !me.guest && (view === "all" || view !== "Steam")}
     <div class="hint">Covers for fan and non-Steam games come from SteamGridDB. Add your API key in <b>Settings</b>, or open a game and upload pictures yourself.</div>
   {/if}
   {#if unknown?.length && (view === "all" || view === "Rom")}
@@ -305,14 +307,18 @@
       <div class="empty">
         <img src="/logo.svg" alt="" />
         <h2>Your shelf looks empty</h2>
-        <p class="muted">Press <b>Read shelf</b> to look at it, or add your first game.</p>
-        <button class="btn primary" onclick={onadd}>＋ Add game</button>
+        {#if me.guest}
+          <p class="muted">Press <b>Read shelf</b> to look at it.</p>
+        {:else}
+          <p class="muted">Press <b>Read shelf</b> to look at it, or add your first game.</p>
+          <button class="btn primary" onclick={onadd}>＋ Add game</button>
+        {/if}
       </div>
     {:else if shown.length === 0 && loaded && view === "tags" && !group}
       <div class="empty">
         <h2>No collections yet</h2>
-        <p class="muted">A collection groups games by name only: nothing moves on the shelf, and a game can be in several.
-          Open a game and press <b>＋ Collection</b> under its name. To move folders together instead, use <b>Move / Rename</b>.</p>
+        {#if !me.guest}<p class="muted">A collection groups games by name only: nothing moves on the shelf, and a game can be in several.
+          Open a game and press <b>＋ Collection</b> under its name. To move folders together instead, use <b>Move / Rename</b>.</p>{/if}
       </div>
     {:else if shown.length === 0 && loaded && !(foldering && rows.length)}
       <p class="muted none">No games match.</p>
@@ -324,12 +330,12 @@
         <h3 data-folder={isRow ? s.path : undefined} data-kind={view} class:over={isRow && isOver(s.path)}
           oncontextmenu={isRow ? (e) => openMenu(e, tile(s.path)) : undefined}>
           {#if isRow && !folder}
-            <button class="sect" onclick={() => onnav({ folder: s.path })} title="Open {s.title}. Drop games here to put them in; right-click for more">{s.title}</button>
+            <button class="sect" onclick={() => onnav({ folder: s.path })} title="Open {s.title}{me.guest ? '' : '. Drop games here to put them in; right-click for more'}">{s.title}</button>
           {:else if !s.tiles && !group && view !== "all" && view !== "pc"}
             <button class="sect" onclick={() => onnav({ group: s.title })} title="Only {s.title}">{s.title}</button>
           {:else}{s.title}{/if}
           <span>{s.games.length + (s.tiles ?? []).reduce((n, t) => n + t.n, 0)}</span>
-          {#if isRow && roomInside(view, s.path)}
+          {#if isRow && !me.guest && roomInside(view, s.path)}
             <button class="hnew" disabled={!online} onclick={() => newFolder(s.path)} title={online ? `A new folder in ${shownPath(s.path)}` : "The shelf is offline"}>＋ New folder</button>
           {/if}
           {#if isRow && hollow(s.path)}
@@ -338,7 +344,7 @@
           {/if}
         </h3>
         {#if isRow && !s.games.length && !s.tiles.length}
-          <p class="faint emptyrow">Nothing in it yet: drag games onto it, or drop a download here.</p>
+          <p class="faint emptyrow">Nothing in it yet{#if !me.guest}: drag games onto it, or drop a download here{/if}.</p>
         {/if}
         {#if layout === "list"}
           <div class="list" class:bare={!s.games.length && !s.tiles?.length}>

@@ -2,6 +2,7 @@
   import Icon from "./Icon.svelte";
   import DeleteFolder from "./DeleteFolder.svelte";
   import { api } from "./api.js";
+  import { me } from "./me.svelte.js";
   import { drag } from "./drag.svelte.js";
   import { realFolder, shownFolder, shownPath, foldered, maxParts, parentOf, roomInside, isSystem } from "./folders.js";
   let {
@@ -30,7 +31,8 @@
     { id: "Recomp", label: "Recomps", icon: "recomp", n: count((g) => g.kind === "Recomp") },
     { id: "Rom", label: "Emulator games", icon: "rom", n: count((g) => g.kind === "Rom") },
     { id: "Steam", label: "Steam archive", icon: "steam", n: count((g) => g.kind === "Steam") },
-  ]);
+    // (guests don't see Steam games, unless that's turned on)
+  ].filter((it) => !(me.guest && it?.id === "Steam" && !it.n)));
 
   // ---------------------------------------------------------------- folders
   // which parts of the tree are open ("Fan", "Fan|Sonic"), kept on this PC
@@ -102,6 +104,7 @@
 
   function openMenu(e, kind, f) {
     e.preventDefault();
+    if (me.guest) return;
     menu = { x: Math.min(e.clientX, innerWidth - 220), y: Math.min(e.clientY, innerHeight - 170), kind, f };
   }
   function startNew(kind, parent = "") {
@@ -169,11 +172,11 @@
     <img src="/logo.svg" alt="" />
     <div>
       <strong>Steam-Fan</strong>
-      <small>shelf · box · Steam</small>
+      <small>{me.guest ? "guest: download and play" : "shelf · box · Steam"}</small>
     </div>
   </div>
 
-  <button class="btn primary add" onclick={onadd} title="Add game"><Icon name="add" /><span class="addLabel">Add game</span></button>
+  {#if !me.guest}<button class="btn primary add" onclick={onadd} title="Add game"><Icon name="add" /><span class="addLabel">Add game</span></button>{/if}
 
   <nav>
     {#each items as it}
@@ -181,7 +184,7 @@
         {@const tk = foldered(it.id) ? it.id : null}
         <div class="krow">
           <button class="item" class:on={page === "library" && view === it.id && !(tk && folder)} onclick={() => onview(it.id)}
-            oncontextmenu={tk && tk !== "Rom" ? (e) => openMenu(e, tk, null) : undefined} title="{it.label} ({it.n}){tk && tk !== 'Rom' ? '. Right-click: new folder' : ''}">
+            oncontextmenu={tk && tk !== "Rom" ? (e) => openMenu(e, tk, null) : undefined} title="{it.label} ({it.n}){tk && tk !== 'Rom' && !me.guest ? '. Right-click: new folder' : ''}">
             <span class="ic"><Icon name={it.icon} /></span>
             <span class="label">{it.label}</span>
             <span class="n">{it.n}</span>
@@ -194,7 +197,7 @@
           <div class="tree">
             {#each tree[tk] as f (f.path)}{@render branch(tk, f, 1)}{/each}
             {#if edit && edit.kind === tk && edit.path === null && !edit.parent}{@render newRow(1)}{/if}
-            {#if !dropping && tk !== "Rom"}
+            {#if !dropping && tk !== "Rom" && !me.guest}
               <button class="fold d1 newf" disabled={!online} onclick={() => startNew(tk)} title={online ? "A folder on the shelf to keep games in" : "The shelf is offline"}>＋ New folder</button>
             {/if}
           </div>
@@ -222,7 +225,7 @@
           <button class="tw" onclick={() => toggle(`${kind}|${f.path}`)} title={open.has(`${kind}|${f.path}`) ? "Hide the folders inside" : "Show the folders inside"}>{open.has(`${kind}|${f.path}`) ? "▾" : "▸"}</button>
         {:else}<span class="tw"></span>{/if}
         <button class="fname" onclick={() => onfolder(kind, f.path)} oncontextmenu={(e) => openMenu(e, kind, f)}
-          title="{shownPath(f.path)}: {f.n} game{f.n === 1 ? '' : 's'}. Drop a game or a download here to put it in; right-click for more">
+          title="{shownPath(f.path)}: {f.n} game{f.n === 1 ? '' : 's'}{me.guest ? '' : '. Drop a game or a download here to put it in; right-click for more'}">
           <span class="fic"><Icon name="folder" /></span><span class="label">{f.name}</span><span class="n">{f.n}</span>
         </button>
       </div>

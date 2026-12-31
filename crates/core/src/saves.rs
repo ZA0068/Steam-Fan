@@ -39,6 +39,27 @@ fn temp_files(rel: &Path) -> bool {
     rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case("Temp"))
 }
 
+/// A game itself, an update, DLC, or an archive: someone put it beside an emulator game. However
+/// new it is here, it isn't a save.
+fn game_file(rel: &Path) -> bool {
+    #[rustfmt::skip]
+    const TYPES: &[&str] = &[
+        "nsp", "nsz", "xci", "xcz", "nca", "ncz", "nro",
+        "iso", "gcm", "gcz", "ciso", "cso", "chd", "wbfs", "wad", "rvz", "wia", "wbf1", "dol",
+        "wua", "wud", "wux", "rpx", "wuhb", "tmd", "tik", "app", "h3",
+        "3ds", "3dsx", "cia", "cci", "cxi", "nds", "dsi", "srl",
+        "gb", "gbc", "gba", "nes", "sfc", "smc", "n64", "z64", "v64",
+        "pkg", "rap", "edat", "pbp", "cue", "mds", "mdf",
+        "zip", "7z", "rar", "gz", "xz", "zst", "tar",
+    ];
+    let Some(e) = rel.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
+    // (`.r00`: part of an old .rar)
+    TYPES.contains(&e.as_str()) || (e.len() == 3 && e.starts_with('r') && e[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Bigger than any save an emulator writes beside a game.
+const TOO_BIG: u64 = 64 << 20;
+
 /// In a game's save area (`game/...`): sent by an earlier Steam-Fan, but nothing worth keeping. It
 /// stays on the shelf, and doesn't travel any more.
 pub fn not_a_save(g: &Game, rel: &str) -> bool {
@@ -47,7 +68,7 @@ pub fn not_a_save(g: &Game, rel: &str) -> bool {
         // the area is the whole system's: the old pile, and what belongs to its other games
         Kind::Rom => {
             let mine = |r: &str| r.strip_prefix(&g.rel).is_some_and(|r| r.starts_with('/'));
-            rel.starts_with(&format!("{PILE}/")) || rel.strip_prefix("games/").is_some_and(|r| !mine(r))
+            rel.starts_with(&format!("{PILE}/")) || rel.strip_prefix("games/").is_some_and(|r| !mine(r) || game_file(Path::new(r)))
         }
         _ => false,
     }
@@ -90,7 +111,8 @@ fn original(cfg: &Config, g: &Game) -> PathBuf {
 }
 
 pub fn backup(cfg: &Config, g: &Game) -> Result<()> {
-    if !cfg.shelf_online() {
+    // (a guest's go nowhere: they're only put aside on this PC, so a game can be removed)
+    if !cfg.shelf_online() && !cfg.guest() {
         bail!("the shelf isn't reachable, so saves were not backed up");
     }
     let local = g.local_path(cfg);
@@ -123,7 +145,8 @@ pub fn backup(cfg: &Config, g: &Game) -> Result<()> {
         Kind::Rom => {
             // saves some emulators write beside the game file (mGBA, melonDS)
             if local.is_dir() {
-                let skip = |rel: &Path| our_files(rel) || from_the_pile(&saves, &local, rel);
+                let big = |rel: &Path| !named_like_a_save(rel) && std::fs::metadata(local.join(rel)).is_ok_and(|m| m.is_file() && m.len() > TOO_BIG);
+                let skip = |rel: &Path| our_files(rel) || game_file(rel) || big(rel) || from_the_pile(&saves, &local, rel);
                 let changed = if cfg.server_mode() {
                     crate::remote::changed_files(cfg, g, &local, &skip)?
                 } else {
@@ -170,8 +193,11 @@ pub fn restore_game_folder(cfg: &Config, g: &Game) -> Result<u64> {
     if !src.is_dir() {
         return Ok(0);
     }
-    let recomp = g.kind == Kind::Recomp;
-    let skip = |rel: &Path| recomp && crate::recomps::never_saves(rel);
+    let skip = |rel: &Path| match g.kind {
+        Kind::Recomp => crate::recomps::never_saves(rel),
+        Kind::Rom => game_file(rel),
+        _ => false,
+    };
     let n = transfer::copy_tree(&src, &g.local_path(cfg), &skip, &transfer::Cancel::default(), &mut |_| {})?;
     Ok(n.total_files)
 }
@@ -289,6 +315,35 @@ mod tests {
             .collect();
         l.sort();
         l
+    }
+
+    /// An update put beside a game after it was downloaded isn't a save, and the ones an earlier
+    /// Steam-Fan took for saves don't come back.
+    #[test]
+    fn updates_beside_a_game_arent_saves() {
+        let t = tempfile::tempdir().unwrap();
+        let text = |d: &str| t.path().join(d).to_string_lossy().into_owned();
+        let cfg = Config { shelf: text("shelf"), rom_local: text("pc"), ..Default::default() };
+        fs::create_dir_all(t.path().join("shelf/fangames")).unwrap();
+        let g = game("Three");
+        put(&g.shelf_path(&cfg).join("Three.xci"), "game", 1_000);
+        let pc = g.local_path(&cfg);
+        put(&pc.join("Three.xci"), "game", 1_000);
+        put(&pc.join(MARKER), "now", 10_000);
+        for f in ["Three [v2].nsp", "DLC/pack.NSZ", "update/part.r01", "Three.sav", "notes.txt"] {
+            put(&pc.join(f), "x", 20_000);
+        }
+        fs::File::create(pc.join("unknown.pak")).unwrap().set_len(TOO_BIG + 1).unwrap();
+        fs::File::create(pc.join("big.sav")).unwrap().set_len(TOO_BIG + 1).unwrap();
+        backup(&cfg, &g).unwrap();
+        assert_eq!(files(&kept(&cfg, &g)), ["Three.sav", "big.sav", "notes.txt"]);
+
+        // one sent before
+        put(&kept(&cfg, &g).join("Three [v1].nsp"), "old", 20_000);
+        assert!(not_a_save(&g, "games/Three/Three [v1].nsp") && !not_a_save(&g, "games/Three/Three.sav"));
+        fs::remove_dir_all(&pc).unwrap();
+        restore_game_folder(&cfg, &g).unwrap();
+        assert_eq!(files(&pc), ["Three.sav", "big.sav", "notes.txt"]);
     }
 
     /// Two games of one system: what one keeps in its folder never gets into the other's.

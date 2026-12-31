@@ -3,6 +3,7 @@
   // emulators kept on the shelf (downloaded for you, or added from a file).
   import { onMount } from "svelte";
   import { api, pickFile, human } from "./api.js";
+  import { me } from "./me.svelte.js";
 
   let { c = $bindable(), games = [], onerror } = $props();
   let info = $state(null);
@@ -56,7 +57,7 @@
     const now = JSON.stringify(info?.on_shelf ?? null);
     if (info && now !== seen) {
       seen = now;
-      loadNewest(false);
+      if (!me.guest) loadNewest(false);
     }
   });
   const updates = $derived(newest.filter((n) => n.newer));
@@ -146,7 +147,8 @@
   <h3>Emulators</h3>
   <p class="muted">
     Emulators are kept on the shelf like games: each PC copies the one for its system when you play, set up to keep everything in its own folder.
-    Their <b>saves, save states and settings</b> (controller layouts too) go back to the shelf after playing, so every PC continues where you stopped.
+    {#if me.guest}Your <b>saves, save states and settings</b> stay on this PC.
+    {:else}Their <b>saves, save states and settings</b> (controller layouts too) go back to the shelf after playing, so every PC continues where you stopped.{/if}
   </p>
 
   {#if !info}
@@ -167,24 +169,26 @@
               {@const test = previewOf(d, os)}
               {@const shown = s.version === "by hand" && n?.have && n.have !== s.version ? n.have : s.version}
               <span class="ok" title="{human(s.size)} on the shelf{shown !== s.version ? `; added by hand, the same file as the ${shown} release` : ''}">✓ {shown}</span>
-              {#if n?.newer}
+              {#if n?.newer && !me.guest}
                 <button class="btn small primary" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os, line)} title="Download {d.name} {n.newest} onto the shelf in place of {s.version}. Each PC takes it the next time it plays, with its settings and saves.">{isBusy(d.id, os) ? "Updating…" : `Update to ${n.newest.replace(line ? line + " " : "", "")}`}</button>
               {:else if n && n.newer === false}
                 <span class="faint small" title="Looked up {n.newest ? 'the newest: ' + n.newest : ''}">newest</span>
-              {:else if n?.newest}
+              {:else if n?.newest && !me.guest}
                 <button class="link" onclick={() => getEmu(d.id, os, line)} title="The shelf's has no version in its name. Download {n.newest} in its place">get {n.newest}</button>
-              {:else if d.github.includes(os)}
+              {:else if d.github.includes(os) && !me.guest}
                 <button class="link" onclick={() => getEmu(d.id, os, line)} title="Download the newest release">update</button>
               {/if}
               {#if n?.limited}<span class="faint small" title={n.error}>checks at {clock(n.retry_at)}</span>{:else if n?.error}<span class="bad small" title={n.error}>couldn't check</span>{/if}
-              {#if test}
+              {#if test && !me.guest}
                 {#if line === test}
                   <button class="link" onclick={() => getEmu(d.id, os)} title="Use {d.name}'s releases instead of its {test} test builds">use releases</button>
                 {:else}
                   <button class="link" onclick={() => getEmu(d.id, os, test)} title="{d.name}'s {test} builds: every change as soon as it's made, newer and less tested than its releases">use {test}</button>
                 {/if}
               {/if}
-              <button class="link" onclick={() => addFile(d.id, os, false)} title="Replace it with a file you downloaded">replace</button>
+              {#if !me.guest}<button class="link" onclick={() => addFile(d.id, os, false)} title="Replace it with a file you downloaded">replace</button>{/if}
+            {:else if me.guest}
+              <span class="faint small">{os === "linux" && d.installed.length ? `package (${d.installed[0]})` : "not on the shelf"}</span>
             {:else if d.builds.includes(os)}
               {#if d.github.includes(os)}
                 <button class="btn small" disabled={isBusy(d.id, os)} onclick={() => getEmu(d.id, os)} title="Download the newest release onto the shelf">{isBusy(d.id, os) ? "Getting…" : "Get"}</button>
@@ -201,6 +205,7 @@
         {/each}
       {/each}
     </div>
+    {#if !me.guest}
     <div class="row updates">
       {#if updates.length}
         <span class="newer">{updates.length === 1 ? `${defOf(updates[0].id)?.name} has a newer version.` : `${updates.length} emulators have newer versions.`}</span>
@@ -214,11 +219,13 @@
       Dolphin for Windows has no download Steam-Fan knows: download it from its page and use <b>file…</b>.
       On Linux an emulator installed as a package is used when the shelf has none{#if info.os === "linux"}; Dolphin then keeps its data in Steam-Fan's folder too{/if}.
     </p>
+    {/if}
 
     <h4>System files</h4>
     <p class="faint small">
-      Some emulators need files from your own console before games start. Pick the file, a zip or a folder: Steam-Fan takes out what's needed, checks it, and puts it where the emulator looks, in its folder on the shelf.
-      Every PC gets it the next time it plays.
+      {#if me.guest}Some emulators need these before games start. What the shelf has comes with the emulator the next time you play.
+      {:else}Some emulators need files from your own console before games start. Pick the file, a zip or a folder: Steam-Fan takes out what's needed, checks it, and puts it where the emulator looks, in its folder on the shelf.
+      Every PC gets it the next time it plays.{/if}
     </p>
     {#if sysError}<p class="bad small">{sysError}</p>{/if}
     <div class="sys">
@@ -231,10 +238,10 @@
           {:else if h.needed && wanted(h.emulator)}<span class="bad">missing</span>
           {:else if h.needed}<span class="faint">not needed yet: no {defOf(h.emulator)?.systems[0] ?? ""} games on the shelf</span>
           {:else}<span class="faint">none</span>{/if}
-          <div class="faint">{h.hint}</div>
+          {#if !me.guest}<div class="faint">{h.hint}</div>{/if}
         </div>
         <div class="sysbtns">
-          {#if h.addable}
+          {#if h.addable && !me.guest}
             <button class="btn small" disabled={busy[k] != null} onclick={() => addSys(h, false)} title="A file, or a zip with it">{busy[k] != null ? "Adding…" : h.count ? "Replace…" : "Add…"}</button>
             <button class="link" disabled={busy[k] != null} onclick={() => addSys(h, true)} title="A folder with it">folder…</button>
           {/if}

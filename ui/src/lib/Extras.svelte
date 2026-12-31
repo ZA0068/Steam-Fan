@@ -2,6 +2,7 @@
   // An emulator game's updates and DLC, on its page: what the shelf and this PC have, and which
   // of them the emulator uses. They're files (or folders) of their own on the shelf, found by
   // their ids; this PC gets them with the game, or before the next Play.
+  import { me } from "./me.svelte.js";
   import { api, human } from "./api.js";
 
   let { id, jobs = [], held = false, waitFor = "", online = false } = $props();
@@ -85,16 +86,16 @@
     {/if}
     {#if look.why}<p class="note warn small">{online ? "The shelf's updates and DLC can't be shown" : "The shelf can't be asked now"}: {look.why}</p>{/if}
     <p class="muted small">
-      {#if look.form === "folder"}
+      {#if !me.guest && look.form === "folder"}
         To add one, put its folder on the shelf beside the games, whatever it's called: Steam-Fan knows it by the id inside it.
-      {:else}
+      {:else if !me.guest}
         To add one, put its .nsp in the game's folder on the shelf.
       {/if}
-      Every PC gets it before the next Play, and {emu} uses the newest.
+      {me.guest ? "They come before the next Play" : "Every PC gets it before the next Play"}, and {emu} uses the newest.
     </p>
     <div class="row">
       {#if waiting.length}<button class="btn small" disabled={held || !online} title={held ? waitFor : "Otherwise it comes when you press Play"} onclick={getNow}>Get {waiting.length === 1 ? "it" : "them"} now ({human(waiting.reduce((n, r) => n + r.size, 0))})</button>{/if}
-      {#if online}<button class="btn small ghost" onclick={() => api.open(look.place)} title={look.place}>Open the folder on the shelf</button>{/if}
+      {#if online && !me.guest}<button class="btn small ghost" onclick={() => api.open(look.place)} title={look.place}>Open the folder on the shelf</button>{/if}
     </div>
     {#each working.filter((j) => j.what === "extras") as j (j.id)}<p class="small note">{j.title}: {j.status || "starting"}…</p>{/each}
     {#each ended as j (j.id)}<p class="small note" class:bad={j.error}>{j.error ?? j.result}</p>{/each}

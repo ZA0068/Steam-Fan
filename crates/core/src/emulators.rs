@@ -1169,7 +1169,8 @@ pub fn command(d: &Def, ready: &Ready, rom: &Path) -> Vec<String> {
     c
 }
 
-/// Before playing: newer saves, states and settings from the shelf.
+/// Before playing: newer saves, states and settings from the shelf. (A guest gets only what games
+/// need to start, `system_files`: the server sends it nothing else.)
 pub fn pull_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
     let os = this_os();
     let mut n = 0;
@@ -1188,8 +1189,11 @@ pub fn pull_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
     Ok(n)
 }
 
-/// After playing: newer saves, states and settings to the shelf.
+/// After playing: newer saves, states and settings to the shelf. (A guest's stay where they are.)
 pub fn push_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
+    if cfg.guest() {
+        return Ok(0);
+    }
     let os = this_os();
     let mut n = 0;
     if cfg.server_mode() {

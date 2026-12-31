@@ -26,6 +26,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The token this PC got when it was paired, kept with the other secrets.
 pub const TOKEN: &str = "STEAM_FAN_SERVER_TOKEN";
+/// How the token of a guest starts: a PC paired with the guest code, which only gets games.
+pub const GUEST: &str = "guest-";
+/// The server knows guests.
+pub const GUESTS: &str = "guests";
+/// Why a guest can't do something.
+pub const GUEST_NO: &str = "this PC is a guest of this shelf: it can download and play its games, but not change anything there";
 /// The most of a file that's read from the server at a time.
 pub const PIECE: usize = 256 * 1024;
 
@@ -38,6 +44,21 @@ pub struct Server {
 
 fn agent(read_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout_read(Duration::from_secs(read_secs)).build()
+}
+
+/// Is this PC paired as a guest (`Config::guest`)?
+pub(crate) fn guest_token() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUEST.with(|c| c.get()) {
+        return on;
+    }
+    secrets::get(TOKEN).starts_with(GUEST)
+}
+
+// tests say it for their own thread only
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_GUEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `http://nas:8484/` → `http://nas:8484`
@@ -429,7 +450,16 @@ impl Server {
         self.req("GET", path, 120).call().map_err(api_error)?.into_json().context("the server's answer isn't JSON")
     }
 
+    /// A guest sends nothing. (The server refuses it too; this says so before anything goes there.)
+    fn may_change(&self) -> Result<()> {
+        if self.token.starts_with(GUEST) {
+            bail!("{GUEST_NO}");
+        }
+        Ok(())
+    }
+
     pub fn send_json<T: DeserializeOwned>(&self, method: &str, path: &str, body: serde_json::Value) -> Result<T> {
+        self.may_change()?;
         self.req(method, path, 120).send_json(body).map_err(api_error)?.into_json().context("the server's answer isn't JSON")
     }
 
@@ -444,16 +474,19 @@ impl Server {
     }
 
     pub fn post_bytes(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.may_change()?;
         self.req("POST", path, 300).send_bytes(bytes).map_err(api_error)?;
         Ok(())
     }
 
     pub fn put_bytes(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.may_change()?;
         self.req("PUT", path, 120).send_bytes(bytes).map_err(api_error)?;
         Ok(())
     }
 
     pub fn delete(&self, path: &str) -> Result<()> {
+        self.may_change()?;
         self.req("DELETE", path, 60).call().map_err(api_error)?;
         Ok(())
     }
@@ -487,6 +520,7 @@ impl Server {
                 Ok(n)
             }
         }
+        self.may_change()?;
         let p = Progress { total_bytes: size, total_files: 1, current: "sending to the server".into(), ..Default::default() };
         let r = Counting { f: from, p, cb, cancel, last: std::time::Instant::now() };
         self.req("POST", path, 3600)
@@ -858,10 +892,17 @@ pub fn game_file(cfg: &Config, g: &Game, path: &str, size: u64, mtime: i64, to: 
     for_big(cfg)?.download(&format!("/file?id={}&path={}", q(&g.id), q(path)), to, size, mtime, cancel, &mut on)
 }
 
-/// Pair this PC with a server: the code comes from `steam-fan-server pair` on the NAS.
-/// The token is kept in the secrets file.
+/// Pair this PC with a server: with the code from `steam-fan-server pair` on the NAS, or as a
+/// guest with the guest code (it has letters in it). The token is kept in the secrets file.
 pub fn pair(base: &str, code: &str, device: &str) -> Result<()> {
     let base = clean(base);
+    // a guest code would only take away what this PC can do now
+    if code.chars().any(|c| c.is_ascii_alphabetic()) {
+        let s = Server { base: base.clone(), token: secrets::get(TOKEN), pool: None };
+        if !s.token.is_empty() && !s.token.starts_with(GUEST) && s.get_json::<serde_json::Value>("/devices").is_ok() {
+            bail!("this PC is paired with that server already and can do everything there: the guest code is for other PCs");
+        }
+    }
     let r = agent(20)
         .post(&format!("{base}/api/pair"))
         .send_json(serde_json::json!({ "code": code.trim(), "device": device }))
@@ -873,12 +914,59 @@ pub fn pair(base: &str, code: &str, device: &str) -> Result<()> {
     Ok(())
 }
 
+/// The guest code of a server, and the PCs that came in with it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Guests {
+    /// "": nobody can pair as a guest.
+    pub code: String,
+    /// They see the Steam games too.
+    pub steam: bool,
+    pub pcs: Vec<GuestPc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct GuestPc {
+    pub name: String,
+    pub paired: u64,
+    pub last_seen: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuestsChange {
+    /// Another code. Who's in stays in.
+    NewCode,
+    /// No code: nobody new gets in.
+    NoCode,
+    Steam(bool),
+    /// This PC isn't a guest any more.
+    Remove(String),
+}
+
+fn guests_ready(cfg: &Config) -> Result<Server> {
+    let s = require(cfg)?;
+    if !server_can(cfg, GUESTS)? {
+        bail!("Steam-Fan-Server on the NAS is older than guests: press Update server first");
+    }
+    Ok(s)
+}
+
+pub fn guests(cfg: &Config) -> Result<Guests> {
+    guests_ready(cfg)?.get_json("/guests")
+}
+
+pub fn guests_change(cfg: &Config, c: &GuestsChange) -> Result<Guests> {
+    guests_ready(cfg)?.post("/guests", serde_json::to_value(c)?)
+}
+
 /// This computer's name, for pairing.
 pub fn device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .or_else(|| fs::read_to_string("/etc/hostname").ok())
+        // (a Mac has neither)
+        .or_else(sysinfo::System::host_name)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "PC".into())
@@ -935,8 +1023,12 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
         if crate::pending::waiting(&id) {
             // a change made here waits to be sent: what the server has would undo it
         } else {
-            match snap.info.get(&id) {
-                Some(i) => fs::write(dir.join("info.toml"), toml::to_string_pretty(i)?)?,
+            let mut info = snap.info.get(&id).cloned();
+            if let Some(v) = cfg.guest().then(|| crate::library::version_here(&t.game)).flatten() {
+                info.get_or_insert_default().default_version = v;
+            }
+            match info {
+                Some(i) => fs::write(dir.join("info.toml"), toml::to_string_pretty(&i)?)?,
                 None => {
                     let _ = fs::remove_file(dir.join("info.toml"));
                 }
@@ -1252,14 +1344,18 @@ fn changed_since(local: &Path, exclude: crate::transfer::Filter, kept: &Path, me
 // ---------------------------------------------------------------- saves
 
 /// Bring newer save files from the server into this PC's copy of the save area.
+/// (A guest's saves stay on its PC: that copy is all there is, nothing comes and nothing goes.)
 pub fn pull_saves(cfg: &Config, g: &Game) -> Result<u64> {
+    if cfg.guest() {
+        return Ok(0);
+    }
     pull_from(&require(cfg)?, &g.id, &g.save_path(cfg), &|f| crate::saves::not_a_save(g, f))
 }
 
 /// Send newer save files from this PC's copy of the save area to the server.
 pub fn push_saves(cfg: &Config, g: &Game) -> Result<u64> {
     let root = g.save_path(cfg);
-    if !root.is_dir() {
+    if cfg.guest() || !root.is_dir() {
         return Ok(0);
     }
     push_to(&require(cfg)?, &g.id, &root, &|f| crate::saves::not_a_save(g, f))
@@ -1892,6 +1988,31 @@ mod tests {
         assert!(m.contains("bash docker/deploy-nas.sh <NAS user>@192.168.1.41:<SSH port>"), "{m}");
         assert!(!m.contains("compose pull,") && !m.contains("up -d"), "no advice that can't work: {m}");
         assert!(too_old("x", "https://zainnas-1.snowy-rigel.ts.net:8485").contains("@zainnas-1.snowy-rigel.ts.net:<SSH port>"));
+    }
+
+    /// Whatever the window or the command line asks, nothing goes out from a guest's PC. (There is
+    /// no server at that address: a try would say something else.)
+    #[test]
+    fn a_guest_changes_nothing() {
+        let s = Server { base: "http://127.0.0.1:9".into(), token: format!("{GUEST}abc"), pool: None };
+        let no = |r: Result<()>| assert_eq!(r.unwrap_err().to_string(), GUEST_NO);
+        no(s.send_json::<serde_json::Value>("PUT", "/info?id=x", serde_json::json!({})).map(|_| ()));
+        no(s.post::<serde_json::Value>("/rename", serde_json::json!({})).map(|_| ()));
+        no(s.post_bytes("/save?id=x&path=a", b"1"));
+        no(s.put_bytes("/art?id=x", b"1"));
+        no(s.delete("/art?id=x"));
+
+        let t = tempfile::tempdir().unwrap();
+        let shelf = t.path().join("shelf");
+        fs::create_dir_all(shelf.join("fangames")).unwrap();
+        let mut cfg = Config { shelf: shelf.to_string_lossy().into_owned(), servers: vec!["http://127.0.0.1:9".into()], ..Default::default() };
+        TEST_GUEST.with(|c| c.set(Some(true)));
+        assert!(cfg.guest() && cfg.server_mode(), "never through the folder, even when it's there");
+        assert!(!crate::pending::later(&cfg), "nothing waits for the shelf");
+        // without a server there's nobody to be a guest of
+        cfg.servers.clear();
+        assert!(!cfg.guest() && !cfg.server_mode());
+        TEST_GUEST.with(|c| c.set(None));
     }
 
     /// The server isn't asked for its list after every game: only when there's a file it may know

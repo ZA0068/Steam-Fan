@@ -2,6 +2,7 @@
   // A game's mods, on its page: what it has, adding one (a file, an archive, a folder or a
   // link) and removing one. They're kept with the game on the shelf, in the folder the game or a
   // mod manager loads them from.
+  import { me } from "./me.svelte.js";
   import { api, human, pickFile } from "./api.js";
   import Icon from "./Icon.svelte";
 
@@ -47,7 +48,7 @@
   const rows = $derived([...(st?.mods ?? [])].sort((a, b) => (b.empty - a.empty) || (b.unusable - a.unusable)));
   const empty = $derived(rows.filter((m) => m.empty).length);
   const shown = $derived(all ? rows : rows.slice(0, FEW));
-  const fixed = $derived(!st || !!st.why); // can't be changed now
+  const fixed = $derived(!st || !!st.why || me.guest); // can't be changed now, or not from here
   const world = $derived(st?.place.world); // a Sonic World: how this version loads them
 
   $effect(() => {
@@ -100,7 +101,7 @@
   const isLink = (s) => /^https?:\/\//.test(s ?? "");
 </script>
 
-{#if st}
+{#if st && !(me.guest && !rows.length)}
   <div class="box">
     <h4>Mods{label ? ` of ${label}` : ""}{rows.length ? ` · ${rows.length}` : ""}</h4>
     <p class="muted small">

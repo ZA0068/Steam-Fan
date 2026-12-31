@@ -100,6 +100,21 @@ A code works once and dies after 5 wrong tries. Only a hash of each token is kep
 (`data/server/devices.json`). `steam-fan-server devices` lists PCs, `steam-fan-server revoke zain-pc` unpairs one.
 When nothing is paired yet, the log shows a code at start (`sudo docker logs steam-fan-server`).
 
+### Guests
+
+A PC paired with the **guest code** can download games and play them, and nothing else: it can't change the shelf, and its saves stay on it. The code is in the app under
+**Settings → Share with other PCs** (on a PC paired with a 6-digit code), or:
+
+```sh
+sudo docker exec steam-fan-server steam-fan-server guest         # shows the code (makes one the first time)
+sudo docker exec steam-fan-server steam-fan-server guest new     # another code; PCs that are in stay in
+sudo docker exec steam-fan-server steam-fan-server guest off     # nobody new gets in
+```
+
+It has 6 letters and digits, at least one letter, and works until it's changed. After 10 wrong tries in 10 minutes no guest code is taken for a while. A guest's token starts with `guest-`; what it may ask is a short list of `GET`s
+(`crates/server/src/guests.rs`), and everything else answers 403. Of saves and emulator data it only gets what emulators need to start games: keys, firmware, BIOS. Steam games are left out, unless that's turned on; then they're only listed.
+Pairing a guest with a 6-digit code makes it a PC that can do everything.
+
 ## Reaching it
 
 | From | Address |
@@ -179,7 +194,9 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `POST` | `/kept/sort`, `/kept/remove` | `{id, key, place}`: sort it under something else; `{id, key}`: into the shelf's trash |
 | `GET` | `/jobs`, `/job?id=` | progress, result or error |
 | `POST` | `/job/cancel` | `{id}` |
-| `GET` | `/devices` | paired PCs |
+| `GET` | `/devices` | paired PCs, and which are guests |
+| `GET` | `/guests` | the guest code (`""`: none), whether guests see Steam games, the PCs that are guests |
+| `POST` | `/guests` | `"new-code"`, `"no-code"`, `{"steam": true}` or `{"remove": "<name>"}` → the same as `GET` |
 
 ## The app as a client
 

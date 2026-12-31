@@ -9,6 +9,7 @@
   import Jobs from "./lib/Jobs.svelte";
   import Together from "./lib/Together.svelte";
   import * as theme from "./lib/theme.js";
+  import { me } from "./lib/me.svelte.js";
   import { drag, whenPut, folderAt } from "./lib/drag.svelte.js";
   import { realFolder, shownFolder, shownPath, foldered, folderName, within } from "./lib/folders.js";
 
@@ -150,7 +151,9 @@
 
   async function load() {
     try {
-      lib = await api.library();
+      const l = await api.library();
+      me.guest = !!l.guest;
+      lib = l;
     } finally {
       loaded = true;
     }
@@ -250,13 +253,14 @@
           osOver = null;
           if (!paths?.length) return;
           if (dropTarget) return dropTarget(paths);
+          if (me.guest) return say("This PC is a guest: games can't be added to the shelf from it");
           // onto a folder in the sidebar: it goes in there
           addingInto = at ? folderAt(at.x, at.y) : null;
           adding = paths;
         },
         (h, at) => {
-          dragging = h;
-          osOver = h && at && !dropTarget && adding === null ? folderAt(at.x, at.y) : null;
+          dragging = h && !me.guest;
+          osOver = h && at && !me.guest && !dropTarget && adding === null ? folderAt(at.x, at.y) : null;
         },
       ),
     ];

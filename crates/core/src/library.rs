@@ -432,7 +432,27 @@ pub fn set_version(cfg: &Config, t: &Title, version: &str) -> Result<()> {
     }
     let mut info = crate::artwork::info(&t.game);
     info.default_version = version.to_string();
+    if cfg.guest() {
+        // only for this PC: `remote::refresh` keeps it
+        let dir = crate::artwork::cache_dir(&t.game);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(VERSION_HERE), version)?;
+        std::fs::write(dir.join("info.toml"), toml::to_string_pretty(&info)?)?;
+        return Ok(());
+    }
     crate::artwork::save_info(cfg, &t.game, &info)
+}
+
+const VERSION_HERE: &str = "version-here";
+
+/// The version a guest chose for Play on this PC ("": the newest).
+pub(crate) fn version_here(g: &Game) -> Option<String> {
+    std::fs::read_to_string(crate::artwork::cache_dir(g).join(VERSION_HERE)).ok()
+}
+
+/// Where the saves are of a game that was just taken off this PC, for telling.
+pub fn saves_are(cfg: &Config) -> &'static str {
+    if cfg.guest() { "its saves stay on this PC" } else { "its saves are on the shelf" }
 }
 
 /// Is the game on this PC?
@@ -848,7 +868,7 @@ pub fn remove(cfg: &Config, db: &Db, g: &Game) -> Result<()> {
     let id = crate::extras::title_id(cfg, g);
     std::fs::remove_dir_all(&local)?;
     crate::extras::forget(cfg, g, id);
-    db.log(&g.id, "removed from this PC (saves on the shelf)");
+    db.log(&g.id, &format!("removed from this PC ({})", saves_are(cfg)));
     Ok(())
 }
 
@@ -927,7 +947,8 @@ pub fn refresh_art(cfg: &Config, db: &Db, games: &[Game], fetch: bool, again: bo
         }
         // the server looks pictures up only when it has a SteamGridDB key itself; what's
         // missing then is found with this PC's, and goes to the server for every PC
-        if fetch && !artwork::sgdb_key().is_empty() && crate::remote::active(cfg).is_some() {
+        // (a guest can't send any)
+        if fetch && !cfg.guest() && !artwork::sgdb_key().is_empty() && crate::remote::active(cfg).is_some() {
             look_up_art(cfg, db, in_step, again, &mut rep, &mut status);
         }
         rep.in_steam = art_into_steam(cfg, &games);

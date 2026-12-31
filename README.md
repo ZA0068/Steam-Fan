@@ -210,6 +210,20 @@ After that the share doesn't need to be mounted, and any PC on Tailscale works. 
 adding, re-downloading and updating become requests that the server carries out. Details are in [docs/SERVER.md](docs/SERVER.md#the-app-as-a-client).
 From the terminal: `steam-fan server pair http://192.168.1.41:8484 123456`, `steam-fan server status`.
 
+### Sharing your library
+
+Settings → **Share with other PCs** shows a **guest code**. A PC paired with it (Settings → **Find on my network**, type the code, **Pair**) is a guest:
+
+| | A guest | Paired with a 6-digit code |
+|---|---|---|
+| see the library, download games, play them, remove its own copy | yes | yes |
+| add, rename, move or delete games, change pictures and text, mods, extras, emulators | no | yes |
+| saves | stay on that PC | go to the shelf, so every PC continues |
+| Steam games | not shown (Steam shares those itself, with Steam Families) | yes |
+
+The guest code stays the same until you press **New code** or **Turn off**; PCs that are in stay in until you press **Remove** beside them. The server refuses a guest's changes itself, whatever app asks.
+A guest's saves are only on its PC: nothing brings them back if that PC breaks. Emulator games come with the emulator, and with the keys, firmware or BIOS they need to start.
+
 ## Using it
 
 Open **Steam-Fan** from the app menu.
