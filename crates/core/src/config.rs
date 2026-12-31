@@ -56,6 +56,8 @@ pub struct Config {
     /// Linux: start Windows games inside gamescope (its own small screen: the game always gets
     /// focus and shows its picture; helps on Plasma/GNOME Wayland with NVIDIA).
     pub gamescope: bool,
+    /// Steam-Fan gets and puts in its own new versions by itself (see `app_update`).
+    pub auto_update: bool,
 }
 
 /// One system folder in `roms/` and the emulator that plays it.
@@ -110,6 +112,7 @@ impl Default for Config {
             wine: vec![],
             windows_env: vec![],
             gamescope: false,
+            auto_update: true,
         }
     }
 }

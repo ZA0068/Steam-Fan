@@ -9,6 +9,7 @@
   import Kept from "./Kept.svelte";
   import Saves from "./Saves.svelte";
   import Recomp from "./Recomp.svelte";
+  import Windows from "./Windows.svelte";
   import { isProgram } from "./folders.js";
   import Icon from "./Icon.svelte";
   import { me } from "./me.svelte.js";
@@ -234,7 +235,12 @@
   }
 
   const addsFirst = "Not in Steam yet: Play asks to add it, then starts it";
-  const noProgram = "No program to start was found in its folder";
+  // (one that can't be played though it has a program: this is a Windows PC, and it's for Linux)
+  const noProgram = $derived(
+    !(viewed ?? game).program ? "No program to start was found in its folder"
+      : me.guest ? "Only for Linux so far: whoever keeps this shelf can add its Windows version"
+      : "Only for Linux so far: add its Windows version below",
+  );
 
   const arts = [
     { id: "cover", label: "Cover", hint: "Portrait, 600 × 900", ratio: "2 / 3" },
@@ -658,6 +664,9 @@
             <Mods id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} versions={real.filter((v) => v.id !== targetId)} {jobs} {ondroptarget} held={modsWait} {waitFor} />
           {/if}
           {#if !me.guest}
+          {#if isProgram(game.kind)}
+            <Windows id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
+          {/if}
           <Saves id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           <Kept id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} {ondroptarget} held={keptWait} {waitFor} />
           {/if}

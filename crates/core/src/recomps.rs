@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const CARD: &str = "recomplauncher.json";
+pub(crate) const CARD: &str = "recomplauncher.json";
 
 /// What a recomp's `recomplauncher.json` says. Paths are inside its folder.
 #[derive(Debug, Default, PartialEq)]
@@ -69,6 +69,33 @@ fn in_data(dir: &Path, programs: &[String], s: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::iter::once(String::new()).chain(beside).filter_map(|at| inside(&format!("{{install}}/{at}/{rest}"))).filter(|p| dir.join(p).exists()).collect();
     found.dedup();
     found
+}
+
+/// Is what a card names as built there? One card can be for both systems: its library ends in
+/// `.dll` on Windows, and its program in `.exe`.
+pub(crate) fn made_there(dir: &Path, built: &Path) -> bool {
+    dir.join(built).exists() || on_windows(built).iter().any(|d| dir.join(d).is_file())
+}
+
+/// What a built piece is called on Windows: `libx.so` is `libx.dll` or `x.dll`, a program `x` `x.exe`.
+fn on_windows(built: &Path) -> Vec<PathBuf> {
+    match (built.extension().and_then(|x| x.to_str()), built.file_name().and_then(|n| n.to_str())) {
+        (Some("so"), Some(name)) => {
+            let dll = built.with_extension("dll");
+            let plain = name.strip_prefix("lib").map(|n| built.with_file_name(n).with_extension("dll"));
+            std::iter::once(dll).chain(plain).collect()
+        }
+        (None, Some(name)) => vec![built.with_file_name(format!("{name}.exe"))],
+        _ => vec![],
+    }
+}
+
+/// Does the game's own description fit its Windows version (whose program is `program`) better than
+/// the one that came with that? One on the shelf may have been completed by hand: a download's can
+/// leave out what's built, or where its saves are.
+pub(crate) fn knows_more(game: &Path, over: &Path, program: &str) -> bool {
+    let (Some(g), Some(o)) = (card(game), card(over)) else { return false };
+    g.programs.iter().any(|p| p == program) && ((g.built.is_some() && o.built.is_none()) || (!g.keep.is_empty() && o.keep.is_empty()))
 }
 
 pub fn card(dir: &Path) -> Option<Card> {
@@ -125,7 +152,7 @@ impl Card {
     /// Not built yet, so it can't be played: its own launcher (`Super3D` comes with a
     /// `Super3D-launcher`), where that's done.
     pub fn setup(&self, dir: &Path) -> Option<PathBuf> {
-        if !self.built.as_ref().is_some_and(|b| !dir.join(b).exists()) {
+        if !self.built.as_ref().is_some_and(|b| !made_there(dir, b)) {
             return None;
         }
         let program = dir.join(self.program(dir)?);
@@ -139,7 +166,7 @@ impl Card {
 
     /// What its program is started with: nothing until it's built.
     pub fn start(&self, dir: &Path) -> (Vec<String>, Vec<(String, String)>) {
-        if self.built.as_ref().is_some_and(|b| !dir.join(b).exists()) {
+        if self.built.as_ref().is_some_and(|b| !made_there(dir, b)) {
             return Default::default();
         }
         let here = |s: &String| s.replace("{install}", &dir.to_string_lossy());
@@ -326,7 +353,7 @@ pub fn nx_root(dir: &Path) -> Option<(&'static str, PathBuf)> {
     let built = |d: &Path| {
         fs::read_dir(d.join("game")).into_iter().flatten().flatten().any(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with("lib") && n.ends_with("_game.so")
+            n.starts_with("lib") && n.ends_with("_game.so") || n.ends_with("_game.dll")
         })
     };
     [dir.to_path_buf(), dir.join(DATA)].into_iter().find(|d| built(d)).map(|d| (NX_ROOT, d))
@@ -339,6 +366,8 @@ pub fn nx_root(dir: &Path) -> Option<(&'static str, PathBuf)> {
 struct Builds {
     folder: String,
     done: Done,
+    /// Nothing says where its saves are: only what's right beside the built file counts as built.
+    beside: bool,
 }
 
 enum Done {
@@ -351,12 +380,29 @@ enum Done {
 /// None: this folder (a game's, on the shelf or a PC) holds nothing that has to be built.
 fn builds(dir: &Path) -> Option<Builds> {
     if let Some(built) = card(dir).and_then(|c| c.built) {
-        let mut parts = built.components();
-        let folder = parts.next()?.as_os_str().to_string_lossy().into_owned();
-        let file = parts.as_path().to_path_buf();
-        return (!file.as_os_str().is_empty()).then_some(Builds { folder, done: Done::File(file) });
+        return a_piece(&built);
     }
-    known(dir).map(|o| Builds { folder: DATA.into(), done: Done::Named(o.done) })
+    known(dir).map(|o| Builds { folder: DATA.into(), done: Done::Named(o.done), beside: false })
+}
+
+/// `extracted/smg1/novagame.so` is what's built.
+fn a_piece(built: &Path) -> Option<Builds> {
+    let mut parts = built.components();
+    let folder = parts.next()?.as_os_str().to_string_lossy().into_owned();
+    let file = parts.as_path().to_path_buf();
+    (!file.as_os_str().is_empty()).then_some(Builds { folder, done: Done::File(file), beside: false })
+}
+
+/// The same for a game on this PC. Some have no description of their own: on a Windows PC the shelf
+/// says what the Linux version has built (`piece`), and this one needs something like it.
+fn builds_here(cfg: &Config, g: &Game, shelf: Option<&Shelf>) -> Option<Builds> {
+    builds(&g.local_path(cfg)).or_else(|| {
+        if !crate::windows::here(cfg) {
+            return None;
+        }
+        let asked = if shelf.is_none() { crate::remote::recomp(cfg, g).ok() } else { None };
+        shelf.or(asked.as_ref()).filter(|s| !s.piece.is_empty()).and_then(|s| a_piece(Path::new(&s.piece))).map(|b| Builds { beside: true, ..b })
+    })
 }
 
 /// The folder in there where what's built is kept, for a recomp that has one.
@@ -372,14 +418,14 @@ pub(crate) fn finished_in(dir: &Path) -> bool {
 impl Builds {
     fn is_done_file(&self, rel: &Path) -> bool {
         match &self.done {
-            Done::File(f) => rel == f,
+            Done::File(f) => rel == f || on_windows(f).iter().any(|d| rel == d),
             Done::Named(n) => rel.file_name().is_some_and(|x| x == *n),
         }
     }
     /// Is it finished in this folder?
     fn finished(&self, data: &Path) -> bool {
         match &self.done {
-            Done::File(f) => data.join(f).is_file(),
+            Done::File(f) => made_there(data, f),
             Done::Named(n) => walkdir::WalkDir::new(data).max_depth(3).into_iter().flatten().any(|e| e.file_type().is_file() && e.file_name() == *n),
         }
     }
@@ -437,6 +483,12 @@ pub fn stays_here(dir: &Path) -> impl Fn(&Path) -> bool {
     move |rel: &Path| folder.as_ref().and_then(|f| rel.strip_prefix(f).ok()).is_some_and(|r| !r.as_os_str().is_empty() && only_here(r))
 }
 
+/// For a folder somebody played in: the player's saves and settings, when it says where they are.
+pub(crate) fn players(dir: &Path) -> impl Fn(&Path) -> bool {
+    let keep = card(dir).map(|c| c.keep).unwrap_or_default();
+    move |rel: &Path| keep.iter().any(|k| rel.starts_with(k))
+}
+
 /// Do these files (of a download) look like a recomp?
 pub fn looks_like(names: &[String]) -> bool {
     names.iter().any(|n| {
@@ -454,6 +506,9 @@ pub struct Shelf {
     pub finished: bool,
     /// How big what's built is.
     pub size: u64,
+    /// For a Windows version: the file the Linux one has built.
+    #[serde(default)]
+    pub piece: String,
 }
 
 pub fn on_shelf(cfg: &Config, g: &Game) -> Result<Shelf> {
@@ -464,7 +519,33 @@ pub fn on_shelf(cfg: &Config, g: &Game) -> Result<Shelf> {
     let Some(b) = builds(&root) else { return Ok(Shelf::default()) };
     let data = root.join(&b.folder);
     let finished = b.finished(&data);
-    Ok(Shelf { builds: true, finished, size: if finished { crate::transfer::dir_size(&data) } else { 0 } })
+    Ok(Shelf { builds: true, finished, size: if finished { crate::transfer::dir_size(&data) } else { 0 }, ..Default::default() })
+}
+
+/// What's built for its Windows version (`windows`): with that one, or in the game, where it's a file
+/// both use. None: nothing has to be built.
+pub fn on_shelf_windows(cfg: &Config, g: &Game) -> Option<Shelf> {
+    let b = windows_builds(cfg, g)?;
+    let piece = match &b.done {
+        Done::File(f) => Some(Path::new(&b.folder).join(f)),
+        Done::Named(_) => None,
+    };
+    let finished = crate::windows::finished(cfg, g, piece.as_deref());
+    let size = if finished { crate::transfer::dir_size(&crate::windows::dir(cfg, g).join(&b.folder)) } else { 0 };
+    Some(Shelf { builds: true, finished, size, piece: piece.map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default() })
+}
+
+fn windows_builds(cfg: &Config, g: &Game) -> Option<Builds> {
+    for_windows(&crate::windows::dir(cfg, g), &g.shelf_path(cfg))
+}
+
+/// Its own card says, or the game's, or else what the Linux version has built.
+fn for_windows(over: &Path, game: &Path) -> Option<Builds> {
+    builds(over).or_else(|| builds(game)).or_else(|| crate::windows::pieces(game).first().and_then(|p| a_piece(p)))
+}
+
+pub(crate) fn windows_folder(over: &Path, game: &Path) -> Option<String> {
+    for_windows(over, game).map(|b| b.folder)
 }
 
 /// For a game's page.
@@ -491,11 +572,13 @@ pub fn look(cfg: &Config, g: &Game) -> Option<Look> {
     if mine.is_none() && g.kind != crate::shelf::Kind::Recomp && listed(g).is_none() {
         return None;
     }
-    let mut l = Look { on_pc, finished: mine.as_ref().is_some_and(|b| is_finished(cfg, g, b)), ..Default::default() };
+    let mut l = Look { on_pc, ..Default::default() };
     match if cfg.server_mode() { crate::remote::recomp(cfg, g) } else { on_shelf(cfg, g) } {
         Ok(s) => l.shelf = s,
         Err(e) => l.why = format!("{e:#}"),
     }
+    let mine = mine.or_else(|| if on_pc { builds_here(cfg, g, Some(&l.shelf)) } else { None });
+    l.finished = mine.as_ref().is_some_and(|b| is_finished(cfg, g, b));
     if mine.is_none() && !l.shelf.builds && l.why.is_empty() {
         return None;
     }
@@ -529,7 +612,7 @@ pub fn unfinished(cfg: &Config, g: &Game) -> bool {
 /// What's built on this PC and not on the shelf (or different there), ready to be sent.
 fn to_send(cfg: &Config, g: &Game) -> Result<crate::folder_stream::Sender> {
     let local = g.local_path(cfg);
-    let b = builds(&local).context("this game has nothing that's built on a PC")?;
+    let b = builds_here(cfg, g, None).context("this game has nothing that's built on a PC")?;
     let data = data_here(cfg, g, &b);
     if !b.finished(&data) {
         bail!("{} isn't set up on this PC yet: start it once and choose your game files", g.name);
@@ -554,6 +637,9 @@ fn to_send(cfg: &Config, g: &Game) -> Result<crate::folder_stream::Sender> {
         let Ok(m) = fs::metadata(data.join(rel)) else { return true };
         if !m.is_file() {
             return false;
+        }
+        if b.beside && !matches!(&b.done, Done::File(f) if f.parent() == rel.parent()) {
+            return true;
         }
         let path = format!("{}/{}", b.folder, rel.to_string_lossy().replace('\\', "/"));
         let same = match &shelf {
@@ -586,7 +672,7 @@ pub fn send(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, status: &mut dyn F
         status("copying the finished game to the shelf");
         let there = crate::mods::Arriving::new(cfg)?;
         let sums = crate::folder_stream::receive(&mut files, there.dir(), cancel, &mut |p| cb(&Progress { total_bytes: size, total_files: n as u64, ..p.clone() }))?;
-        put(cfg, g, there.dir(), &sums)?;
+        put(cfg, g, there.dir(), &sums, false)?;
     }
     let said = format!("the finished game is on the shelf ({n} files, {})", crate::transfer::human(size));
     db.log(&g.id, &said);
@@ -598,7 +684,7 @@ pub fn send(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, status: &mut dyn F
 const PART: u64 = 200 << 20;
 
 fn send_parts(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<()> {
-    let b = builds(&g.local_path(cfg)).context("this game has nothing that's built on a PC")?;
+    let b = builds_here(cfg, g, None).context("this game has nothing that's built on a PC")?;
     let (n, size) = (files.files() as u64, files.file_bytes());
     let mut files = Ok(files);
     let (mut done, mut tries) = (0, 0);
@@ -639,9 +725,10 @@ fn send_parts(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cance
 }
 
 /// On the shelf: what a PC built (`arrived`, laid out as in the game) goes into the game.
-pub fn put(cfg: &Config, g: &Game, arrived: &Path, sums: &Manifest) -> Result<()> {
-    let root = g.shelf_path(cfg);
-    let b = builds(&root).with_context(|| format!("{} has nothing that's built on a PC", g.name))?;
+/// `windows`: built by a Windows PC, for its Windows version.
+pub fn put(cfg: &Config, g: &Game, arrived: &Path, sums: &Manifest, windows: bool) -> Result<()> {
+    let root = if windows { crate::windows::dir(cfg, g) } else { g.shelf_path(cfg) };
+    let b = if windows { windows_builds(cfg, g) } else { builds(&root) }.with_context(|| format!("{} has nothing that's built on a PC", g.name))?;
     let inside = |rel: &str| Path::new(rel).strip_prefix(&b.folder).ok().map(Path::to_path_buf);
     if let Some(no) = sums.keys().find(|r| inside(r).is_none()) {
         bail!("{no} isn't something this game builds");
@@ -655,6 +742,9 @@ pub fn put(cfg: &Config, g: &Game, arrived: &Path, sums: &Manifest) -> Result<()
         if fs::rename(&from, &to).is_err() {
             crate::library::move_path(&from, &to)?;
         }
+    }
+    if windows {
+        return crate::windows::built(&root, sums);
     }
     let p = crate::integrity::manifest_path(cfg, g);
     if let Some(mut m) = crate::integrity::read(&p) {
@@ -1158,7 +1248,7 @@ mod tests {
         let bad = t.path().join("bad");
         put_file(bad.join("Super3D"), "x");
         let m = crate::integrity::hash_tree(&bad, &Default::default(), &mut |_| {}).unwrap();
-        assert!(put(&one, &g, &bad, &m).is_err());
+        assert!(put(&one, &g, &bad, &m, false).is_err());
 
         // one that keeps its things outside its folder: they go in the game's folder on the shelf
         let there = shelf.join("recomps/Mario/Maker 2");

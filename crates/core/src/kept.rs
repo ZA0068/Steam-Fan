@@ -248,29 +248,36 @@ pub fn on_shelf(cfg: &Config, g: &Game) -> Result<State> {
 /// The game was moved or renamed: they go along. What a game of the new name left there stays,
 /// beside them.
 pub(crate) fn carry(cfg: &Config, old: &Game, new: &Game) -> Result<()> {
-    let (a, b) = (dir(cfg, old), dir(cfg, new));
+    along(&cfg.shelf().join(FOLDER), &dir(cfg, old), &dir(cfg, new))
+}
+
+/// What's kept beside the games in `top` follows its game: `a` becomes `b`.
+pub(crate) fn along(top: &Path, a: &Path, b: &Path) -> Result<()> {
     if !a.exists() || a == b {
         return Ok(());
     }
     if b.exists() {
-        crate::trash::merge(&a, &b);
+        crate::trash::merge(a, b);
     } else {
-        crate::library::move_path(&a, &b)?;
+        crate::library::move_path(a, b)?;
     }
-    // no empty folders left behind
-    let top = cfg.shelf().join(FOLDER);
-    let empty: Vec<PathBuf> = walkdir::WalkDir::new(&a).contents_first(true).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+    tidy(top, a);
+    Ok(())
+}
+
+/// No empty folders left behind where `a` was, up to `top`.
+pub(crate) fn tidy(top: &Path, a: &Path) {
+    let empty: Vec<PathBuf> = walkdir::WalkDir::new(a).contents_first(true).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
     for d in empty {
         let _ = fs::remove_dir(d);
     }
     let mut up = a.parent();
-    while let Some(d) = up.filter(|d| d.starts_with(&top) && *d != top) {
+    while let Some(d) = up.filter(|d| d.starts_with(top) && *d != top) {
         if fs::remove_dir(d).is_err() {
             break;
         }
         up = d.parent();
     }
-    Ok(())
 }
 
 /// The files of one, for a PC that wants it.

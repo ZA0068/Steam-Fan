@@ -626,6 +626,22 @@ pub fn pick_program(game_path: &Path, game_name: &str) -> Option<(String, Platfo
     }
     let linux: Vec<_> = all.iter().filter(|(p, _)| is_linux_program(&p.to_string_lossy())).cloned().collect();
     let pool = if linux.is_empty() { all } else { linux.clone() }; // a native Linux build wins
+    let rel = likeliest(game_path, game_name, &pool)?;
+    let plat = if is_windows_program(&rel) { Platform::Windows } else { Platform::Linux };
+    Some((rel, plat))
+}
+
+/// The Windows program in a folder, whatever else is in there.
+pub fn pick_windows_program(dir: &Path, game_name: &str) -> Option<String> {
+    if let Some(p) = crate::recomps::card(dir).and_then(|c| c.program(dir)).filter(|p| is_windows_program(p)) {
+        return Some(p);
+    }
+    let pool: Vec<_> = programs_in(dir).into_iter().filter(|(p, _)| is_windows_program(&p.to_string_lossy())).collect();
+    likeliest(dir, game_name, &pool)
+}
+
+/// Which of these programs is the game: near the top, called like it, big, and no helper.
+fn likeliest(game_path: &Path, game_name: &str, pool: &[(PathBuf, u64)]) -> Option<String> {
     let gname = norm(game_name);
     let score = |(p, len): &(PathBuf, u64)| -> f64 {
         let rel = p.strip_prefix(game_path).unwrap_or(p);
@@ -641,9 +657,7 @@ pub fn pick_program(game_path: &Path, game_name: &str) -> Option<(String, Platfo
         s + (*len as f64 / 1e6).min(50.0) / 5.0
     };
     let best = pool.iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
-    let rel = best.0.strip_prefix(game_path).ok()?.to_string_lossy().into_owned();
-    let plat = if is_windows_program(&rel) { Platform::Windows } else { Platform::Linux };
-    Some((rel, plat))
+    Some(best.0.strip_prefix(game_path).ok()?.to_string_lossy().replace('\\', "/"))
 }
 
 /// Choose the file an emulator starts: the shallowest file with a matching type.

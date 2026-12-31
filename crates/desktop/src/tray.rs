@@ -355,6 +355,13 @@ mod tests {
         });
         assert!(one::already_running());
         assert!(one::already_running());
+        // (it answers first, and comes forward right after)
+        for _ in 0..200 {
+            if shown.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(shown.load(Ordering::SeqCst), 2);
         one::forget();
         assert!(!dir.join("app.port").exists());

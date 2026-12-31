@@ -346,11 +346,13 @@ pub fn parse_remote_id(s: &str) -> Option<(&str, &str)> {
     Some((id, os))
 }
 
-/// Not worth syncing: caches (shaders!), logs, crash dumps.
+/// Not worth syncing: caches (shaders!), logs, crash dumps. Nor Dolphin's virtual SD card, one file
+/// of 128 MB or more that it makes itself and writes to when a Wii game starts: too big to be sent
+/// after each play, and saves aren't on it. (What's in `WiiSDSync`, the folder for it, goes along.)
 pub fn not_data(rel: &Path) -> bool {
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy().to_lowercase();
-        s.contains("cache") || s.contains("shader") || s == "logs" || s == "log" || s.ends_with(".log") || s.contains("crash") || s == "dumps" || s.ends_with(".steam-fan-part")
+        s.contains("cache") || s.contains("shader") || s == "logs" || s == "log" || s.ends_with(".log") || s.contains("crash") || s == "dumps" || s == "wiisd.raw" || s == "sd.raw" || s.ends_with(".steam-fan-part")
     })
 }
 
@@ -1218,6 +1220,14 @@ pub fn push_data(cfg: &Config, d: &Def, ready: &Ready) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dolphins_sd_card_isnt_a_save() {
+        let no = |p: &str| not_data(Path::new(p));
+        assert!(no(".local/share/dolphin-emu/Load/WiiSD.raw") && no("User/Wii/sd.raw"));
+        assert!(!no(".local/share/dolphin-emu/Load/WiiSDSync/projectm/a.pac"));
+        assert!(!no(".local/share/dolphin-emu/Wii/title/00010000/52534250/data/collect.vff") && !no("User/GC/USA/Card A/01-GALE-Smash.gci"));
+    }
 
     #[test]
     fn catalog_is_sound() {

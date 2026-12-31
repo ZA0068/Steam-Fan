@@ -92,33 +92,49 @@ impl Line {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn a_few_at_once_in_the_order_they_came() {
+        // not by time: a busy computer (all tests at once) starts threads late
+        let until = |ok: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !ok() && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
         let line = Line::new(3);
-        let now = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
         let order = Arc::new(Mutex::new(vec![]));
-        let mut threads = vec![];
+        let (mut threads, mut ends) = (vec![], vec![]);
         for id in 1..=8u64 {
-            let (line, now, most, order) = (line.clone(), now.clone(), most.clone(), order.clone());
+            let (line2, order) = (line.clone(), order.clone());
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            ends.push(end);
             threads.push(std::thread::spawn(move || {
-                let _t = line.wait(id, &Cancel::default(), |_| {}).unwrap();
+                let _t = line2.wait(id, &Cancel::default(), |_| {}).unwrap();
                 order.lock().unwrap().push(id);
-                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
-                most.fetch_max(n, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(40));
-                now.fetch_sub(1, Ordering::SeqCst);
+                let _ = ended.recv();
             }));
             // they arrive one after another
-            std::thread::sleep(Duration::from_millis(5));
+            until(&|| line.counts().0 + line.counts().1 == id as usize);
+        }
+        assert_eq!(line.counts(), (3, 5), "never more than 3 at once, and 3 when there's work");
+        until(&|| order.lock().unwrap().len() == 3);
+        let mut first = order.lock().unwrap().clone();
+        first.sort();
+        assert_eq!(first, [1, 2, 3]);
+        // whenever one ends, the next in line has its turn
+        for (n, end) in ends.iter().enumerate() {
+            end.send(()).unwrap();
+            let next = n + 4;
+            if next <= 8 {
+                until(&|| order.lock().unwrap().len() == next);
+                assert_eq!(order.lock().unwrap().last(), Some(&(next as u64)), "first come, first served");
+                assert_eq!(line.counts(), (3, 8 - next));
+            }
         }
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(most.load(Ordering::SeqCst), 3, "never more than 3 at once, and 3 when there's work");
-        assert_eq!(*order.lock().unwrap(), (1..=8).collect::<Vec<u64>>(), "first come, first served");
         assert_eq!(line.counts(), (0, 0));
     }
 

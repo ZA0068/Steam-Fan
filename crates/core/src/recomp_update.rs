@@ -27,7 +27,8 @@ pub fn fits(g: &Game, old: &Path, new: &Path) -> Result<()> {
     };
     let Some((_, made_for)) = crate::shelf::pick_program(new, &g.name) else { bail!("there's no program in this download") };
     if !g.program.is_empty() && made_for != g.platform {
-        bail!("this download is for {}, and the one on the shelf is for {}", name(made_for), name(g.platform));
+        let add = if made_for == Platform::Windows { ". Add it under Windows version, on the game's page" } else { "" };
+        bail!("this download is for {}, and the one on the shelf is for {}{add}", name(made_for), name(g.platform));
     }
     if crate::recomps::built_folder(old).is_some() && crate::recomps::built_folder(new).is_none() {
         bail!("this doesn't look like a download of {}", g.name);
@@ -58,7 +59,11 @@ pub fn heal(shelf: &Path, aside: &Path) -> Result<()> {
 ///
 /// Everything stays on one disk, so it's quick. When something goes wrong, all of it goes back.
 pub fn keep(old: &Path, new: &Path, program: &str, sums: &mut Manifest, old_sums: Option<&Manifest>) -> Result<()> {
-    let built = crate::recomps::built_folder(old);
+    keep_in(old, new, program, sums, old_sums, crate::recomps::built_folder(old))
+}
+
+/// `built`: the folder where what's built is, for one that says so.
+pub(crate) fn keep_in(old: &Path, new: &Path, program: &str, sums: &mut Manifest, old_sums: Option<&Manifest>, built: Option<String>) -> Result<()> {
     let mut moved = vec![];
     let done = (|| -> Result<()> {
         for e in fs::read_dir(old)? {

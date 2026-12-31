@@ -73,7 +73,7 @@ Each emulator is set up to keep everything in its own folder:
 - Dolphin and Ryujinx as packages get `-u` / `-r` pointing at a data folder.
 - Ryujinx's AppImage gets `-r` with its `.home/Ryujinx` folder. Without it, it switches to an empty `.config/Ryujinx` as soon as anything makes a `.config` folder there ("RYU-0001: Keys not found").
 
-Caches (shader caches above all), logs and crash dumps aren't synced. Each PC builds its own.
+Caches (shader caches above all), logs and crash dumps aren't synced. Each PC builds its own. Nor is Dolphin's virtual SD card (`WiiSD.raw`, 128 MB or more): Dolphin makes it itself, and saves aren't on it.
 
 Firmware and keys (Ryujinx `system/`, RPCS3's firmware, BIOS files for PCSX2 and DuckStation) live in the emulator's data folder. So once you've added them on one PC, every PC gets them.
 

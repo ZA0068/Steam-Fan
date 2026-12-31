@@ -6,12 +6,18 @@
 #   scripts/build-server.sh     → target/x86_64-unknown-linux-musl/release/steam-fan-server
 #
 # Needs Rust's musl target (added here if missing) and zig, which compiles the C parts
-# (SQLite, bzip2, zstd, xz) for musl: sudo pacman -S zig
+# (SQLite, bzip2, zstd, xz) for musl: sudo pacman -S zig. Without zig, musl-gcc does it
+# (GitHub's release build: apt install musl-tools).
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 T=x86_64-unknown-linux-musl
-command -v zig > /dev/null || { echo "zig is missing (it compiles the server's C parts): sudo pacman -S zig"; exit 1; }
+command -v zig > /dev/null || command -v musl-gcc > /dev/null || { echo "zig is missing (it compiles the server's C parts): sudo pacman -S zig"; exit 1; }
 rustup target list --installed | grep -qx "$T" || rustup target add "$T"
+if ! command -v zig > /dev/null; then
+    CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target "$T" -p steam-fan-server
+    echo "target/$T/release/steam-fan-server"
+    exit 0
+fi
 
 # zig as the C compiler, aimed at musl. The build scripts add their own target flag in Rust's
 # spelling, which zig doesn't take: left out.

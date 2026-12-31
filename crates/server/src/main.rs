@@ -39,7 +39,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use steam_fan_core::artwork::{self, Art, Info};
-use steam_fan_core::{emulators, extras, folders, game_updater, import, integrity, kept, launch, library, mods, recomps, save_history, source, trash, Config, Db, Game, Kind};
+use steam_fan_core::{emulators, extras, folders, game_updater, import, integrity, kept, launch, library, mods, recomps, save_history, source, trash, windows, Config, Db, Game, Kind, Platform};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -267,7 +267,7 @@ struct Health {
 /// What this server can do, for PCs to ask before they ask for it. `emulator-sources`: it knows
 /// where Dolphin's and Ryujinx's downloads are, and Ryujinx's canary builds. `newest-release`: it
 /// finds the newest build in a list that isn't in date order (RPCS3's).
-const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files", save_history::FEATURE, folders::TRASH_FEATURE, steam_fan_core::remote::GUESTS];
+const FEATURES: &[&str] = &["own-shots", "self-update", "emulator-sources", "emulator-system", "shelf-trash", "folders", "rom-folders", "make-versions", "import-files", "titles", "game-updates", "newest-release", "mods", "extras", "recomps", "recomp-update", "kept-files", save_history::FEATURE, folders::TRASH_FEATURE, steam_fan_core::remote::GUESTS, windows::FEATURE];
 
 async fn health(State(app): State<App>) -> Res<Json<Health>> {
     let cfg = app.cfg.clone();
@@ -371,6 +371,14 @@ struct IdQ {
     /// `own=1`: a version's own pictures or info, not its game's
     #[serde(default)]
     own: Option<String>,
+    /// `windows`: for a Windows PC (`windows`)
+    #[serde(default)]
+    system: String,
+}
+
+/// The Windows version of a game, for a PC that asks for it: its files go over the game's own.
+fn windows_of(cfg: &Config, g: &Game, system: &str) -> Option<PathBuf> {
+    if system == windows::SYSTEM { windows::there(cfg, g) } else { None }
 }
 
 fn is_own(o: &Option<String>) -> bool {
@@ -476,6 +484,16 @@ async fn manifest(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<Mani
         } else {
             bail!("{} is missing on the shelf", root.display());
         };
+        let (single_file, files) = match windows_of(&app.cfg, &g, &q.system) {
+            None => (single_file, files),
+            Some(over) => {
+                let theirs = list_files(&over, windows::sums(&over).as_ref())?;
+                let paths = |v: &'_ [FileOut]| v.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+                let (mine, over) = (paths(&files), paths(&theirs));
+                let both = windows::shared(&root, &mine.iter().map(String::as_str).collect::<Vec<_>>(), &over.iter().map(String::as_str).collect::<Vec<_>>());
+                (false, files.into_iter().filter(|f| both.contains(f.path.as_str())).chain(theirs).collect())
+            }
+        };
         Ok(Json(ManifestOut { id: g.id, single_file, total: files.iter().map(|f| f.size).sum(), checksums: sums.is_some(), files }))
     })
     .await
@@ -505,6 +523,8 @@ struct FileQ {
     id: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    system: String,
 }
 
 /// One game file. Supports `Range`, so a PC can resume a cut-off download.
@@ -520,7 +540,13 @@ async fn file(State(app): State<App>, Query(q): Query<FileQ>, req: Request) -> R
         if let Some(id) = q.id.strip_prefix(kept::REMOTE) {
             return resolve(&kept::dir(&cfg, &find(&cfg, id)?), &q.path);
         }
-        resolve(&find(&cfg, &q.id)?.shelf_path(&cfg), &q.path)
+        let g = find(&cfg, &q.id)?;
+        if q.system == windows::SYSTEM && g.platform == Platform::Linux {
+            if let Ok(p) = resolve(&windows::dir(&cfg, &g), &q.path) {
+                return Ok(p);
+            }
+        }
+        resolve(&g.shelf_path(&cfg), &q.path)
     })
     .await?;
     serve(p, req).await
@@ -1183,15 +1209,47 @@ async fn kept_sort(State(app): State<App>, Json(q): Json<KeptQ>) -> Res<Json<Str
 
 /// Is this recomp finished on the shelf (built from the console game, ready to play)?
 async fn recomp_get(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<recomps::Shelf>> {
-    blocking(move || Ok(Json(recomps::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+    blocking(move || {
+        let g = find(&app.cfg, &q.id)?;
+        if windows_of(&app.cfg, &g, &q.system).is_some() {
+            return Ok(Json(recomps::on_shelf_windows(&app.cfg, &g).unwrap_or_default()));
+        }
+        Ok(Json(recomps::on_shelf(&app.cfg, &g)?))
+    })
+    .await
 }
 
-/// What a PC built for a recomp, sent file by file (`folder_stream`): it goes into the game once
-/// all of it is here.
-async fn recomp_put(State(app): State<App>, Query(q): Query<IdQ>, body: Body) -> Res<Json<()>> {
+/// A game's Windows version (`windows`): whether there's one, and whether it's finished.
+async fn windows_get(State(app): State<App>, Query(q): Query<IdQ>) -> Res<Json<windows::State>> {
+    blocking(move || Ok(Json(windows::on_shelf(&app.cfg, &find(&app.cfg, &q.id)?)?))).await
+}
+
+/// One comes from a PC (`folder_stream`): only what the game doesn't have already.
+async fn windows_put(State(app): State<App>, Query(q): Query<IdQ>, body: Body) -> Res<Json<String>> {
+    let (g, there, sums) = arrive(&app, q.id, body).await?;
+    blocking(move || {
+        let said = windows::put(&app.cfg, &g, there.dir(), sums)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
+}
+
+async fn windows_remove(State(app): State<App>, Json(q): Json<IdQ>) -> Res<Json<String>> {
+    blocking(move || {
+        let g = find(&app.cfg, &q.id)?;
+        let said = windows::take(&app.cfg, &g)?;
+        Db::open_default()?.log(&g.id, &said);
+        Ok(Json(said))
+    })
+    .await
+}
+
+/// Files for a game, sent one after another: all of them, waiting beside the games.
+async fn arrive(app: &App, id: String, body: Body) -> Res<(Game, mods::Arriving, integrity::Manifest)> {
     let mut stream = body.into_data_stream();
     let cfg = app.cfg.clone();
-    let (g, there) = match blocking(move || Ok((find(&cfg, &q.id)?, mods::Arriving::new(&cfg)?))).await {
+    let (g, there) = match blocking(move || Ok((find(&cfg, &id)?, mods::Arriving::new(&cfg)?))).await {
         Ok(x) => x,
         Err(e) => {
             drain(stream).await;
@@ -1203,15 +1261,22 @@ async fn recomp_put(State(app): State<App>, Query(q): Query<IdQ>, body: Body) ->
         (there, sums)
     })
     .await?;
-    let sums = match sums {
-        Ok(s) => s,
+    match sums {
+        Ok(sums) => Ok((g, there, sums)),
         Err(e) => {
             drain(stream).await;
-            return Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")));
+            Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, format!("{e:#}")))
         }
-    };
+    }
+}
+
+/// What a PC built for a recomp, sent file by file (`folder_stream`): it goes into the game once
+/// all of it is here.
+async fn recomp_put(State(app): State<App>, Query(q): Query<IdQ>, body: Body) -> Res<Json<()>> {
+    let system = q.system;
+    let (g, there, sums) = arrive(&app, q.id, body).await?;
     blocking(move || {
-        recomps::put(&app.cfg, &g, there.dir(), &sums)?;
+        recomps::put(&app.cfg, &g, there.dir(), &sums, windows_of(&app.cfg, &g, &system).is_some())?;
         Db::open_default()?.log(&g.id, &format!("the finished game came from a PC ({} files)", sums.len()));
         Ok(Json(()))
     })
@@ -1486,6 +1551,8 @@ struct Snapshot {
     own_shots: std::collections::BTreeMap<String, Vec<String>>,
     /// The folders games are kept in, empty ones too (`fangames/Sonic/Classic`).
     folders: Vec<String>,
+    /// The programs of the Windows versions of games made for Linux, by the game's id.
+    windows: std::collections::BTreeMap<String, String>,
 }
 
 /// One entry's info, pictures (with dates) and screenshots.
@@ -1508,7 +1575,7 @@ fn without_link(guest: Option<guests::Guest>, i: &mut Info) {
 }
 
 /// The whole library for a PC: it keeps this, and asks for files and pictures as needed.
-async fn snapshot(guest: Option<Extension<guests::Guest>>) -> Res<Json<Snapshot>> {
+async fn snapshot(State(app): State<App>, guest: Option<Extension<guests::Guest>>) -> Res<Json<Snapshot>> {
     let guest = guest.map(|g| g.0);
     blocking(move || {
         let db = Db::open_default()?;
@@ -1541,7 +1608,8 @@ async fn snapshot(guest: Option<Extension<guests::Guest>>) -> Res<Json<Snapshot>
                 screenshots.insert(id, shots);
             }
         }
-        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own, own_shots, folders }))
+        let windows = games.iter().filter_map(|g| Some((g.id.clone(), windows::program(&app.cfg, g)?))).collect();
+        Ok(Json(Snapshot { version: VERSION, games, info, art, screenshots, own, own_shots, folders, windows }))
     })
     .await
 }
@@ -1934,6 +2002,8 @@ fn router(app: App) -> Router {
         .route("/kept/remove", post(kept_remove))
         .route("/kept/sort", post(kept_sort))
         .route("/recomp", get(recomp_get).post(recomp_put))
+        .route("/windows", get(windows_get).post(windows_put))
+        .route("/windows/remove", post(windows_remove))
         .route("/mods/remove", post(mod_remove))
         .route("/import", post(import_upload))
         .route("/import-files", post(import_files))

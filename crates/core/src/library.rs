@@ -480,7 +480,7 @@ pub fn self_exe() -> PathBuf {
 
 /// The Steam library entry for a game.
 pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
-    if g.program.is_empty() || g.kind == Kind::Steam {
+    if g.kind == Kind::Steam || !crate::windows::plays(g) {
         return None;
     }
     let bin = self_exe();
@@ -702,6 +702,7 @@ pub fn relocate_title(cfg: &Config, db: &mut Db, t: &Title, kind: Kind, group: &
     move_path(&old.save_path(cfg), &new.save_path(cfg))?;
     crate::kept::carry(cfg, &old, &new)?;
     crate::save_history::carry(cfg, &old, &new)?;
+    crate::windows::carry(cfg, &old, &new)?;
     move_path(&artwork::shelf_dir(cfg, &old), &artwork::shelf_dir(cfg, &new))?;
     let _ = move_path(&artwork::cache_dir(&old), &artwork::cache_dir(&new));
     let local_old = old.local_path(cfg);
@@ -1137,6 +1138,7 @@ pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: Kind, group: &str, na
     }
     crate::kept::carry(cfg, g, &ng)?;
     crate::save_history::carry(cfg, g, &ng)?;
+    crate::windows::carry(cfg, g, &ng)?;
     artwork::carry(cfg, g, &ng, title_there, last)?;
     if local_old.exists() {
         mv(&local_old, &ng.local_path(cfg))?;

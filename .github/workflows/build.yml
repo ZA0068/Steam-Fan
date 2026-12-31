@@ -84,6 +84,20 @@ jobs:
         working-directory: crates/desktop
         run: npx --yes @tauri-apps/cli@^2 build --config tauri.bundle.json
 
+      # the programs alone: a Steam-Fan installed with install.sh updates itself with these. The
+      # server program goes along for Settings > Update server; without it the rest still works
+      - name: Programs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y musl-tools zip
+          scripts/build-server.sh || echo "::warning::steam-fan-server didn't build: it isn't in the zip"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p target/release/bundle/programs
+          programs=(target/release/steam-fan target/release/steam-fan-app)
+          server=target/x86_64-unknown-linux-musl/release/steam-fan-server
+          [ ! -f "$server" ] || programs+=("$server")
+          zip -j "target/release/bundle/programs/Steam-Fan_${version}_linux_x86_64.zip" "${programs[@]}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Steam-Fan-${{ runner.os }}
@@ -91,6 +105,7 @@ jobs:
           path: |
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/programs/*.zip
             target/release/bundle/rpm/*.rpm
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
@@ -106,6 +121,7 @@ jobs:
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/programs/*.zip
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
             target/release/bundle/dmg/*.dmg

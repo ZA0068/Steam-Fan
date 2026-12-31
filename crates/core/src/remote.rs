@@ -739,14 +739,48 @@ pub fn recomps_ready(cfg: &Config) -> Result<()> {
 /// Whether the shelf has a recomp finished.
 pub fn recomp(cfg: &Config, g: &Game) -> Result<crate::recomps::Shelf> {
     recomps_ready(cfg)?;
-    require(cfg)?.get_json(&format!("/recomp?id={}", q(&g.id)))
+    require(cfg)?.get_json(&format!("/recomp?id={}{}", q(&g.id), system(cfg)))
 }
 
 /// Send what this PC built for a recomp (or a part of it).
 pub(crate) fn recomp_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
     let s = for_big(cfg)?;
     let size = files.len();
-    s.upload_from(&format!("/recomp?id={}", q(&g.id)), files, size, cancel, cb)
+    s.upload_from(&format!("/recomp?id={}{}", q(&g.id), system(cfg)), files, size, cancel, cb)
+}
+
+// ---------------------------------------------------------------- Windows versions
+
+/// A Windows PC says so: the server puts a game's Windows version together with the files both
+/// systems use (`windows`). An older server doesn't look at it.
+fn system(cfg: &Config) -> String {
+    if crate::windows::here(cfg) { format!("&system={}", crate::windows::SYSTEM) } else { String::new() }
+}
+
+fn windows_ready(cfg: &Config) -> Result<Server> {
+    if !server_can(cfg, crate::windows::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than Windows versions: press Update server (Settings › Steam-Fan-Server) first");
+    }
+    require(cfg)
+}
+
+/// A game's Windows version on the server's shelf.
+pub fn windows(cfg: &Config, g: &Game) -> Result<crate::windows::State> {
+    windows_ready(cfg)?.get_json(&format!("/windows?id={}", q(&g.id)))
+}
+
+/// The files in the game's own folder there, whatever this PC runs.
+pub(crate) fn own_files(cfg: &Config, g: &Game) -> Result<Vec<FileEntry>> {
+    Ok(require(cfg)?.get_json::<RemoteManifest>(&format!("/manifest?id={}", q(&g.id)))?.files)
+}
+
+pub(crate) fn windows_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let size = files.len();
+    for_big(cfg)?.upload_from(&format!("/windows?id={}", q(&g.id)), files, size, cancel, cb)
+}
+
+pub(crate) fn windows_remove(cfg: &Config, g: &Game) -> Result<String> {
+    windows_ready(cfg)?.post("/windows/remove", serde_json::json!({ "id": g.id }))
 }
 
 // ---------------------------------------------------------------- mods
@@ -992,6 +1026,9 @@ struct Snapshot {
     /// The folders on the shelf, empty ones too (`fangames/Sonic/Classic`).
     #[serde(default)]
     folders: Vec<String>,
+    /// The programs of the Windows versions, by the game's id.
+    #[serde(default)]
+    windows: HashMap<String, String>,
 }
 
 const REMOTE_ART: &str = "server-art.json";
@@ -1004,7 +1041,18 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
     if let Err(e) = crate::pending::flush(cfg, db) {
         eprintln!("changes kept on this PC weren't all sent: {e:#}");
     }
-    let snap: Snapshot = s.get_json("/snapshot")?;
+    let mut snap: Snapshot = s.get_json("/snapshot")?;
+    if crate::windows::here(cfg) {
+        // here that's the game: a Windows one. When the shelf has none any more, a copy on this PC
+        // still plays.
+        let known = db.programs()?;
+        for g in snap.games.iter_mut().filter(|g| g.platform == crate::Platform::Linux) {
+            let ours = || known.get(&g.id).filter(|(p, on)| *on == crate::Platform::Windows && !p.is_empty() && g.local_path(cfg).join(p).is_file()).map(|(p, _)| p.clone());
+            if let Some(p) = snap.windows.remove(&g.id).or_else(ours) {
+                (g.program, g.platform) = (p, crate::Platform::Windows);
+            }
+        }
+    }
     for g in &snap.games {
         db.set_program(&g.id, &g.program, g.platform)?;
         if g.built > 0 {
@@ -1198,7 +1246,11 @@ pub struct RemoteManifest {
 }
 
 pub fn manifest(cfg: &Config, g: &Game) -> Result<RemoteManifest> {
-    require(cfg)?.get_json(&format!("/manifest?id={}", q(&g.id)))
+    require(cfg)?.get_json(&manifest_path(cfg, g))
+}
+
+fn manifest_path(cfg: &Config, g: &Game) -> String {
+    format!("/manifest?id={}{}", q(&g.id), system(cfg))
 }
 
 fn secs(p: &Path) -> Option<i64> {
@@ -1211,8 +1263,8 @@ pub(crate) fn same(p: &Path, f: &FileEntry) -> bool {
 }
 
 /// One file of a game, checked against its checksum when the server has one.
-fn get_checked(s: &Server, id: &str, f: &FileEntry, to: &Path, cancel: &Cancel, on: &mut dyn FnMut(i64)) -> Result<()> {
-    let path = format!("/file?id={}&path={}", q(id), q(&f.path));
+fn get_checked(s: &Server, system: &str, id: &str, f: &FileEntry, to: &Path, cancel: &Cancel, on: &mut dyn FnMut(i64)) -> Result<()> {
+    let path = format!("/file?id={}&path={}{}", q(id), q(&f.path), system);
     let mut again = false;
     loop {
         let mut came = 0;
@@ -1237,8 +1289,11 @@ fn get_checked(s: &Server, id: &str, f: &FileEntry, to: &Path, cancel: &Cancel, 
 /// Copy a game from the server to this PC: only missing or changed files, each checked
 /// against its checksum when the server has one.
 pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    if g.kind.is_program() && !g.program.is_empty() && !crate::windows::plays(g) {
+        bail!("{} can't be played on this PC yet: {}", g.name, crate::windows::NONE_YET);
+    }
     let s = for_big(cfg)?;
-    let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&g.id)))?;
+    let m: RemoteManifest = s.get_json(&manifest_path(cfg, g))?;
     let dst = g.local_path(cfg);
     let todo: Vec<&FileEntry> = m.files.iter().filter(|f| !same(&dst.join(&f.path), f)).collect();
     let need: u64 = todo.iter().map(|f| f.size).sum();
@@ -1250,7 +1305,8 @@ pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn Fn
     }
     db.log(&g.id, &format!("download started from the server ({} of {} files)", todo.len(), m.files.len()));
     let s = s.pooled();
-    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &g.id, f, &dst.join(&f.path), stop, on);
+    let system = system(cfg);
+    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &system, &g.id, f, &dst.join(&f.path), stop, on);
     crate::downloads::fetch(&g.name, false, &todo, &get, cancel, cb)?;
     if m.checksums {
         db.log(&g.id, "download checked against its checksums");
@@ -1361,9 +1417,9 @@ pub fn push_saves(cfg: &Config, g: &Game) -> Result<u64> {
     push_to(&require(cfg)?, &g.id, &root, &|f| crate::saves::not_a_save(g, f))
 }
 
-/// Newer files of a save area on the server (a game's, or an emulator's data) into `root`.
+/// Newer files of an emulator's data on the server into `root`.
 pub fn pull_tree(cfg: &Config, id: &str, root: &Path) -> Result<u64> {
-    pull_from(&require(cfg)?, id, root, &|_| false)
+    pull_from(&require(cfg)?, id, root, &|f| crate::emulators::not_data(Path::new(f)))
 }
 
 fn pull_from(s: &Server, id: &str, root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<u64> {
@@ -1385,7 +1441,8 @@ pub fn push_tree(cfg: &Config, id: &str, root: &Path) -> Result<u64> {
     if !root.is_dir() {
         return Ok(0);
     }
-    push_to(&require(cfg)?, id, root, &|_| false)
+    // (an older Steam-Fan may have left something in there that isn't data)
+    push_to(&require(cfg)?, id, root, &|f| crate::emulators::not_data(Path::new(f)))
 }
 
 /// Bigger than any save.
@@ -1770,7 +1827,8 @@ fn follow_update(cfg: &Config, g: &Game, before: &[FileEntry], cancel: &Cancel, 
     let p = up::plan(&here, before, &manifest(cfg, g)?.files)?;
     let waiting = up::waiting(&here)?;
     let s = for_big(cfg)?.pooled();
-    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &g.id, f, &waiting.join(&f.path), stop, on);
+    let system = system(cfg);
+    let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &system, &g.id, f, &waiting.join(&f.path), stop, on);
     crate::downloads::fetch(&g.name, false, &p.get.iter().collect::<Vec<_>>(), &get, cancel, cb)?;
     up::finish(&here, &waiting, &p)?;
     let _ = fs::remove_file(before_path(g));
@@ -1935,7 +1993,7 @@ pub fn verify(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&s
             crate::integrity::newer_here(g, &pc, &shelf)?;
         }
     }
-    let m: RemoteManifest = s.get_json(&format!("/manifest?id={}", q(&g.id)))?;
+    let m: RemoteManifest = s.get_json(&manifest_path(cfg, g))?;
     status("checking the copy on this PC");
     let mut c = Check { checked: m.files.len(), ..Default::default() };
     let mut p = Progress { total_bytes: m.total, total_files: m.files.len() as u64, ..Default::default() };
@@ -1970,7 +2028,7 @@ pub fn verify(cfg: &Config, g: &Game, cancel: &Cancel, status: &mut dyn FnMut(&s
         for f in bad {
             let target = local.join(&f.path);
             let _ = fs::remove_file(&target);
-            s.download(&format!("/file?id={}&path={}", q(&g.id), q(&f.path)), &target, f.size, f.mtime, cancel, &mut |_| {})?;
+            s.download(&format!("/file?id={}&path={}{}", q(&g.id), q(&f.path), system(cfg)), &target, f.size, f.mtime, cancel, &mut |_| {})?;
             rep.repaired.push(f.path.clone());
         }
     }
@@ -2257,7 +2315,7 @@ mod tests {
         };
         let run = |files: Vec<FileEntry>| {
             let mut last = Progress::default();
-            let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, "g", f, &t.path().join(&f.path), stop, on);
+            let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, "", "g", f, &t.path().join(&f.path), stop, on);
             let r = crate::downloads::fetch("test", false, &files.iter().collect::<Vec<_>>(), &get, &Cancel::default(), &mut |p| last = p.clone());
             (r, last)
         };
@@ -2292,12 +2350,12 @@ mod tests {
         let limit = Duration::from_secs(20);
         let (began, mut n, mut bytes) = (Instant::now(), 0, 0);
         for f in one.iter().take_while(|_| began.elapsed() < limit) {
-            get_checked(&s, &id, f, &t.path().join("one").join(&f.path), &Cancel::default(), &mut |_| {}).unwrap();
+            get_checked(&s, "", &id, f, &t.path().join("one").join(&f.path), &Cancel::default(), &mut |_| {}).unwrap();
             (n, bytes) = (n + 1, bytes + f.size);
         }
         say("one at a time", n, bytes, began.elapsed());
         let (s, began, stop, mut last) = (s.pooled(), Instant::now(), Cancel::default(), Progress::default());
-        let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, &id, f, &t.path().join("many").join(&f.path), stop, on);
+        let get = |f: &FileEntry, stop: &Cancel, on: &mut dyn FnMut(i64)| get_checked(&s, "", &id, f, &t.path().join("many").join(&f.path), stop, on);
         let r = crate::downloads::fetch("speed", false, &many, &get, &stop, &mut |p| {
             last = p.clone();
             if began.elapsed() > limit {

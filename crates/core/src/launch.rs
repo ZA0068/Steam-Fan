@@ -117,6 +117,12 @@ pub fn retarget(cfg: &Config, g: &Game, cmd: &[String]) -> Vec<String> {
 }
 
 pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i32> {
+    // the shelf has another version of it since, whose program is called something else: this PC's
+    // copy starts its own
+    let here = g.local_path(cfg);
+    let mine = if cmd.is_empty() && !here.join(&g.program).is_file() { crate::shelf::pick_windows_program(&here, &g.name) } else { None };
+    let mine = mine.map(|program| Game { program, platform: crate::shelf::Platform::Windows, ..g.clone() });
+    let g = mine.as_ref().unwrap_or(g);
     // Windows and macOS: Steam runs `steam-fan launch <id>` and passes nothing; we start the program
     let own;
     let cmd = if cmd.is_empty() {

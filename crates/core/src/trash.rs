@@ -1,9 +1,10 @@
 //! The shelf's trash. A game removed from the shelf waits in it for 30 days, then it's deleted
 //! for good; Restore puts it back where it was. Its saves and extras stay where they are (`saves/`
-//! and `extras/` on the shelf), so the game added again later finds them. Its pictures go with it.
+//! and `extras/` on the shelf), so the game added again later finds them. Its pictures go with it,
+//! and so does its Windows version (`windows`).
 //!
-//! `<shelf>/.steam-fan-trash/<key>/` holds `entry.json`, `game/<its folder or file>` and
-//! `artwork/`. Places are kept relative to the shelf, so Steam-Fan-Server and a PC that mounts
+//! `<shelf>/.steam-fan-trash/<key>/` holds `entry.json`, `game/<its folder or file>`, `artwork/`
+//! and `windows/`. Places are kept relative to the shelf, so Steam-Fan-Server and a PC that mounts
 //! the shelf see the same trash.
 
 use crate::artwork;
@@ -52,6 +53,8 @@ pub struct Entry {
     pub mod_of: String,
     /// One of a game's extras (`kept`): that game's name.
     pub extra_of: String,
+    /// A game's Windows version (`windows`), taken away by itself: that game's name.
+    pub windows_of: String,
     /// A folder that held no games, with the other files in it (`folders::delete`).
     pub folder: bool,
 }
@@ -147,6 +150,8 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         bail!("{} is no longer on the shelf", w.full_name());
     }
     let art = if w.version.is_empty() { artwork::shelf_dir(cfg, &w) } else { artwork::version_dir(cfg, &w) };
+    // (of a folder of versions: theirs)
+    let win = crate::windows::dir(cfg, &w);
     let rel = |p: &Path| -> Result<String> {
         Ok(p.strip_prefix(&shelf).with_context(|| format!("{} isn't on the shelf", p.display()))?.to_string_lossy().replace('\\', "/"))
     };
@@ -162,7 +167,7 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         versions: if w.version.is_empty() { t.versions.len() } else { 0 },
         removed: at,
         until: at + KEEP_DAYS * 86_400,
-        size: crate::transfer::dir_size(&src),
+        size: crate::transfer::dir_size(&src) + if win.is_dir() { crate::transfer::dir_size(&win) } else { 0 },
         from: rel(&src)?,
         art_from: rel(&art)?,
         markers: vec![],
@@ -180,6 +185,15 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         let _ = library::move_path(&item, &src);
         let _ = fs::remove_dir_all(&dir);
         return Err(err.context(format!("{}'s pictures couldn't be moved, so it was NOT removed", e.name)));
+    }
+    if win.is_dir() {
+        if let Err(err) = library::move_path(&win, &dir.join(crate::windows::FOLDER)) {
+            let _ = library::move_path(&dir.join("artwork"), &art);
+            let _ = library::move_path(&item, &src);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err.context(format!("{}'s Windows version couldn't be moved, so it was NOT removed", e.name)));
+        }
+        crate::kept::tidy(&shelf.join(crate::windows::FOLDER), &win);
     }
     e.markers = tidy(src.parent(), &kind_root(cfg, &w));
     tidy(art.parent(), &art_root(cfg, &w));
@@ -267,6 +281,33 @@ pub(crate) fn put_kept(cfg: &Config, g: &Game, name: &str, at: &Path) -> Result<
     if let Err(err) = r {
         let _ = fs::remove_dir_all(&dir);
         return Err(err.context(format!("{name} was NOT removed")));
+    }
+    Ok(())
+}
+
+/// A game's Windows version, in the folder `at` (`windows::take`).
+pub(crate) fn put_windows(cfg: &Config, g: &Game, at: &Path) -> Result<()> {
+    purge(cfg);
+    let removed = now();
+    let from = at.strip_prefix(cfg.shelf()).with_context(|| format!("{} isn't on the shelf", at.display()))?.to_string_lossy().replace('\\', "/");
+    let name = format!("Windows version of {}", g.full_name());
+    let (key, dir) = new_entry(cfg, removed, &name)?;
+    let e = Entry {
+        key,
+        id: g.id.clone(),
+        name,
+        kind: Some(g.kind),
+        removed,
+        until: removed + KEEP_DAYS * 86_400,
+        size: crate::transfer::dir_size(at),
+        from,
+        windows_of: g.full_name(),
+        ..Default::default()
+    };
+    let r = write(&dir, &e).and_then(|_| library::move_path(at, &dir.join("game").join(at.file_name().context("no name")?)));
+    if let Err(err) = r {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err.context(format!("the {} was NOT removed", e.name)));
     }
     Ok(())
 }
@@ -439,6 +480,14 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         db.log(&e.id, &format!("{} was put back from the shelf's trash", e.name));
         return Ok(format!("{} is back in {}'s extras", e.name, g.map_or(e.extra_of, |g| g.full_name())));
     }
+    if !e.windows_of.is_empty() && inside(&e.from) {
+        let item = fs::read_dir(dir.join("game")).into_iter().flatten().flatten().next().map(|x| x.path()).with_context(|| format!("{}'s files aren't in the trash any more", e.name))?;
+        let g = db.games()?.into_iter().find(|g| g.id == e.id);
+        crate::windows::give_back(cfg, g.as_ref(), &e.from, &item)?;
+        let _ = fs::remove_dir_all(&dir);
+        db.log(&e.id, "its Windows version was put back from the shelf's trash");
+        return Ok(format!("{} has its Windows version again", g.map_or(e.windows_of, |g| g.full_name())));
+    }
     if e.folder && inside(&e.from) {
         let item = fs::read_dir(dir.join("game")).into_iter().flatten().flatten().next().map(|x| x.path()).with_context(|| format!("{}'s files aren't in the trash any more", e.name))?;
         let to = give_folder_back(&cfg.shelf(), &e, &item)?;
@@ -483,6 +532,7 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         library::move_path(&item, &to)?;
     }
     merge(&dir.join("artwork"), &shelf.join(&e.art_from));
+    merge(&dir.join(crate::windows::FOLDER), &shelf.join(crate::windows::FOLDER).join(&e.from));
     let _ = fs::remove_dir_all(&dir);
     db.log(&e.id, "put back from the shelf's trash");
     library::refresh_after_adding(cfg, db, &to)?;

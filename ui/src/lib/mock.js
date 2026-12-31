@@ -1,6 +1,17 @@
 const mockTheme = { now: "", prev: "" };
 // localStorage "mock-guest" = "1": this PC is a guest
 const mockGuest = () => typeof localStorage !== "undefined" && localStorage.getItem("mock-guest") === "1";
+// Steam-Fan's own update in the demo: localStorage "mock-update" = ready, by-hand, soon, failed, found, installed
+const mockUpdate = { here: "0.5.0", state: "newest", version: "", page: "https://github.com/ZA0068/Steam-Fan/releases/latest", fraction: null, text: "", was: null, asks: false, auto: true };
+{
+  const m = typeof localStorage !== "undefined" ? localStorage.getItem("mock-update") : null;
+  const as = (state, version = "0.6.0", text = "") => Object.assign(mockUpdate, { state, version, text });
+  if (m === "installed") as("ready", "");
+  else if (m === "was") mockUpdate.was = "0.4.0";
+  else if (m === "by-hand") as(m, "0.6.0", "it was installed as a system package");
+  else if (m === "failed") as(m, "0.6.0", "the new steam-fan-app doesn't run on this PC: libwebkit2gtk-4.1.so.0 is missing");
+  else if (m) as(m);
+}
 const mockGuests = { code: "KX7M2Q", steam: false, n: 1, pcs: [{ name: "living-room", paired: 1798500000, last_seen: 1798700000 }] };
 const storeAsked = new Set(); // Steam games whose store page the demo "read"
 // A demo library for working on the design in a plain browser (npm run dev).
@@ -62,6 +73,12 @@ const relOf = (id) => id.slice(id.indexOf(":") + 1);
 // updates and DLC of the demo emulator games
 const extrasHere = new Set();
 const recompSent = new Set();
+// Windows versions: 3D World has a finished one, Majora's Mask one that isn't set up, the rest none
+const winVersions = {
+  "3D World": { program: "Super3D.exe", size: 1.1e8, files: 214, built: 1796256000, ready: true },
+  "Majora": { program: "Zelda64Recompiled.exe", size: 4.2e7, files: 31, built: 1794873600, ready: false },
+};
+const winOf = (id) => Object.keys(winVersions).find((k) => id.includes(k)) ?? id;
 function extrasOf(id) {
   const g = games.find((x) => x.id === id);
   if (g?.kind !== "Rom" || !["wiiu", "switch"].includes(g.system.toLowerCase())) return null;
@@ -221,6 +238,16 @@ export function mock(cmd, args = {}) {
     case "recomp_send":
       setTimeout(() => recompSent.add(args.id), 3500);
       return mockJob(`Putting the finished ${games.find((x) => x.id === args.id)?.name} on the shelf`, "recomp", args.id, 4000);
+    case "windows_look": {
+      const g = games.find((x) => x.id === args.id);
+      return g?.platform === "Linux" ? { version: winVersions[winOf(args.id)] ?? null, not_needed: false, free: 2.1e12, why: "" } : null;
+    }
+    case "windows_add":
+      setTimeout(() => (winVersions[winOf(args.id)] = { program: "smm2recomp.exe", size: 3.8e7, files: 40, built: 1798675200, ready: false }), 2500);
+      return mockJob(`Adding the Windows version of ${games.find((x) => x.id === args.id)?.name}`, "windows", args.id, 2600);
+    case "windows_remove":
+      delete winVersions[winOf(args.id)];
+      return `${games.find((x) => x.id === args.id)?.name}'s Windows version is in the shelf's trash for 30 days (Settings > Trash puts it back)`;
     case "extras_get": {
       const g = games.find((x) => x.id === args.id);
       setTimeout(() => extrasHere.add(args.id), 3500);
@@ -366,8 +393,17 @@ export function mock(cmd, args = {}) {
       };
     }
     case "groups": return { fan: ["Kirby", "Sonic The Hedgehog", "Super Mario Bros"], nonsteam: ["Demos"], rom: ["wii", "WIIU", "Switch"] };
-    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: true, guest: mockGuest() };
+    case "settings": return { config: { shelf: "/mnt/nas-games", fan_local: "~/Games/NonSteam", nonsteam_local: "~/Games/NonSteam/Non-Steam Games", recomp_local: "~/Games/Recomps", rom_local: "~/Games/Emulation", steam_root: "~/.local/share/Steam", proton: "", steam_api_key: "", steam_id: "", emulators: [{ system: "wiiu", uses: "cemu", games_dir: "", extensions: ["rpx", "wua"], command: [], save_dirs: [], skip: [] }, { system: "switch", uses: "ryujinx", games_dir: "Games", extensions: ["nsp", "xci"], command: [], save_dirs: [], skip: [] }], servers: ["http://192.168.1.41:8484"], wine: [], windows_env: [], gamescope: false, auto_update: mockUpdate.auto }, config_path: "~/.config/steam-fan/config.toml", secrets_path: "~/.config/steam-fan/secrets.env", keys: { STEAMGRIDDB_API_KEY: { masked: "", source: "not set" }, STEAM_API_KEY: { masked: "", source: "not set" }, STEAM_ID: { masked: "", source: "not set" } }, paired: true, guest: mockGuest() };
     case "server_pair": return [args.url];
+    case "app_update": return { ...mockUpdate };
+    case "app_update_look": {
+      if (mockUpdate.state === "found" && args.get) {
+        for (let i = 0; i <= 10; i++) setTimeout(() => (Object.assign(mockUpdate, i < 10 ? { state: "loading", fraction: i / 10 } : { state: "ready", fraction: null }), tell("app-update", { ...mockUpdate })), i * 200);
+      }
+      return { ...mockUpdate };
+    }
+    case "app_update_restart": throw "Steam-Fan is still working (Adding Sonic Battle HD V3): the update goes in after that";
+    case "app_update_auto": mockUpdate.auto = args.on; return tell("app-update", { ...mockUpdate });
     case "guests": return mockGuests;
     case "guests_change": {
       const c = args.change;

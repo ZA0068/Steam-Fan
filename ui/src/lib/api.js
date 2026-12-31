@@ -99,6 +99,10 @@ export const api = {
   extrasGet: (id) => call("extras_get", { id }),
   recompLook: (id) => call("recomp_look", { id }),
   recompSend: (id) => call("recomp_send", { id }),
+  // the Windows version of a Linux game, beside it on the shelf (null: it needs none)
+  windowsLook: (id) => call("windows_look", { id }),
+  windowsAdd: (id, source) => call("windows_add", { id, source }),
+  windowsRemove: (id) => call("windows_remove", { id }),
   pageImages: (url) => call("page_images", { url }),
   screenshotsAddUrls: (id, urls, version = null) => call("screenshots_add_urls", { id, urls, version }),
   settings: () => call("settings"),
@@ -130,6 +134,12 @@ export const api = {
   guests: () => call("guests"),
   // "new-code", "no-code", { steam: true } or { remove: a PC's name }
   guestsChange: (change) => call("guests_change", { change }),
+  // Steam-Fan's own updates: { here, state, version, page, fraction, text, was, asks, auto }
+  appUpdate: () => call("app_update"),
+  // get: what's found is downloaded too
+  appUpdateLook: (get) => call("app_update_look", { get }),
+  appUpdateRestart: () => call("app_update_restart"),
+  appUpdateAuto: (on) => call("app_update_auto", { on }),
   open: (target) => call("open", { target }),
   // false: Steam doesn't have it yet, playAdding puts it there and starts it
   play: (id) => call("play", { id }),

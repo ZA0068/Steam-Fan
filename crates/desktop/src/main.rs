@@ -5,6 +5,7 @@
 
 mod jobs;
 mod tray;
+mod updates;
 
 use jobs::{Ctx, Jobs, On};
 use serde::Serialize;
@@ -16,7 +17,7 @@ use steam_fan_core::archive;
 use steam_fan_core::artwork::{self, Art};
 use steam_fan_core::config::secrets;
 use steam_fan_core::steam::{self, Manifest};
-use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, trash, transfer, Config, Db, Game, Kind, Platform};
+use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, trash, transfer, windows, Config, Db, Game, Kind, Platform};
 use tauri::{Emitter, Manager, State};
 
 pub struct App {
@@ -281,7 +282,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         folder: v.version.clone(),
                         label: v.version_label(),
                         on_pc: library::is_installed(&cfg, v),
-                        playable: !v.program.is_empty(),
+                        playable: windows::plays(v),
                         built: v.built,
                         old: steam_fan_core::shelf::is_old_version(&v.version),
                         program: v.program.clone(),
@@ -323,7 +324,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                     soft,
                     steam_id: if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.title_id()).copied() },
                     kind_label: g.kind.label(),
-                    playable: g.kind == Kind::Steam || !g.program.is_empty(),
+                    playable: g.kind == Kind::Steam || windows::plays(&g),
                     fresh: fresh.map(|f| f.label()),
                     fresh_code: fresh.map(|f| format!("{f:?}")),
                     on_pc,
@@ -766,7 +767,7 @@ fn sync_steam(handle: tauri::AppHandle, app: State<'_, App>) -> u64 {
         let out = library::sync_to_steam(&cfg, &mut db, &[], false, false, |m| ctx.status(m))?;
         let mut msg = format!("Steam library: {}", out.steam.summary());
         if !out.not_playable.is_empty() {
-            msg.push_str(&format!("; {} games have no program and were skipped", out.not_playable.len()));
+            msg.push_str(&format!("; {} games can't be played on this PC (no program, or only for Linux) and were skipped", out.not_playable.len()));
         }
         Ok(msg)
     })
@@ -1403,6 +1404,30 @@ fn recomp_send(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res
     Ok(app.jobs.start(&handle, &format!("Putting the finished {} on the shelf", g.full_name()), On::heavy("recomp", Some(id)), move |ctx: Ctx| {
         Ok(recomps::send(&cfg, &Db::open_default()?, &g, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?)
     }))
+}
+
+/// A Linux game's Windows version on the shelf. None: it's no game that could need one.
+#[tauri::command]
+async fn windows_look(app: State<'_, App>, id: String) -> Res<Option<windows::State>> {
+    let cfg = cfg(&app);
+    blocking(move || Ok(windows::look(&cfg, &find(&id)?))).await
+}
+
+/// Add one, or replace it: from an archive, a folder or a program on this PC.
+#[tauri::command]
+fn windows_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, source: String) -> Res<u64> {
+    let cfg = cfg(&app);
+    let g = find(&id)?;
+    Ok(app.jobs.start(&handle, &format!("Adding the Windows version of {}", g.full_name()), On::heavy("windows", Some(id)), move |ctx: Ctx| {
+        Ok(windows::add(&cfg, &mut Db::open_default()?, &g, std::path::Path::new(&source), &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?)
+    }))
+}
+
+/// Take it away, into the shelf's trash.
+#[tauri::command]
+async fn windows_remove(app: State<'_, App>, id: String) -> Res<String> {
+    let cfg = cfg(&app);
+    blocking(move || windows::remove(&cfg, &mut Db::open_default().map_err(err)?, &find(&id)?).map_err(err)).await
 }
 
 /// A game's mods and where they go. None: this kind of game has none.
@@ -2474,7 +2499,7 @@ const NOT_FOR_GUESTS: &[&str] = &[
     "archive_upload", "art_set_url", "art_set_file", "art_remove", "import_place", "add_version", "place_set", "place_make_real", "tags_set", "info_save",
     "screenshots_add", "screenshots_add_urls", "screenshot_remove", "screenshots_adopt", "relocate", "relocate_title", "rename", "make_versions",
     "folder_make", "folder_rename", "folder_left", "folder_delete", "set_newest", "set_separate", "redownload", "check_update", "own_update_check", "own_update", "own_update_undo",
-    "mod_add", "mod_remove", "save_back", "kept_list", "kept_add", "kept_get", "kept_sort", "kept_remove", "recomp_send", "server_update",
+    "mod_add", "mod_remove", "save_back", "kept_list", "kept_add", "kept_get", "kept_sort", "kept_remove", "recomp_send", "windows_look", "windows_add", "windows_remove", "server_update",
     "emulator_get", "emulator_add", "emulator_system_add", "trash_remove", "trash_list", "trash_restore", "trash_delete", "guests", "guests_change",
 ];
 
@@ -2491,11 +2516,27 @@ fn for_guests_too(handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
 }
 
 fn main() {
+    let arg = |a: &str| std::env::args().any(|x| x == a);
+    // an update asks this of the new program before it takes the old one's place
+    if arg("--version") {
+        println!("steam-fan-app {}", steam_fan_core::app_update::VERSION);
+        return;
+    }
+    let hidden = arg(steam_fan_core::app_update::HIDDEN);
+    updates::wait_for_the_old_one();
     // already running (in the tray): that one comes forward
     if tray::one::already_running() {
         return;
     }
     let cfg = Config::load().unwrap_or_default();
+    if updates::at_start(&cfg, hidden) {
+        return;
+    }
+    let mut context = tauri::generate_context!();
+    if hidden {
+        // it was in the tray before the update: the window waits there
+        context.config_mut().app.windows.iter_mut().for_each(|w| w.visible = false);
+    }
     // changes made while the shelf is away are kept here and sent when it's back
     steam_fan_core::pending::enable();
     // whether the shelf is there: remembered, asked again now and then in the background
@@ -2511,11 +2552,12 @@ fn main() {
         .invoke_handler(for_guests_too(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
-            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change
+            emulator_system_add, emulator_add, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change,
+            updates::app_update, updates::app_update_look, updates::app_update_restart, updates::app_update_auto
         ]))
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title("Steam-Fan");
             }
@@ -2523,6 +2565,11 @@ fn main() {
             tray::one::listen(app.handle().clone());
             watch_shelf(app.handle().clone());
             watch_store(app.handle().clone());
+            updates::watch(app.handle().clone());
+            // no tray icon to open it from: then it shows after all
+            if hidden && !tray::present(app.handle()) {
+                tray::show(app.handle());
+            }
             Ok(())
         })
         // closing the window keeps Steam-Fan in the tray, as Steam does (Quit is in the tray's menu).
@@ -2535,7 +2582,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("cannot start the Steam-Fan window")
         .run(|app, e| match e {
             tauri::RunEvent::Exit => tray::one::forget(),

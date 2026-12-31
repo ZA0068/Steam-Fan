@@ -5,8 +5,9 @@
   import Emulators from "./Emulators.svelte";
   import Trash from "./Trash.svelte";
   import Guests from "./Guests.svelte";
+  import Updates from "./Updates.svelte";
 
-  let { games = [], onsaved } = $props();
+  let { games = [], update = null, onsaved } = $props();
   let s = $state(null);
   let c = $state(null);
   let keys = $state({ STEAMGRIDDB_API_KEY: "", STEAM_API_KEY: "", STEAM_ID: "" });
@@ -275,6 +276,8 @@
         </div>
         <p class="faint small">Game windows that stay hidden, freeze until you click elsewhere, or don't take the keyboard (Plasma or GNOME on Wayland, especially with NVIDIA): try <span class="mono">PROTON_ENABLE_WAYLAND=1</span> first (Proton 10 or newer), else gamescope.</p>
       </section>
+
+      <Updates {update} onauto={(on) => (c.auto_update = on)} />
 
       <Emulators bind:c {games} onerror={(e) => (error = e)} />
     </div>

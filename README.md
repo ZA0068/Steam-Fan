@@ -179,13 +179,35 @@ The script:
 GitHub Actions builds the app for all three systems on every push. The files are under the run's
 **Artifacts**, and a `v*` tag also turns them into a release:
 
-- **Windows**: an `.msi` or `-setup.exe`. Windows games run directly, without Proton. Steam is found through the registry.
+- **Windows**: `-setup.exe` (recommended: it later updates itself without asking) or an `.msi`. Windows games run directly, without Proton. Steam is found through the registry.
 - **macOS** (11 or newer, Apple Silicon): a `.dmg`. Windows fan games run through **CrossOver**
   (a bottle named `Steam-Fan`) or **Wine** (`brew install --cask wine-stable`); set another command under Settings → This PC → Wine.
   macOS games run directly.
 - **Linux**: `.deb`, `.rpm` and `.AppImage`, or `./install.sh` as above.
 
 Steam entries work the same on all three systems: Steam starts `steam-fan`, and it gets the game ready first.
+
+### Updates
+
+Steam-Fan keeps itself up to date (from 0.6.0 on; older ones need the new version installed by hand once). It asks GitHub for a newer release
+every few hours, downloads it in the background and checks it against GitHub's checksum. It goes in:
+
+- when Steam-Fan starts the next time, before the window opens;
+- while it sits in the tray with nothing to do for five minutes (it goes back to the tray);
+- or right away with **Restart now** in the bar at the top.
+
+Never while a game is being played or Steam-Fan is working on something. On Linux and Mac the new program is started once as a test first: one that doesn't run on
+that PC never replaces one that does. **Settings → Steam-Fan** shows the version, looks for a new one, and switches this off. In the terminal: `steam-fan self-update [--check]`.
+
+| Installed as | What happens |
+|---|---|
+| `./install.sh` (`~/.local/bin`), AppImage | the programs are swapped |
+| Windows `-setup.exe` | the new setup runs by itself and starts Steam-Fan again |
+| Windows `.msi` | the same, but Windows asks for permission, so only with **Restart now** |
+| Mac | the app is swapped (keep it in Applications) |
+| `.deb`, `.rpm` | Steam-Fan says that a new version is out; installing it needs your password |
+
+This is about the app on each PC. Steam-Fan-Server is updated from **Settings → Steam-Fan-Server → Update server**.
 
 ### Emulators and Steam Link
 
@@ -199,7 +221,7 @@ scripts/release.sh patch    # 0.1.0 → 0.1.1; or minor, major, or an exact 0.3.
 
 The script runs the tests, bumps the version, commits, tags `vX.Y.Z` and pushes. GitHub Actions then:
 - builds the apps for Linux, Windows and macOS and puts them in a release at
-  [github.com/ZA0068/Steam-Fan/releases](https://github.com/ZA0068/Steam-Fan/releases), with notes listing the changes;
+  [github.com/ZA0068/Steam-Fan/releases](https://github.com/ZA0068/Steam-Fan/releases), with notes listing the changes. Every Steam-Fan (0.6.0 or newer) then updates itself to it;
 - publishes the server image as `ghcr.io/za0068/steam-fan-server:X.Y.Z` and `:latest`.
 
 ### With Steam-Fan-Server
@@ -221,6 +243,8 @@ Settings → **Share with other PCs** shows a **guest code**. A PC paired with i
 | saves | stay on that PC | go to the shelf, so every PC continues |
 | Steam games | not shown (Steam shares those itself, with Steam Families) | yes |
 
+**Windows PCs** play Windows games, and Linux recomps once the shelf has their Windows version ([more](#windows-versions)). Until then such a game says "only for Linux" there, and can't be downloaded.
+
 The guest code stays the same until you press **New code** or **Turn off**; PCs that are in stay in until you press **Remove** beside them. The server refuses a guest's changes itself, whatever app asks.
 A guest's saves are only on its PC: nothing brings them back if that PC breaks. Emulator games come with the emulator, and with the keys, firmware or BIOS they need to start.
 
@@ -238,6 +262,7 @@ Open **Steam-Fan** from the app menu.
   - **Mods** (fan and non-Steam games): **Add mod…** takes a file, a zip/7z/rar, a folder or a link (GameBanana, GitHub, a direct link), unpacks it and keeps it with the game on the shelf, in the folder the game loads mods from: `addons` for Sonic Robo Blast 2, the game's own `mods` folder for others (with `character`, `level`… when it sorts them: Steam-Fan asks when the mod doesn't say). A game without one gets a `Mods` folder beside its program, for you or a mod manager. The game's own files never change, with one exception: **Sonic World**. Release 7 to 10 and Ultimate only load characters and stages that their own lists (`Characters.xml`, `Stages.xml`) name, so Steam-Fan adds a line for each and takes it out again with the mod (Release 7 takes 6 characters, Release 8 to 10 26, Ultimate 165; examples make room). DX finds its mods by itself. Voice packs need a line you add by hand; Steam-Fan says which. A game kept in versions has mods per version, and **Also add it to** puts one mod in several. Empty, cut-off and web-page "downloads" are refused with the reason. The list also shows mods put there by hand, and marks empty files and ones the game can't load. Each PC gets added mods, and loses removed ones, the next time it plays; a removed mod waits in the shelf's trash for 30 days. Mods stay when the game is downloaded again, moved or renamed.
   - **Earlier saves**: when a save is broken or was played over, **Go back to this save** brings an earlier one back. Before a game's save on the shelf is replaced, the one there is kept with its date; the last 10 stay. The save you had is kept too, so going back can be undone. Settings stay as they are. An emulator keeps the saves of all its games together: Steam-Fan finds each game's own with Cemu, Ryujinx and Dolphin, and goes back in that game only.
   - **Extras**: files kept with a game that it doesn't use as it is now: an update newer than a recomp takes, DLC, patches, the console game it was built from, a manual. **Add extras…** copies files or folders to the shelf and sorts them into Game files, Updates, DLC, Patches and Other (by a Switch file's id, else by its name; the list beside each one changes it). They're on the shelf only and never come to a PC with the game, and updating the game doesn't touch them: **Download** puts one in this PC's Downloads. They go along when the game is moved, renamed or joined with another as a version, and stay when it's taken off the shelf. **Remove** moves one to the shelf's trash (30 days).
+  - **Windows version** (recomps and games made for Linux): adds the program Windows PCs need ([more](#windows-versions)).
   - **Updates and DLC** (Wii U and Switch games): what the shelf has for this game, and which of it the emulator uses. They come to each PC with the game, or before the next Play ([more](docs/EMULATORS.md#updates-and-dlc)).
   - **Screenshots**: add as many as you like (button, drop pictures onto the page, or **From a web page**: paste the SFGHQ page and pick its pictures); click one to see it large, arrow keys to flip through.
   - **Move / Rename**: move it to another group (or between fan games, non-Steam games and recomps), or rename it. Saves, artwork, screenshots, history and the copy on this PC go with it, and Steam keeps the same entry with its play time.
@@ -306,6 +331,8 @@ steam-fan mods "Sonic Robo Blast 2"             its mods; --add <file or link> [
 steam-fan saves "New Super Mario Bros"         its earlier saves; --back <number> goes back to one
 steam-fan extras "Age of Calamity"             its extras; --add <file or folder> [--as updates], --download <name> [--to folder], --remove <name>
 steam-fan recomp "Super Mario 3D World" [--send]  a recomp: finished here, on the shelf? --send puts the finished game there
+steam-fan windows                                which Linux recomps have a Windows version on the shelf
+steam-fan windows "Super Mario 3D World"         one game's; --add <file or folder> adds or replaces it, --remove
 steam-fan extras "Breath of the Wild" [--get]    an emulator game's updates and DLC, and which are used
 steam-fan link "https://gamejolt.com/games/ChaosShards/415280"          what a download link leads to (file, size, version)
 steam-fan link "https://github.com/STJr/SRB2"                           the latest GitHub release and the file it would download
@@ -331,6 +358,7 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 <shelf>/saves/                                save backups, never deleted by Steam-Fan
 <shelf>/save-history/                         the last 10 saves of each game, to go back to
 <shelf>/extras/                               files kept with a game that it doesn't use (Extras on its page)
+<shelf>/windows/                              Windows versions of Linux games: only what differs from the game's folder
 <shelf>/artwork/                              pictures picked or uploaded in the app
 ```
 
@@ -372,6 +400,11 @@ steam-fan launch <id> %command%   what Steam runs when you press Play
 - **A new version:** put the project's GitHub page in About > Edit as the download link. **Check for update** then says when there's a new release, and **Update…** puts it on the shelf: the Linux file for a Linux recomp, checked against GitHub's checksum. What was set up from your console game stays, with saves, settings and mods, and this PC's copy gets only the files that changed. A file you downloaded yourself works too. The program itself may still rebuild its game code on the next start, when the new version needs it.
 - **Wonder** keeps a note outside its folder of where its game files are, which is wrong after it has been to the shelf and back ("Game files not set up"). Steam-Fan tells it at every start (`NX_DATA_ROOT`).
 - **All of a game is in its own folder.** SMM2Recomp normally puts its game files and saves in `~/.local/share/smm2recomp`; started from Steam or Steam-Fan it uses the `data` folder in the game's own folder. Was it set up without Steam-Fan before, they move there at the next start (not while another copy of it on this PC uses them). Start it from Steam or Steam-Fan: started by hand, the program looks in its usual place and asks for the game again.
+- <a id="windows-versions"></a>**Windows versions.** A Linux recomp doesn't run on Windows, but most projects have a download for Windows too. **Windows version** on the game's page (on a PC paired with a 6-digit code) takes that download: an archive, a folder or the `.exe`. Only what's different is kept, in `windows/` on the shelf; the game's own files, the gigabytes, are there once and both versions use them. Windows PCs then get the game's files without the Linux programs, with the Windows ones on top. Linux PCs notice nothing.
+  - **Building it for Windows.** Many recomps turn the console game's code into a library (`.so` on Linux, `.dll` on Windows). The Linux one is no use on Windows, so the box says **not set up yet** until there's a Windows one. Until then each Windows PC builds it itself at the first start, a guest's too: the recomp's own setup opens (Mario Galaxy: press **Prepare**, it takes a few minutes; the game's files are there already). To do it once for all of them, start it on a Windows PC paired with a 6-digit code, then press **Put the finished game on the shelf**. A folder where it was set up already can be added as well: files the game has aren't sent, and saves and settings stay out.
+  - Its setup can fail under Proton or Wine: the compiler that comes with some (Zig) locks files in a way Wine 11 doesn't know (`manifest_create Unexpected`). That's not so on Windows.
+  - Replacing it keeps what was built. It goes along when the game is moved, renamed or removed.
+  - It needs Steam-Fan-Server: that puts the two together. To see on Linux what a Windows PC gets, start Steam-Fan with `STEAM_FAN_SYSTEM=windows` (and other folders for its settings and games).
 - Linux programs don't need a file ending: Steam-Fan looks inside the file. It also makes the programs in a Linux game runnable when it copies them.
 
 **Emulator systems.** Each system folder in `roms/` needs an entry under **Settings > Emulators**, with the emulator that plays it: Dolphin (`wii`), Cemu (`WIIU`) and Ryujinx (`Switch`) are set up already. **Get** puts each emulator on the shelf, and Steam-Fan tells you when there's a newer one (see [docs/EMULATORS.md](docs/EMULATORS.md)). Systems without an entry, like `Nintendo 64` and `XBOX 360`, which hold source code right now, are shown in the sidebar and skipped. Wii U update and DLC folders aren't games of their own: they're used with their game (see [Updates and DLC](docs/EMULATORS.md#updates-and-dlc)).
@@ -415,6 +448,7 @@ crates/core      the library: no window code, all tested
   recomps.rs       recompiled console games: how they start, which of their files are saves, the finished game on the shelf
   recomp_update.rs a newer version of a recomp takes the old one's place, and what was set up stays
   kept.rs          a game's Extras: files kept with it on the shelf that it doesn't use
+  windows.rs       the Windows version of a Linux game, beside it on the shelf
   mods.rs          mods kept with their game: where they go, checking them, adding, removing, each PC's copy
   mods/            sonic_world.rs: what each Sonic World version loads, and its lists
   transfer.rs      copying that resumes and skips identical files

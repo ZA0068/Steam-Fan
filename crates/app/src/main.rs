@@ -122,6 +122,18 @@ enum Cmd {
         #[arg(long)]
         send: bool,
     },
+    /// The Windows version of a Linux recomp or game, kept beside it on the shelf for Windows PCs. The
+    /// game's own files are there once, for both. Without a game: which ones have one.
+    Windows {
+        game: Option<String>,
+        /// Add it, or replace it: the project's download for Windows (an archive, a folder or the
+        /// program), or a whole folder where it was set up
+        #[arg(long, value_name = "FILE OR FOLDER", requires = "game")]
+        add: Option<String>,
+        /// Take it away, into the shelf's trash (30 days)
+        #[arg(long, requires = "game", conflicts_with = "add")]
+        remove: bool,
+    },
     /// A game's mods: list them, add one, or remove one. They're kept with the game on the shelf,
     /// in the folder the game or a mod manager loads them from.
     Mods {
@@ -202,6 +214,12 @@ enum Cmd {
         /// download the newest of this emulator (dolphin, cemu, ryujinx…) onto the shelf
         #[arg(long, value_name = "EMULATOR")]
         update: Option<String>,
+    },
+    /// Get the newest Steam-Fan and put it in place of this one (the window does it by itself).
+    SelfUpdate {
+        /// Only say whether there's a newer one.
+        #[arg(long)]
+        check: bool,
     },
     /// Use a Steam-Fan-Server instead of the shelf folder.
     Server {
@@ -289,6 +307,8 @@ fn main() {
         },
         Some(Cmd::Saves { game, back }) => cli::saves(&game, back),
         Some(Cmd::Recomp { game, send }) => cli::recomp(&game, send),
+        Some(Cmd::Windows { game: None, .. }) => cli::windows_list(),
+        Some(Cmd::Windows { game: Some(game), add, remove }) => cli::windows(&game, add.as_deref(), remove),
         Some(Cmd::Archive { cmd }) => match cmd {
             ArchiveCmd::List => cli::archive_list(),
             ArchiveCmd::Restore { appid } => cli::archive_restore(appid),
@@ -301,6 +321,7 @@ fn main() {
                 1
             }
         },
+        Some(Cmd::SelfUpdate { check }) => cli::self_update(check),
         Some(Cmd::Server { cmd }) => match server(cmd) {
             Ok(()) => 0,
             Err(e) => {

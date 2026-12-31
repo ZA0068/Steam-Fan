@@ -8,6 +8,7 @@
   import AddGame from "./lib/AddGame.svelte";
   import Jobs from "./lib/Jobs.svelte";
   import Together from "./lib/Together.svelte";
+  import UpdateBar from "./lib/UpdateBar.svelte";
   import * as theme from "./lib/theme.js";
   import { me } from "./lib/me.svelte.js";
   import { drag, whenPut, folderAt } from "./lib/drag.svelte.js";
@@ -144,6 +145,12 @@
   let addingInto = $state(null); // a folder it goes into: { kind, path }
   let osOver = $state(null); // the sidebar folder a download from the file manager is held over
   let jobs = $state([]);
+  // Steam-Fan's own update (see Updates in the settings)
+  let update = $state(null);
+  function updateIs(u) {
+    if (u?.was && !update?.was) say(`Steam-Fan was updated: this is ${u.here} (it was ${u.was})`);
+    update = u;
+  }
   let dragging = $state(false);
   let loaded = $state(false);
   /** Whoever wants dropped files right now (the artwork picker), else Add game. */
@@ -240,11 +247,13 @@
     load();
     poll(true);
     api.jobs().then((j) => (jobs = j ?? []));
+    api.appUpdate().then(updateIs);
     const t = setInterval(poll, 4000);
     document.addEventListener("visibilitychange", shown);
     const un = [
       listen("jobs", (j) => (jobs = j)),
       listen("library-changed", load),
+      listen("app-update", updateIs),
       // the shelf went away or came back
       listen("shelf", () => poll(true)),
       onDrop(
@@ -312,9 +321,10 @@
         {/each}
       </nav>
     </div>
+    <UpdateBar {update} />
     <div class="view">
       {#if page === "settings"}
-        <Settings games={lib.games} onsaved={() => { load(); poll(); goList("all"); api.refresh(true); }} />
+        <Settings {update} games={lib.games} onsaved={() => { load(); poll(); goList("all"); api.refresh(true); }} />
       {:else if game}
         <Details
           {game}

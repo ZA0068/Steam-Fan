@@ -236,7 +236,7 @@
       const c = g.fresh_code;
       return { cls: c === "Same" ? "good" : c === "ShelfNewer" || c === "PcNewer" ? "warn" : "", text: g.fresh };
     }
-    if (!g.playable) return { cls: "bad", text: g.kind === "Rom" ? "no game file" : "no program" };
+    if (!g.playable) return { cls: "bad", text: g.kind === "Rom" ? "no game file" : g.program ? "only for Linux" : "no program" };
     if (g.on_pc) return { cls: "good", text: "on PC" };
     return null;
   }

@@ -1,6 +1,7 @@
 //! Steam-Fan core: the shelf (NAS) holds every game, the box (this PC) plays
 //! them, and Steam is the one launcher for all of them.
 
+pub mod app_update;
 pub mod archive;
 pub mod artwork;
 pub mod config;
@@ -44,6 +45,7 @@ pub mod trash;
 pub mod unsent;
 pub mod vdf;
 pub mod webapi;
+pub mod windows;
 
 pub use config::Config;
 pub use db::Db;

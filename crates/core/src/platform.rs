@@ -71,6 +71,16 @@ pub fn processes() -> Vec<Proc> {
         .collect()
 }
 
+/// Is this process still there?
+pub fn alive(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+    // (ended, but its parent hasn't noticed: gone)
+    sys.process(pid).is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
+}
+
 /// Is the Steam app running? Only the programs' names are read (the window asks every few
 /// seconds); on Linux straight from /proc, a few milliseconds.
 pub fn steam_running() -> bool {
@@ -323,7 +333,7 @@ pub fn game_command(cfg: &Config, exe: &Path, platform: Platform) -> Result<Vec<
              (or name a Wine in Steam-Fan's settings to start them without Steam)"
         ),
         Platform::Linux if LINUX => Ok(vec![exe_s]),
-        Platform::Linux => bail!("this is a Linux game; it doesn't run on this computer"),
+        Platform::Linux => bail!("it doesn't run on this computer: {}", crate::windows::NONE_YET),
         _ => Ok(vec![exe_s]),
     }
 }

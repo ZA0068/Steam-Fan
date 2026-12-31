@@ -39,7 +39,7 @@ pub fn sync(dry_run: bool, only: &[String], rescan: bool) -> i32 {
                 println!("  - {id}");
             }
             for id in &out.not_playable {
-                println!("  ! no program found, skipped: {id}");
+                println!("  ! can't be played on this PC (no program found, or only for Linux), skipped: {id}");
             }
             println!("\n{} (Windows games use {})", out.steam.summary(), out.steam.proton);
             if dry_run {
@@ -132,6 +132,38 @@ fn bar() -> impl FnMut(&transfer::Progress) {
         let line = format!("{:>3.0}%  {} of {}  {pace}", p.fraction() * 100.0, transfer::human(p.done_bytes), transfer::human(p.total_bytes));
         // (as wide as the longest: what was there before is gone)
         eprint!("\r  {line:<76}");
+    }
+}
+
+pub fn self_update(check: bool) -> i32 {
+    use steam_fan_core::app_update::{self as up, Way};
+    let way = up::way();
+    let done = (|| -> anyhow::Result<()> {
+        let Some(new) = up::look(&way)? else {
+            println!("Steam-Fan {} is the newest.", up::VERSION);
+            return Ok(());
+        };
+        println!("Steam-Fan {} is out (this is {}): {}", new.version, up::VERSION, new.page);
+        if check {
+            return Ok(());
+        }
+        if let Way::ByHand(why) = &way {
+            anyhow::bail!("it can't be put in from here: {why}. Get it from {}", up::PAGE);
+        }
+        let ready = up::prepare(&way, &new, &transfer::Cancel::default(), &mut bar())?;
+        eprintln!();
+        // a setup can't replace this program while it runs
+        if matches!(way, Way::Setup(_) | Way::Msi(_)) {
+            println!("It's downloaded: open Steam-Fan to put it in.");
+            return Ok(());
+        }
+        up::put_in(&way, &ready, &[])?;
+        println!("It's in. If Steam-Fan's window is open, restart it.");
+        Ok(())
+    })();
+    match done {
+        Ok(()) => 0,
+        Err(e) => fail(e),
     }
 }
 
@@ -601,6 +633,62 @@ pub fn recomp(what: &str, send: bool) -> i32 {
         println!("  not on the shelf yet: {} files, {} (--send puts them there)", l.files, transfer::human(l.size));
     }
     0
+}
+
+/// The Linux games that have a Windows version on the shelf, and the recomps that don't.
+pub fn windows_list() -> i32 {
+    use steam_fan_core::{windows, Kind, Platform};
+    let Ok((cfg, db)) = setup() else { return 2 };
+    let games = match db.games() {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    let mut without = vec![];
+    for g in games.iter().filter(|g| g.kind.is_program() && (g.platform == Platform::Linux || windows::here(&cfg))) {
+        match windows::look(&cfg, g) {
+            Some(s) if !s.why.is_empty() => return fail(anyhow::anyhow!("{}", s.why)),
+            Some(windows::State { version: Some(v), .. }) => println!("  {:<50} {:>8}  {}{}", g.full_name(), transfer::human(v.size), v.program, if v.ready { "" } else { "  (not set up yet)" }),
+            Some(_) if g.kind == Kind::Recomp => without.push(g.full_name()),
+            _ => {}
+        }
+    }
+    if !without.is_empty() {
+        println!("only for Linux: {}", without.join(", "));
+    }
+    0
+}
+
+/// One game's: show it, add one, take it away.
+pub fn windows(what: &str, add: Option<&str>, remove: bool) -> i32 {
+    use steam_fan_core::windows;
+    let Ok((cfg, mut db)) = setup() else { return 2 };
+    let g = match find(&db, what) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+    let mut say = |s: &str| eprintln!("  {s} ...");
+    let done = match (add, remove) {
+        (Some(from), _) => std::path::absolute(from).map_err(Into::into).and_then(|p| windows::add(&cfg, &mut db, &g, &p, &transfer::Cancel::default(), &mut say, &mut bar())),
+        (None, true) => windows::remove(&cfg, &mut db, &g),
+        _ => {
+            let Some(s) = windows::look(&cfg, &g) else { return fail(anyhow::anyhow!("{} needs none: every PC gets it as it is", g.full_name())) };
+            if !s.why.is_empty() {
+                return fail(anyhow::anyhow!("{}", s.why));
+            }
+            match s.version {
+                None => println!("{}: only the Linux version is on the shelf", g.full_name()),
+                Some(v) => println!("{}: {} ({}, {} files), {}", g.full_name(), v.program, transfer::human(v.size), v.files, if v.ready { "ready to play" } else { "not set up yet: each Windows PC does that at its first start, until one puts the finished game on the shelf" }),
+            }
+            return 0;
+        }
+    };
+    match done {
+        Ok(m) => {
+            println!("\n{m}");
+            0
+        }
+        Err(e) => fail(e),
+    }
 }
 
 pub fn mods(what: &str, add: Option<&str>, name: Option<&str>, to: Option<&str>, remove: Option<&str>) -> i32 {
