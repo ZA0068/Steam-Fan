@@ -11,7 +11,7 @@
 
 use crate::auth::Guests;
 use axum::http::Method;
-use steam_fan_core::{emulators, kept, saves, system_files, windows, Config, Game, Kind};
+use steam_fan_core::{emulators, kept, saves, programs, system_files, Config, Game, Kind};
 
 /// A request came from a guest: some answers are shorter for it.
 #[derive(Clone, Copy)]
@@ -20,7 +20,7 @@ pub struct Guest {
 }
 
 /// Only read, never changed.
-const READ: &[&str] = &["/snapshot", "/manifest", "/file", "/art", "/mods", "/mods/notes", "/extras", "/recomp", "/game-update", "/kept", "/kept/files", "/emulators", "/emulator-system", "/saves", "/save"];
+const READ: &[&str] = &["/snapshot", "/manifest", "/file", "/art", "/mods", "/mods/notes", "/extras", "/recomp", "/programs", "/game-update", "/kept", "/kept/files", "/emulators", "/emulator-system", "/saves", "/save"];
 
 pub const NO: &str = "this PC is a guest: it can download and play games, but not change anything on the shelf";
 const NO_STEAM: &str = "Steam games aren't shared with guests: Steam does that itself (Steam Families)";
@@ -57,7 +57,8 @@ impl Guest {
 
 /// Which files of a game's folder a guest doesn't get: its owner's saves.
 pub fn owners(cfg: &Config, g: &Game) -> impl Fn(&str) -> bool {
-    saves::owners(g, &[&g.shelf_path(cfg), &windows::dir(cfg, g)])
+    let dirs: Vec<_> = std::iter::once(g.shelf_path(cfg)).chain(programs::dirs(cfg, g).into_iter().map(|(_, d)| d)).collect();
+    saves::owners(g, &dirs.iter().map(|d| d.as_path()).collect::<Vec<_>>())
 }
 
 /// Every game, or the ones a guest sees.
@@ -79,7 +80,7 @@ mod tests {
             assert!(may(&g, &Method::GET, path, id).is_ok(), "{path} {id}");
         }
         // everything that changes something, also where reading is fine
-        for path in ["/file", "/art", "/save", "/mods", "/kept", "/kept/files", "/recomp", "/game-update", "/emulator-system", "/folders/delete", "/trash/delete", "/server-update", "/info"] {
+        for path in ["/file", "/art", "/save", "/mods", "/kept", "/kept/files", "/recomp", "/programs", "/programs/remove", "/game-update", "/emulator-system", "/folders/delete", "/trash/delete", "/server-update", "/info"] {
             for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 assert_eq!(may(&g, &m, path, "fan:a").err(), Some(NO), "{m} {path}");
             }

@@ -13,6 +13,9 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::Command;
 
+/// The game whose start file runs, for a `steam-fan launch` in it.
+const STARTED_BY: &str = "STEAM_FAN_GAME";
+
 /// Find a game by id, reading the shelf again if it isn't known yet.
 pub fn find_game(cfg: &Config, db: &mut Db, id: &str) -> Result<Game> {
     // moved or renamed since Steam's library was last updated: Steam still passes the old id
@@ -129,14 +132,16 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
     // the shelf has another version of it since, whose program is called something else: this PC's
     // copy starts its own
     let here = g.local_path(cfg);
+    let windows = crate::shelf::Platform::Windows;
     let mine = if !cmd.is_empty() {
         None
     } else if here.join(&g.program).is_file() {
-        made_since(&here, g)
+        made_since(&here, g).map(|p| (p, windows))
     } else {
-        crate::shelf::pick_windows_program(&here, &g.name)
+        let mac = crate::platform::MACOS.then_some(crate::shelf::Platform::Mac);
+        mac.into_iter().chain([windows]).find_map(|on| Some((crate::shelf::pick_program_for(&here, &g.name, on)?, on)))
     };
-    let mine = mine.map(|program| Game { program, platform: crate::shelf::Platform::Windows, ..g.clone() });
+    let mine = mine.map(|(program, platform)| Game { program, platform, ..g.clone() });
     let g = mine.as_ref().unwrap_or(g);
     // Windows and macOS: Steam runs `steam-fan launch <id>` and passes nothing; we start the program
     let own;
@@ -205,7 +210,12 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         db.log(&g.id, "it isn't set up on this PC yet: its launcher opens");
     }
     let cmd = &cmd[..];
-    db.log(&g.id, "started");
+    // a start file of another game can start this one (Retro Rewind starts from Mario Kart Wii's
+    // folder): then that one was played, not this one
+    match std::env::var(STARTED_BY) {
+        Ok(by) if !by.is_empty() && by != g.id => db.log(&g.id, &format!("started from {by}")),
+        _ => db.log(&g.id, "started"),
+    }
     // Start in the program's own folder. Steam would use the shortcut's "Start in"
     // folder, but on the first Play that folder didn't exist yet (the game was only
     // just copied), so Steam fell back to its own folder and games that load files
@@ -223,7 +233,7 @@ pub fn run_program(cfg: &Config, db: &Db, g: &Game, cmd: &[String]) -> Result<i3
         cmd
     };
     let mut command = Command::new(&cmd[0]);
-    command.args(&cmd[1..]).current_dir(&dir);
+    command.args(&cmd[1..]).current_dir(&dir).env(STARTED_BY, &g.id);
     if g.platform == crate::shelf::Platform::Linux {
         crate::platform::runnable(&exe);
     }
@@ -404,10 +414,10 @@ pub fn rom_emulator(cfg: &Config, g: &Game) -> Option<&'static crate::emulators:
     cfg.emulator(&g.system).filter(|e| !e.uses.is_empty()).and_then(|e| crate::emulators::def(&e.uses))
 }
 
-/// Why an emulator game can't start at all: its folder has no file its emulator starts (it's
-/// often still packed: a .rar, a .7z). None: it has one.
-pub fn rom_unstartable(cfg: &Config, g: &Game) -> Option<String> {
-    if g.kind != Kind::Rom || !g.program.is_empty() {
+/// Why a game can't start at all: it's still packed (a .rar, a .7z), or its folder has no file
+/// its emulator starts. None: it has one.
+pub fn unstartable(cfg: &Config, g: &Game) -> Option<String> {
+    if !g.program.is_empty() || (g.kind != Kind::Rom && !g.packed) {
         return None;
     }
     let types = cfg.emulator(&g.system).map(|e| e.extensions.iter().map(|x| format!(".{x}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -421,11 +431,13 @@ pub fn rom_unstartable(cfg: &Config, g: &Game) -> Option<String> {
     packed.sort();
     Some(match (packed.is_empty(), &dir) {
         (false, Some(d)) => format!(
-            "{} is still packed, so there's nothing the emulator can start yet:\n\n{}\n\nUnpack it in its folder on the shelf ({}): the game file ({types}) has to be there. Then Read shelf in Steam-Fan.",
+            "{} is still packed, so there's nothing to start yet:\n\n{}\n\nIt's in {}. Unpack it (it may need a password), then add what comes out to the shelf: {}.",
             g.name,
             packed.join("\n"),
-            d.display()
+            d.display(),
+            if types.is_empty() { "the game's folder".to_string() } else { format!("the game file ({types})") }
         ),
+        _ if g.packed => format!("{} is still packed, so there's nothing to start yet. Download it, unpack it (it may need a password), then add what comes out to the shelf.", g.name),
         _ => format!("{} has no file the emulator starts ({types}).", g.name),
     })
 }
@@ -433,7 +445,7 @@ pub fn rom_unstartable(cfg: &Config, g: &Game) -> Option<String> {
 /// The command line as it will be, for showing: without copying the emulator from the shelf
 /// first (that waits until Play).
 pub fn rom_command_shown(cfg: &Config, g: &Game) -> String {
-    if let Some(why) = rom_unstartable(cfg, g) {
+    if let Some(why) = unstartable(cfg, g) {
         return why;
     }
     if let Some(d) = rom_emulator(cfg, g) {
@@ -452,7 +464,7 @@ pub fn rom_command_shown(cfg: &Config, g: &Game) -> String {
 
 /// The command line for an emulator game.
 pub fn rom_command(cfg: &Config, g: &Game) -> Result<Vec<String>> {
-    if let Some(why) = rom_unstartable(cfg, g) {
+    if let Some(why) = unstartable(cfg, g) {
         bail!("{why}");
     }
     if let Some(d) = rom_emulator(cfg, g) {
@@ -482,7 +494,7 @@ pub fn run_rom(cfg: &Config, db: &Db, g: &Game) -> Result<i32> {
     if g.kind != Kind::Rom {
         bail!("not an emulator game");
     }
-    if let Some(why) = rom_unstartable(cfg, g) {
+    if let Some(why) = unstartable(cfg, g) {
         bail!("{why}");
     }
     crate::unsent::send_first(cfg, db, g);
@@ -587,7 +599,7 @@ mod tests {
         let d = t.path();
         let g = crate::shelf::Game {
             id: "recomp:Zelda/Tears".into(), kind: Kind::Recomp, rel: "Zelda/Tears".into(), system: String::new(), name: "Tears".into(), version: String::new(),
-            group: "Zelda".into(), program: "Setup.exe".into(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+            group: "Zelda".into(), program: "Setup.exe".into(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0, packed: false,
         };
         let put = |n: &str, x: &str| std::fs::write(d.join(n), x).unwrap();
         put("Setup.exe", "x");
@@ -607,7 +619,7 @@ mod tests {
         let cfg = Config { recomp_local: t.path().to_string_lossy().into(), ..Default::default() };
         let mut g = crate::shelf::Game {
             id: "recomp:Mario/Wonder".into(), kind: Kind::Recomp, rel: "Mario/Wonder".into(), system: String::new(), name: "Wonder".into(), version: String::new(),
-            group: "Mario".into(), program: "Wonder-v1.3.0.AppImage".into(), platform: crate::shelf::Platform::Linux, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+            group: "Mario".into(), program: "Wonder-v1.3.0.AppImage".into(), platform: crate::shelf::Platform::Linux, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0, packed: false,
         };
         let here = g.local_path(&cfg);
         std::fs::create_dir_all(&here).unwrap();
@@ -661,13 +673,13 @@ mod tests {
         let scan = crate::shelf::read_rom_system(t.path(), "Switch", cfg.emulator("switch").unwrap()).unwrap();
         let g = &scan.games[0];
         assert!(g.program.is_empty());
-        let why = rom_unstartable(&cfg, g).unwrap();
+        let why = unstartable(&cfg, g).unwrap();
         assert!(why.contains("still packed") && why.contains("Smash [01006A800016E000].xci.rar") && why.contains(".xci"), "{why}");
         assert!(rom_command(&cfg, g).is_err());
         // unpacked: it starts
         let mut g = g.clone();
         g.program = "Smash.xci".into();
-        assert!(rom_unstartable(&cfg, &g).is_none());
+        assert!(unstartable(&cfg, &g).is_none());
     }
 
     /// The full Proton log is for one start: left on, it grew to over 100 GB.
@@ -699,7 +711,7 @@ mod tests {
             buildid: String::new(),
             installdir: String::new(),
             size: 0,
-            built: 0,
+            built: 0, packed: false,
         };
         std::fs::create_dir_all(g.local_path(&cfg)).unwrap();
         let db = Db::open(&t.path().join("library.db")).unwrap();

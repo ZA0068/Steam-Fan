@@ -97,7 +97,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut g = Game {
             id: "recomp:Mario/U".into(), kind: Kind::Recomp, rel: "Mario/U".into(), system: String::new(), name: "U".into(), version: String::new(), group: "Mario".into(),
-            program: "reluxe.exe".into(), platform: crate::shelf::Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+            program: "reluxe.exe".into(), platform: crate::shelf::Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0, packed: false,
         };
         assert_eq!(before_start(&g, t.path()).unwrap(), 0, "no save yet");
         let p = t.path().join(RELUXE);

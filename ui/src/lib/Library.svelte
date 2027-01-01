@@ -12,9 +12,11 @@
   import { shownFolder, realFolder, within, foldered, parentOf, roomInside, isSystem, shownPath, maxParts } from "./folders.js";
 
   let {
-    games, folders = [], dropOver = null, view, group = "", folder = "", filter = "", filterLabel = "", initialSearch = "", status, jobs = [], loaded, hasKey, unknown,
+    games: given, folders = [], dropOver = null, view, group = "", folder = "", filter = "", filterLabel = "", initialSearch = "", status, jobs = [], loaded, hasKey, unknown,
     onopen, onnav, onadd, onaddinto, onfolderschanged, onfolderrenamed, onfolderdeleted, onsay,
   } = $props();
+  // a game whose version list has ones with their own folder shows the one played last
+  const games = $derived(given.map((g) => (g.tile ? { ...g, version: g.tile.label, on_pc: g.on_pc || g.tile.on_pc, art: { ...g.art, ...Object.fromEntries(Object.entries(g.tile.art).filter(([, v]) => v)) } } : g)));
   // this page's bottom bar holds the jobs line while the panel is small
   onMount(() => dock());
   // a job of this kind runs (or waits) already: its button waits, everything else stays usable
@@ -79,8 +81,10 @@
       (!q || g.name.toLowerCase().includes(q) || g.group.toLowerCase().includes(q) || (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) || !!versionHit(g, q)));
   });
 
-  /** Its real versions (folders), without games placed in it softly. */
-  const realN = (g) => (g.versions ?? []).filter((v) => !v.soft && v.folder).length;
+  /** How many versions are in its list (0: it has none). */
+  const count = (g) => (g.versions?.length > 1 ? g.versions.length : 0);
+  /** What a click on it opens: the version played last, when that one has a page of its own. */
+  const opens = (g) => g.tile?.id ?? g.id;
 
   /** A version whose name, folder or program has the search words: the game is found through it. */
   function versionHit(g, q) {
@@ -236,6 +240,7 @@
       const c = g.fresh_code;
       return { cls: c === "Same" ? "good" : c === "ShelfNewer" || c === "PcNewer" ? "warn" : "", text: g.fresh };
     }
+    if (g.packed) return { cls: "warn", text: g.on_pc ? "packed, on PC" : "packed" };
     if (!g.playable) return { cls: "bad", text: g.kind === "Rom" ? "no game file" : g.program ? "only for Linux" : "no program" };
     if (g.on_pc) return { cls: "good", text: "on PC" };
     return null;
@@ -293,10 +298,10 @@
         {#if spotGame.art.logo}<img class="slogo" src={spotGame.art.logo} alt={spotGame.name} />{:else}<h2>{spotGame.name}</h2>{/if}
         <div class="smeta">
           <span>{spotGame.kind_label}</span>{#if spotGame.group}<span>{spotGame.group}</span>{/if}
-          {#if spotGame.versions?.length > 1}<span>{spotGame.versions.length} versions · {spotGame.version}</span>{:else if spotGame.version}<span>{spotGame.version}</span>{/if}
+          {#if count(spotGame)}<span>{count(spotGame)} versions{spotGame.version ? ` · ${spotGame.version}` : ""}</span>{:else if spotGame.version}<span>{spotGame.version}</span>{/if}
           {#if spotGame.on_pc}<span class="good">On this PC</span>{/if}
         </div>
-        <button class="btn primary" onclick={() => onopen(spotGame.id)}>Open</button>
+        <button class="btn primary" onclick={() => onopen(opens(spotGame))}>Open</button>
       </div>
     </div>
   {/if}
@@ -360,9 +365,9 @@
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
               <button class="row" class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind}
-                onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()}>
+                onclick={() => onopen(opens(g))} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()}>
                 <span class="thumb">{#if g.art.icon}<img src={g.art.icon} alt="" loading="lazy" />{:else if g.art.cover}<img src={g.art.thumb ?? g.art.cover} alt="" loading="lazy" />{/if}</span>
-                <span class="rname">{g.name}{#if g.version}<span class="rver">{g.version}{g.versions?.length > 1 ? ` · ${g.versions.length}` : ""}</span>{/if}</span>
+                <span class="rname">{g.name}{#if g.version}<span class="rver">{g.version}{count(g) ? ` · ${count(g)}` : ""}</span>{/if}</span>
                 <span class="rcol">{g.group}</span>
                 <span class="rcol">{g.kind_label}</span>
                 <span class="rcol">{(g.tags ?? []).join(", ")}</span>
@@ -382,7 +387,7 @@
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
               <button class="scard" class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind}
-                onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} onmouseenter={() => (spot = g.id)} onfocus={() => (spot = g.id)} title={g.name}>
+                onclick={() => onopen(opens(g))} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} onmouseenter={() => (spot = g.id)} onfocus={() => (spot = g.id)} title={g.name}>
                 <div class="art"><Cover game={g} />{#if b}<span class="badge {b.cls}">{b.text}</span>{/if}</div>
               </button>
             {/each}
@@ -398,11 +403,11 @@
             {/each}
             {#each s.games as g (g.id)}
               {@const b = badge(g)}
-              <button class="card" class:soft={g.soft} class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind} onclick={() => onopen(g.id)} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} title={g.soft ? `${g.name}: placed here softly, its folder is ${g.soft.group}/${g.soft.name}` : realN(g) > 1 ? `${g.name}: ${realN(g)} versions, Play uses ${g.version}` : g.name}>
+              <button class="card" class:soft={g.soft} class:over={drag.on && drag.over?.game === g.id} data-game={g.id} data-kind={g.kind} onclick={() => onopen(opens(g))} onpointerdown={(e) => press(e, g)} ondragstart={(e) => e.preventDefault()} title={g.soft ? `${g.name}: placed here softly, its folder is ${g.soft.group}/${g.soft.name}` : count(g) ? `${g.name}: ${count(g)} versions${g.version ? `, Play uses ${g.version}` : ""}` : g.name}>
                 <div class="art">
                   <Cover game={g} />
                   {#if b}<span class="badge {b.cls}">{b.text}</span>{/if}
-                  {#if realN(g) > 1}<span class="ver">{g.version} <b>· {realN(g)}</b></span>{:else if g.version}<span class="ver">{g.version}</span>{/if}
+                  {#if count(g)}<span class="ver">{#if g.version}{g.version} <b>· {count(g)}</b>{:else}<b>{count(g)}</b> versions{/if}</span>{:else if g.version}<span class="ver">{g.version}</span>{/if}
                 </div>
                 <div class="title">{#if g.soft}<span class="softmark" title="Placed here softly">↗ </span>{/if}{g.name}</div>
                 {#if search.trim() && !g.name.toLowerCase().includes(search.trim().toLowerCase())}

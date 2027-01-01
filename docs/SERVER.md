@@ -160,7 +160,7 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `POST` | `/set-version` | `{id, version}`: the version Play uses, for every PC (`""`: the newest) |
 | `POST` | `/set-newest` | `{id, version}`: mark a version as the newest (`""`: worked out from names and dates) |
 | `GET` | `/game?id=` | one game: info, screenshots, history, checksums kept |
-| `GET` | `/manifest?id=` | its files: path, size, mtime, sha256. `&system=windows` (Windows PCs ask with it, for `/file` and `/recomp` too): a Linux game with a Windows version as Windows gets it, both versions' files put together |
+| `GET` | `/manifest?id=` | its files: path, size, mtime, sha256. `&system=linux`, `windows` or `mac` (every PC asks with its own, for `/file` and `/recomp` too): with that system's program, when the shelf has one beside the game's own, put together with the game's files |
 | `GET` | `/file?id=&path=` | one file; `Range` supported |
 | `GET` `PUT` `DELETE` | `/art?id=&kind=` | `cover` `hero` `logo` `icon` `wide` (`thumb` to get a small cover); `&shot=<name>` for a screenshot |
 | `POST` `DELETE` | `/screenshot?id=&name=` | add (body: the picture) or remove a screenshot |
@@ -186,7 +186,7 @@ Long work answers `{"job": n}`; follow it with `GET /api/job?id=n`.
 | `GET` | `/extras?id=` | an emulator game's updates and DLC on the shelf; `/manifest` and `/file` take their `extra:…` ids too |
 | `GET` | `/recomp?id=` | does this game have to be built from a console game, and is it finished on the shelf → `{builds, finished, size}` |
 | `POST` | `/recomp?id=` | body: what a PC built for it, laid out as in the game (file by file, as `/import-files`) |
-| `GET` | `/windows?id=` | a Linux game's Windows version → `{version: {program, size, files, built, ready}, not_needed, free}`; `POST` with its files as body (as `/import-files`) adds or replaces it; `POST` `/windows/remove` `{id}`: into the shelf's trash |
+| `GET` | `/programs?id=` | a game's programs, one for each system → `{programs: [{system, own, program, size, files, built, ready}], free}`; `POST` `/programs?id=&system=` with its files as body (as `/import-files`) adds or replaces one; `POST` `/programs/remove` `{id, system}`: into the shelf's trash |
 | `GET` | `/mods?id=` | a game's mods, and the folder they go in; `/mods/notes?id=`: only what was added and removed (a PC asks before each Play) |
 | `POST` | `/mods?id=&name=&source=` | body: a mod's files, laid out as in the game (file by file, as `/import-files`) |
 | `POST` | `/mods/remove` | `{id, key}`: into the shelf's trash |

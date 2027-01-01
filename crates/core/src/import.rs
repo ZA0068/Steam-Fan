@@ -5,7 +5,15 @@
 //!    clutter: wrapper folders (also with a readme beside them; the readme comes along),
 //!    `__MACOSX`, `Thumbs.db`. An archive inside the archive (a zip holding a rar) is
 //!    unpacked too, when it holds the program.
-//! 3. `place` copies the result onto the shelf where it belongs.
+//! 3. `place` copies the result onto the shelf where it belongs, without what isn't part of the
+//!    game (`sorting::clutter`).
+//!
+//! An archive that can't be unpacked (it needs a password, or it's damaged) goes onto the shelf
+//! as it is: it can be downloaded from there, not played.
+//!
+//! Unpacking is careful with the computer: one archive at a time, behind everything else that
+//! runs, with a limit on the memory the unpacking program may take, and it stops before the disk
+//! is full or when more comes out than the archive says it holds.
 
 use crate::config::Config;
 use crate::shelf::{self, Kind};
@@ -32,9 +40,72 @@ pub struct Inspect {
     pub size: u64,
     /// The game is in an archive inside this one (its name); it's unpacked too.
     pub inner: String,
+    /// Why it can't be unpacked ("": it can). It can still go on the shelf, packed.
+    pub packed: String,
+    /// It asks for a password.
+    pub locked: bool,
+    /// What's in it that isn't part of the game, and stays out.
+    pub clutter: Vec<String>,
+    pub clutter_size: u64,
 }
 
-const ARCHIVES: [&str; 9] = [".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2"];
+/// The game files of a console game that an emulator starts, as the settings have them.
+pub fn game_types(cfg: &Config) -> Vec<String> {
+    let mut v: Vec<String> = cfg.emulators.iter().flat_map(|e| &e.extensions).map(|e| e.trim_start_matches('.').to_lowercase()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// An archive that can't be unpacked as it is.
+#[derive(Debug)]
+pub struct Stuck {
+    pub needs_password: bool,
+}
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if self.needs_password { "the archive needs a password" } else { "the archive couldn't be unpacked: it's damaged, or it needs a password" })
+    }
+}
+
+impl std::error::Error for Stuck {}
+
+// (the longer endings first: a name loses the first one that fits)
+const ARCHIVES: [&str; 12] = [".7z.001", ".zip.001", ".rar.001", ".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2"];
+
+/// Which part an archive in several is: `Game.part2.rar` and `Game.7z.002` are 2. None: it's whole.
+fn part_number(name: &str) -> Option<u32> {
+    let low = name.to_lowercase();
+    if let Some((_, n)) = low.strip_suffix(".rar").and_then(|a| a.rsplit_once(".part")) {
+        return n.parse().ok();
+    }
+    let (a, n) = low.rsplit_once('.')?;
+    (n.len() == 3 && [".7z", ".zip", ".rar"].iter().any(|e| a.ends_with(e))).then(|| n.parse().ok()).flatten()
+}
+
+/// Every part of an archive that came in several, itself among them.
+fn all_parts(p: &Path) -> Vec<PathBuf> {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let stem = |n: &str| -> String {
+        let n = n.to_lowercase();
+        // (old rar sets: Game.rar, Game.r00, Game.r01 …)
+        let old = n.rsplit_once('.').filter(|(_, e)| *e == "rar" || (e.len() == 3 && e.starts_with('r') && e[1..].bytes().all(|b| b.is_ascii_digit())));
+        match (part_number(&n), old) {
+            (Some(_), _) if n.ends_with(".rar") => n.rsplit_once(".part").map(|x| x.0.to_string()).unwrap_or(n),
+            (Some(_), _) => n.rsplit_once('.').map(|x| x.0.to_string()).unwrap_or(n),
+            (None, Some((a, _))) => format!("{a}.rar"),
+            _ => n,
+        }
+    };
+    let want = stem(&name);
+    let mut all: Vec<PathBuf> = fs::read_dir(p.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten().filter(|e| stem(&e.file_name().to_string_lossy()) == want).map(|e| e.path()).collect();
+    if all.is_empty() {
+        all.push(p.to_path_buf());
+    }
+    all.sort();
+    all
+}
 
 pub fn is_archive(p: &Path) -> bool {
     p.is_file() && p.file_name().is_some_and(|n| is_archive_name(&n.to_string_lossy()))
@@ -45,27 +116,59 @@ fn tidy_name(p: &Path) -> String {
     let low = n.to_lowercase();
     if let Some(e) = ARCHIVES.iter().find(|e| low.ends_with(*e)) {
         n.truncate(n.len() - e.len());
+        let low = n.to_lowercase();
+        if let Some((a, _)) = low.rsplit_once(".part").filter(|(_, x)| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())) {
+            n.truncate(a.len());
+        }
     }
     n.replace('_', " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// An unpacking program, never waiting for an answer (7-Zip asks for a password otherwise).
+/// Windows' own `tar` is the same program as `bsdtar`.
+fn tool(name: &str) -> Command {
+    let mut c = Command::new(if cfg!(windows) && name == "bsdtar" { "tar" } else { name });
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // no console window; behind everything else
+        c.creation_flags(0x0800_0000 | 0x0000_4000);
+    }
+    c
+}
+
+/// Does this archive need a password?
+fn locked(p: &Path) -> bool {
+    if p.to_string_lossy().to_lowercase().ends_with(".zip") {
+        if let Some(mut z) = fs::File::open(p).ok().and_then(|f| zip::ZipArchive::new(f).ok()) {
+            return (0..z.len()).any(|i| z.by_index_raw(i).is_ok_and(|f| f.encrypted()));
+        }
+    }
+    // (an empty password: one that hides even its list of files fails, and says why)
+    let Ok(out) = tool("7z").args(["l", "-slt", "-p"]).arg(p).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output() else { return false };
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    said.contains("Encrypted = +") || said.to_lowercase().contains("wrong password")
 }
 
 /// (path inside, size) of every file in an archive, without unpacking.
 fn archive_entries(p: &Path) -> Result<Vec<(String, u64)>> {
     let low = p.to_string_lossy().to_lowercase();
     if low.ends_with(".zip") {
-        let mut z = zip::ZipArchive::new(fs::File::open(p)?).context("not a readable zip file")?;
-        let mut out = vec![];
-        for i in 0..z.len() {
-            let f = z.by_index_raw(i)?;
-            if f.is_file() {
-                out.push((f.name().to_string(), f.size()));
+        if let Ok(mut z) = zip::ZipArchive::new(fs::File::open(p)?) {
+            let mut out = vec![];
+            for i in 0..z.len() {
+                let f = z.by_index_raw(i)?;
+                if f.is_file() {
+                    out.push((f.name().to_string(), f.size()));
+                }
             }
+            return Ok(out);
         }
-        return Ok(out);
     }
     // everything else through bsdtar (libarchive, on every Arch system) or 7z
-    for (prog, args) in [("bsdtar", vec!["-tvf"]), ("7z", vec!["l", "-ba", "-slt"])] {
-        let Ok(out) = Command::new(prog).args(&args).arg(p).output() else { continue };
+    for (prog, args) in [("bsdtar", vec!["-tvf"]), ("7z", vec!["l", "-ba", "-slt", "-p"])] {
+        let Ok(out) = tool(prog).args(&args).arg(p).stdout(std::process::Stdio::piped()).output() else { continue };
         if !out.status.success() {
             continue;
         }
@@ -102,7 +205,15 @@ fn archive_entries(p: &Path) -> Result<Vec<(String, u64)>> {
         }
         return Ok(out);
     }
+    if there("bsdtar") || there("7z") {
+        return Err(Stuck { needs_password: locked(p) }.into());
+    }
     bail!("can't open this kind of archive: install libarchive (bsdtar) or 7zip")
+}
+
+/// Is this unpacking program on this computer?
+fn there(name: &str) -> bool {
+    tool(name).arg("--help").status().is_ok()
 }
 
 fn folder_entries(p: &Path) -> Vec<(String, u64)> {
@@ -158,8 +269,23 @@ pub fn inspect(cfg: &Config, source: &Path) -> Result<Inspect> {
         bail!("{} doesn't exist", source.display());
     }
     let archive = is_archive(source);
+    first_part(source)?;
+    let types = game_types(cfg);
+    let (mut packed, mut needs_password) = (String::new(), false);
     let entries = if archive {
-        archive_entries(source)?
+        needs_password = locked(source);
+        if needs_password {
+            packed = Stuck { needs_password }.to_string();
+        }
+        match archive_entries(source) {
+            Ok(l) => l,
+            // nothing to be seen, but it can still go on the shelf as it is
+            Err(e) if e.is::<Stuck>() => {
+                packed = e.to_string();
+                vec![]
+            }
+            Err(e) => return Err(e),
+        }
     } else if source.is_dir() {
         folder_entries(source)
     } else {
@@ -172,13 +298,22 @@ pub fn inspect(cfg: &Config, source: &Path) -> Result<Inspect> {
     }
     // nothing to play, but an archive inside: look into that one
     let mut inner = String::new();
-    if kind == Kind::Fan && (crate::recomps::looks_like(&names) || tidy_name(source).to_lowercase().contains("recomp")) {
+    if kind != Kind::Recomp && crate::recomps::looks_like(&names) {
+        // (one that was set up may have the console game beside it)
+        let progs: Vec<String> = names.iter().filter(|n| shelf::is_program(n.rsplit('/').next().unwrap_or(n))).take(5).cloned().collect();
+        if kind == Kind::Rom && !progs.is_empty() {
+            found = progs;
+        }
+        (kind, system) = (Kind::Recomp, String::new());
+    }
+    if kind == Kind::Fan && tidy_name(source).to_lowercase().contains("recomp") {
         kind = Kind::Recomp;
     }
     if archive && found.is_empty() {
-        if let Some((name, size)) = entries.iter().find(|(n, _)| is_archive_name(n) && !n.contains("__MACOSX")) {
+        if let Some((name, size)) = entries.iter().find(|(n, _)| is_archive_name(n) && part_number(n).is_none_or(|p| p == 1) && !n.contains("__MACOSX")) {
             inner = name.clone();
-            if *size <= PEEK_LIMIT {
+            // (one in several parts isn't looked into: they'd all have to come out)
+            if *size <= PEEK_LIMIT && packed.is_empty() && part_number(name).is_none() {
                 if let Ok(names) = peek_inner(source, name) {
                     (kind, system, found) = guess(cfg, &names);
                     found = found.into_iter().map(|f| format!("{inner} → {f}")).collect();
@@ -186,17 +321,48 @@ pub fn inspect(cfg: &Config, source: &Path) -> Result<Inspect> {
             }
         }
     }
+    // a folder with the game still packed in it
+    if source.is_dir() && found.is_empty() {
+        if let Some(a) = inner_game_archive(source, &types) {
+            inner = a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(l) = archive_entries(&a) {
+                let names: Vec<String> = l.into_iter().map(|e| e.0).collect();
+                (kind, system, found) = guess(cfg, &names);
+                found = found.into_iter().map(|f| format!("{inner} → {f}")).collect();
+            }
+        }
+    }
+    let name = crate::sorting::without_copy_number(&tidy_name(source));
+    let name = match kind {
+        // (a file's ending isn't part of its name)
+        Kind::Rom => crate::sorting::rom_name(name.rsplit_once('.').filter(|(_, e)| source.is_file() && types.iter().any(|t| t.eq_ignore_ascii_case(e))).map_or(name.as_str(), |x| x.0)),
+        _ => name,
+    };
+    let clutter = crate::sorting::clutter(kind, &types, &entries);
     Ok(Inspect {
         source: source.to_string_lossy().into_owned(),
         is_archive: archive,
-        name: tidy_name(source),
+        name,
         kind,
         system,
         found,
         files: names.len(),
-        size: entries.iter().map(|(_, s)| s).sum(),
+        size: entries.iter().map(|(_, s)| s).sum::<u64>().max(if packed.is_empty() { 0 } else { fs::metadata(source).map_or(0, |m| m.len()) }),
         inner,
+        packed,
+        locked: needs_password,
+        clutter_size: clutter.iter().map(|c| c.1).sum(),
+        clutter: clutter.into_iter().map(|c| c.0).collect(),
     })
+}
+
+/// Of an archive in several parts, only the first can be opened.
+fn first_part(source: &Path) -> Result<()> {
+    let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match part_number(&name) {
+        Some(n) if n != 1 => bail!("{name} is part {n} of an archive: give the first part, the others are found beside it"),
+        _ => Ok(()),
+    }
 }
 
 /// An inner archive bigger than this isn't looked into before adding (it'd take a while);
@@ -232,8 +398,8 @@ fn extract_one(archive: &Path, entry: &str, dir: &Path) -> Result<PathBuf> {
         std::io::copy(&mut f, &mut fs::File::create(&out)?)?;
         return Ok(out);
     }
-    let ok = Command::new("bsdtar").arg("-xf").arg(archive).arg("-C").arg(dir).arg(entry).status().map_or(false, |s| s.success())
-        || Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", dir.display())).arg(archive).arg(entry).status().map_or(false, |s| s.success());
+    let ok = tool("bsdtar").arg("-xf").arg(archive).arg("-C").arg(dir).arg(entry).status().map_or(false, |s| s.success())
+        || tool("7z").args(["x", "-y", "-p"]).arg(format!("-o{}", dir.display())).arg(archive).arg(entry).status().map_or(false, |s| s.success());
     let at = dir.join(entry);
     if ok && at.is_file() {
         if at != out {
@@ -335,31 +501,45 @@ pub fn unpack(source: &Path) -> Result<Unpacked> {
 
 /// `unpack`, stopped (the unpacking program too) when `cancel` is pressed, saying how far it is.
 pub fn unpack_with(source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
-    unpack_in(&temp_root(), source, cancel, cb)
+    unpack_in(&temp_root(), source, How::default(), cancel, cb)
+}
+
+/// What unpacking an archive needs to know.
+#[derive(Clone, Copy, Default)]
+pub struct How<'a> {
+    /// The console games' file types (`game_types`): an archive inside the archive that holds one
+    /// is the game, and comes out too. Empty: only PC programs count.
+    pub types: &'a [String],
+    pub password: &'a str,
 }
 
 /// `unpack_with`, everything where it is in the archive: its outer folder stays, and archives in
 /// it stay packed (a mod's own folder has its name).
 pub(crate) fn unpack_whole(source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
-    unpack_fresh(&temp_root(), source, cancel, cb)
+    unpack_fresh(&temp_root(), source, "", cancel, cb)
 }
 
 /// `unpack_with`, into a new folder in `base`.
-fn unpack_in(base: &Path, source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
-    let mut u = unpack_fresh(base, source, cancel, cb)?;
+fn unpack_in(base: &Path, source: &Path, how: How, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
+    let mut u = unpack_fresh(base, source, how.password, cancel, cb)?;
     let dest = u.root.clone();
     let mut root = game_root(&dest);
     // an archive inside the archive, holding the program (a zip with a rar in it): unpacked
     // in its place, a few levels deep at most
     for level in 1..=3 {
-        let Some(inner) = inner_game_archive(&root) else { break };
+        let Some(inner) = inner_game_archive(&root, how.types) else { break };
         // beside the outer folder, not in it: the outer one is removed afterwards
         let here = dest.with_file_name(format!("{}-inner{level}", dest.file_name().unwrap().to_string_lossy()));
         u.dirs.push(here.clone());
         let _ = fs::remove_dir_all(&here);
         fs::create_dir_all(&here)?;
-        unpack_into(&inner, &here, unpacked_size(&inner).unwrap_or(0), cancel, cb)?;
-        fs::remove_file(&inner)?;
+        let total = unpacked_size(&inner).unwrap_or(0);
+        room_for(&inner, base, total)?;
+        unpack_into(&inner, &here, total, how.password, cancel, cb)?;
+        // (with its other parts, when it came in several)
+        for p in all_parts(&inner) {
+            fs::remove_file(&p)?;
+        }
         let found = game_root(&here);
         // what lay beside the inner archive (a readme) comes along
         for e in shelf::listing(&root).unwrap_or_default() {
@@ -375,13 +555,25 @@ fn unpack_in(base: &Path, source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Pr
 }
 
 /// An archive in a new folder in `base`, as it is.
-fn unpack_fresh(base: &Path, source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
+fn unpack_fresh(base: &Path, source: &Path, password: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<Unpacked> {
+    first_part(source)?;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_nanos();
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dest = base.join(format!("{}-{nanos}-{n}", std::process::id()));
     let total = unpacked_size(source).unwrap_or(0);
-    if let Some(free) = transfer::free_space(&dest).filter(|f| total > 0 && *f < total + total / 50) {
+    room_for(source, base, total)?;
+    // removed again if anything below fails
+    let u = Unpacked { root: dest.clone(), dirs: vec![dest.clone()] };
+    let _ = fs::remove_dir_all(&dest);
+    fs::create_dir_all(&dest)?;
+    unpack_into(source, &dest, total, password, cancel, cb)?;
+    Ok(u)
+}
+
+/// Is there room in `base` for what comes out of an archive?
+fn room_for(source: &Path, base: &Path, total: u64) -> Result<()> {
+    if let Some(free) = transfer::free_space(base).filter(|f| total > 0 && *f < total + total / 50) {
         bail!(
             "not enough room to unpack {}: it's {} unpacked, and {} has {} free",
             source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -390,27 +582,26 @@ fn unpack_fresh(base: &Path, source: &Path, cancel: &Cancel, cb: &mut dyn FnMut(
             transfer::human(free)
         );
     }
-    // removed again if anything below fails
-    let u = Unpacked { root: dest.clone(), dirs: vec![dest.clone()] };
-    let _ = fs::remove_dir_all(&dest);
-    fs::create_dir_all(&dest)?;
-    unpack_into(source, &dest, total, cancel, cb)?;
-    Ok(u)
+    Ok(())
 }
 
-/// An archive lying in an unpacked game that has no program of its own, when the
-/// archive holds one.
-fn inner_game_archive(root: &Path) -> Option<PathBuf> {
-    let has_program = walkdir::WalkDir::new(root).max_depth(6).into_iter().flatten().any(|e| e.file_type().is_file() && shelf::is_program(&e.file_name().to_string_lossy()));
-    if has_program {
+/// An archive lying in an unpacked game that has no program (or console game, by its `types`) of
+/// its own, when the archive holds one.
+fn inner_game_archive(root: &Path, types: &[String]) -> Option<PathBuf> {
+    let is_game = |path: &str| {
+        let n = path.rsplit('/').next().unwrap_or(path);
+        shelf::is_program(n) || Path::new(n).extension().is_some_and(|e| types.iter().any(|t| e.eq_ignore_ascii_case(t)))
+    };
+    let has_game = walkdir::WalkDir::new(root).max_depth(6).into_iter().flatten().any(|e| e.file_type().is_file() && is_game(&e.file_name().to_string_lossy()));
+    if has_game {
         return None;
     }
     shelf::listing(root)
         .ok()?
         .into_iter()
-        .filter(|e| e.is_file && is_archive_name(&e.name))
+        .filter(|e| e.is_file && is_archive_name(&e.name) && part_number(&e.name).is_none_or(|n| n == 1))
         .map(|e| root.join(e.name))
-        .find(|p| archive_entries(p).map_or(false, |l| l.iter().any(|(n, _)| shelf::is_program(Path::new(n).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default().as_str()))))
+        .find(|p| archive_entries(p).map_or(false, |l| l.iter().any(|(n, _)| is_game(n))))
 }
 
 /// How far an unpacking is: what has landed in its folder so far, against what the archive's
@@ -422,77 +613,137 @@ struct Watch<'a> {
     last: std::time::Instant,
 }
 
+/// What stays free on the disk, whatever an archive says it holds.
+const KEEP_FREE: u64 = 1 << 30;
+
 impl Watch<'_> {
-    fn tick(&mut self) {
-        if self.total == 0 || self.last.elapsed() < std::time::Duration::from_secs(2) {
-            return;
+    fn tick(&mut self) -> Result<()> {
+        if self.last.elapsed() < std::time::Duration::from_secs(2) {
+            return Ok(());
         }
-        self.last = std::time::Instant::now();
         let done: u64 = walkdir::WalkDir::new(self.dir).into_iter().flatten().filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
-        (self.cb)(&Progress { done_bytes: done.min(self.total), total_bytes: self.total, current: "unpacking".into(), ..Default::default() });
+        self.at(done)?;
+        self.last = std::time::Instant::now();
+        Ok(())
     }
+
+    /// So much came out. Stops it when that's more than can be right, or the disk fills up.
+    fn at(&mut self, done: u64) -> Result<()> {
+        if self.total > 0 && done > self.total + self.total / 10 + (100 << 20) {
+            bail!("more comes out of this archive than it says it holds: stopped, it isn't to be trusted");
+        }
+        if transfer::free_space(self.dir).is_some_and(|f| f < KEEP_FREE) {
+            bail!("the disk is almost full: stopped unpacking before it is");
+        }
+        if self.total > 0 {
+            (self.cb)(&Progress { done_bytes: done.min(self.total), total_bytes: self.total, current: "unpacking".into(), ..Default::default() });
+        }
+        Ok(())
+    }
+}
+
+/// Behind everything else that runs, and with a limit on its memory (an archive can ask for more
+/// than the computer has).
+fn gently(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let most = (memory() / 5 * 3) as libc::rlim_t;
+        // SAFETY: only calls that are allowed between fork and exec
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                #[cfg(target_os = "linux")]
+                {
+                    // the disk too: after everything else (ioprio_set: this process, best effort, last)
+                    libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+                    if most > 0 {
+                        libc::setrlimit(libc::RLIMIT_DATA, &libc::rlimit { rlim_cur: most, rlim_max: most });
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// The computer's memory in bytes (0: not known).
+#[cfg(target_os = "linux")]
+fn memory() -> u64 {
+    let kb = fs::read_to_string("/proc/meminfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()));
+    kb.unwrap_or(0) * 1024
 }
 
 /// Run an unpacking program: did it work? (`None`: it isn't there.) Cancelling stops it.
 fn run(cmd: &mut Command, cancel: &Cancel, w: &mut Watch) -> Result<Option<bool>> {
+    gently(cmd);
     let Ok(mut child) = cmd.spawn() else { return Ok(None) };
     loop {
         if let Some(s) = child.try_wait()? {
             return Ok(Some(s.success()));
         }
-        if cancel.is_cancelled() {
+        let go_on = if cancel.is_cancelled() { Err(anyhow::anyhow!("cancelled")) } else { w.tick() };
+        if let Err(e) = go_on {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("cancelled");
+            return Err(e);
         }
-        w.tick();
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
-fn unpack_into(source: &Path, dest: &Path, total: u64, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+/// One archive at a time: several at once are slower for all of them, and for the computer.
+fn my_turn(cancel: &Cancel) -> Result<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    loop {
+        match ONE.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(_) if cancel.is_cancelled() => bail!("cancelled"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+}
+
+fn unpack_into(source: &Path, dest: &Path, total: u64, password: &str, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
+    let _one = my_turn(cancel)?;
     let mut w = Watch { dir: dest, total, cb, last: std::time::Instant::now() };
     let low = source.to_string_lossy().to_lowercase();
-    if low.ends_with(".zip") {
-        std::thread::scope(|sc| {
-            let job = sc.spawn(|| -> Result<()> {
-                let mut z = zip::ZipArchive::new(fs::File::open(source)?)?;
-                z.extract(dest).context("cannot unpack the zip file")?;
-                keep_zip_dates(&mut z, dest);
-                Ok(())
-            });
-            while !job.is_finished() {
-                w.tick();
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            job.join().map_err(|_| anyhow::anyhow!("unpacking the zip file crashed"))?
-        })?;
-        if cancel.is_cancelled() {
-            bail!("cancelled");
-        }
-    } else {
+    let zip = low.ends_with(".zip");
+    // (known at once, and no program is asked that would ask for it in turn)
+    if password.is_empty() && locked(source) {
+        return Err(Stuck { needs_password: true }.into());
+    }
+    if !(zip && unzip(source, dest, cancel, &mut w)?) {
         // the next program when one isn't there or can't read it; a cancel stops here
         let mut found = false;
-        let mut tries: [Box<dyn Fn() -> Command>; 3] = [
+        // (`-p` with nothing behind it: no password, and no question for one)
+        let (seven, rar) = (format!("-p{password}"), if password.is_empty() { "-p-".to_string() } else { format!("-p{password}") });
+        let mut tries: Vec<Box<dyn Fn() -> Command>> = vec![
             Box::new(|| {
-                let mut c = Command::new("bsdtar");
-                c.arg("-xf").arg(source).arg("-C").arg(dest);
+                let mut c = tool("7z");
+                c.arg("x").arg("-y").arg(&seven).arg(format!("-o{}", dest.display())).arg(source);
                 c
             }),
             Box::new(|| {
-                let mut c = Command::new("7z");
-                c.arg("x").arg("-y").arg(format!("-o{}", dest.display())).arg(source);
-                c
-            }),
-            Box::new(|| {
-                let mut c = Command::new("unrar");
-                c.arg("x").arg("-o+").arg(source).arg(format!("{}/", dest.display()));
+                let mut c = tool("unrar");
+                c.arg("x").arg("-o+").arg(&rar).arg(source).arg(format!("{}/", dest.display()));
                 c
             }),
         ];
-        // a 7z file: 7-Zip first, it unpacks on several cores (bsdtar on one: 2.7× slower here)
-        if low.ends_with(".7z") {
-            tries.swap(0, 1);
+        let tar: Box<dyn Fn() -> Command> = Box::new(|| {
+            let mut c = tool("bsdtar");
+            c.arg("-xf").arg(source).arg("-C").arg(dest);
+            c
+        });
+        // bsdtar first, but not for a 7z file (7-Zip unpacks on several cores: 2.7× quicker here) or
+        // one in several parts; and never for one with a password, which it can't do
+        if password.is_empty() {
+            let last = low.ends_with(".7z") || part_number(&low).is_some();
+            tries.insert(usize::from(last), tar);
         }
         let mut ok = false;
         for t in tries {
@@ -507,13 +758,174 @@ fn unpack_into(source: &Path, dest: &Path, total: u64, cancel: &Cancel, cb: &mut
         }
         if !ok {
             if found {
-                bail!("the archive couldn't be unpacked: it may be damaged or need a password, or the disk is full");
+                if transfer::free_space(dest).is_some_and(|f| f < KEEP_FREE) {
+                    bail!("the archive couldn't be unpacked: the disk is full");
+                }
+                return Err(Stuck { needs_password: locked(source) }.into());
             }
             bail!("can't unpack this archive: install libarchive (bsdtar) or 7zip");
         }
     }
     let _ = fs::remove_dir_all(dest.join("__MACOSX"));
+    no_way_out(dest);
     Ok(())
+}
+
+/// Links in an unpacked archive that lead out of its folder are taken away: nothing of the
+/// computer's own files gets into a game that way.
+fn no_way_out(dest: &Path) {
+    let Ok(top) = dest.canonicalize() else { return };
+    for e in walkdir::WalkDir::new(dest).follow_links(false).into_iter().flatten().filter(|e| e.path_is_symlink()) {
+        if !e.path().canonicalize().is_ok_and(|p| p.starts_with(&top)) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Unpack a zip file here. False: it has to be another program (a password, a kind of packing
+/// this one doesn't know).
+fn unzip(source: &Path, dest: &Path, cancel: &Cancel, w: &mut Watch) -> Result<bool> {
+    let Ok(mut z) = zip::ZipArchive::new(fs::File::open(source)?) else { return Ok(false) };
+    if (0..z.len()).any(|i| z.by_index_raw(i).map_or(true, |f| f.encrypted())) {
+        return Ok(false);
+    }
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    for i in 0..z.len() {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        let Ok(mut f) = z.by_index(i) else { return Ok(false) };
+        // (never a path that leads out of the folder)
+        let Some(rel) = f.enclosed_name() else { continue };
+        let to = dest.join(rel);
+        if f.is_dir() {
+            fs::create_dir_all(&to)?;
+            continue;
+        }
+        if let Some(d) = to.parent() {
+            fs::create_dir_all(d)?;
+        }
+        if f.is_symlink() {
+            let mut at = String::new();
+            if f.by_ref().take(4096).read_to_string(&mut at).is_ok() {
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(&at, &to);
+            }
+            continue;
+        }
+        // (a link that was unpacked before isn't followed)
+        if to.is_symlink() {
+            let _ = fs::remove_file(&to);
+        }
+        let mut out = fs::File::create(&to).with_context(|| format!("cannot write {}", to.display()))?;
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // damaged: another program may still get it out, or says so
+                Err(_) => return Ok(false),
+            };
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            std::io::Write::write_all(&mut out, &buf[..n]).with_context(|| format!("cannot write {} (disk full?)", to.display()))?;
+            done += n as u64;
+            if w.last.elapsed() >= std::time::Duration::from_millis(500) {
+                w.at(done)?;
+                w.last = std::time::Instant::now();
+            }
+        }
+        #[cfg(unix)]
+        if let Some(m) = f.unix_mode().filter(|m| m & 0o777 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&to, fs::Permissions::from_mode((m & 0o777) | 0o600));
+        }
+    }
+    keep_zip_dates(&mut z, dest);
+    Ok(true)
+}
+
+/// A download ready to go onto the shelf.
+pub enum Ready {
+    /// As it lies there: a folder, a game file.
+    AsIs(PathBuf),
+    Unpacked(Unpacked),
+    /// An archive that can't be unpacked, and why.
+    Packed(PathBuf, String),
+}
+
+impl Ready {
+    pub fn root(&self) -> &Path {
+        match self {
+            Ready::AsIs(p) | Ready::Packed(p, _) => p,
+            Ready::Unpacked(u) => &u.root,
+        }
+    }
+    pub fn packed(&self) -> Option<&str> {
+        match self {
+            Ready::Packed(_, why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
+/// Get a download ready: unpacked (also a folder whose game is still packed in it), and without
+/// what isn't part of the game, which is the second part of the answer. (A folder on this PC stays
+/// as it is: those files are only left out.)
+pub fn ready(cfg: &Config, source: &Path, kind: Kind, password: &str, on_shelf: Option<&Path>, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<(Ready, Vec<String>)> {
+    let types = game_types(cfg);
+    let how = How { types: if kind == Kind::Rom { &types } else { &[] }, password };
+    let archive = if is_archive(source) { Some(source.to_path_buf()) } else { source.is_dir().then(|| inner_game_archive(source, how.types)).flatten() };
+    let got = match archive {
+        None => Ready::AsIs(source.to_path_buf()),
+        Some(a) => {
+            status("unpacking");
+            let base = on_shelf.map_or_else(temp_root, Path::to_path_buf);
+            match unpack_in(&base, &a, how, cancel, cb) {
+                Ok(u) => Ready::Unpacked(u),
+                Err(e) if e.is::<Stuck>() && password.is_empty() => {
+                    let why = e.to_string();
+                    if all_parts(&a).len() > 1 || source.is_dir() {
+                        return Err(e.context("an archive in several parts can't be kept packed: unpack it yourself, and add the folder"));
+                    }
+                    Ready::Packed(a, why)
+                }
+                Err(e) if e.downcast_ref::<Stuck>().is_some_and(|s| s.needs_password) => bail!("that password doesn't open {}", a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let out: Vec<String> = match &got {
+        Ready::AsIs(p) if p.is_file() => vec![],
+        Ready::Packed(..) => vec![],
+        g => crate::sorting::clutter(kind, &types, &folder_entries(g.root())).into_iter().map(|c| c.0).collect(),
+    };
+    if let Ready::Unpacked(u) = &got {
+        for rel in &out {
+            let p = u.root.join(rel);
+            let _ = fs::remove_file(&p);
+            // (and the folder it was alone in)
+            let mut up = p.parent();
+            while let Some(d) = up.filter(|d| *d != u.root && d.starts_with(&u.root)) {
+                if fs::remove_dir(d).is_err() {
+                    break;
+                }
+                up = d.parent();
+            }
+        }
+    }
+    if !out.is_empty() {
+        status(&left_out(&out));
+    }
+    Ok((got, out))
+}
+
+/// `left out 3 files that aren't part of the game: cover.jpg, …`
+pub fn left_out(out: &[String]) -> String {
+    let names: Vec<&str> = out.iter().take(4).map(|n| n.rsplit('/').next().unwrap_or(n)).collect();
+    let more = if out.len() > 4 { format!(" and {} more", out.len() - 4) } else { String::new() };
+    format!("left out {}: {}{more}", if out.len() == 1 { "1 file that isn't part of the game".into() } else { format!("{} files that aren't part of the game", out.len()) }, names.join(", "))
 }
 
 /// Files keep the dates stored in the zip (bsdtar and 7z do this themselves): a version's
@@ -672,12 +1084,13 @@ pub fn place(
     group: &str,
     name: &str,
     version: &str,
+    password: &str,
     cancel: &Cancel,
     status: &mut dyn FnMut(&str),
     cb: &mut dyn FnMut(&Progress),
 ) -> Result<(PathBuf, crate::integrity::Manifest)> {
     let (dst, _adding) = prepare(cfg, kind, group, name, version)?;
-    let m = place_at(cfg, source, &dst, cancel, status, cb)?;
+    let m = place_with(cfg, source, &dst, kind, password, incoming(cfg), cancel, status, cb)?;
     Ok((dst, m))
 }
 
@@ -786,53 +1199,50 @@ pub fn place_at(
     cfg: &Config,
     source: &Path,
     dst: &Path,
+    kind: Kind,
     cancel: &Cancel,
     status: &mut dyn FnMut(&str),
     cb: &mut dyn FnMut(&Progress),
 ) -> Result<crate::integrity::Manifest> {
-    place_with(source, dst, incoming(cfg), cancel, status, cb)
+    place_with(cfg, source, dst, kind, "", incoming(cfg), cancel, status, cb)
 }
 
 /// `place_at`, unpacking in `on_shelf` (a folder on the shelf's disk) when it's given.
+#[allow(clippy::too_many_arguments)]
 fn place_with(
+    cfg: &Config,
     source: &Path,
     dst: &Path,
+    kind: Kind,
+    password: &str,
     on_shelf: Option<PathBuf>,
     cancel: &Cancel,
     status: &mut dyn FnMut(&str),
     cb: &mut dyn FnMut(&Progress),
 ) -> Result<crate::integrity::Manifest> {
     // an archive's unpacked folder goes when this is done (`Unpacked`), not anyone else's
-    let unpacked = if is_archive(source) {
-        status("unpacking");
-        Some(match &on_shelf {
-            Some(base) => unpack_in(base, source, cancel, cb)?,
-            None => unpack_with(source, cancel, cb)?,
-        })
-    } else {
-        None
-    };
-    let root = unpacked.as_ref().map_or_else(|| source.to_path_buf(), |u| u.root.clone());
-    let res = (|| {
-        status("checksums");
-        let mut m = crate::integrity::hash_tree(&root, cancel, cb)?;
-        // a recomp that was played: not its logs, nor what's only good on this PC
-        let stays = crate::recomps::stays_here(&root);
-        m.retain(|rel, _| !stays(Path::new(rel)));
-        // unpacked on the shelf already: moved into place, not copied
-        if unpacked.is_some() && on_shelf.is_some() && root.is_dir() {
-            status("putting it on the shelf");
-            if move_into_place(&root, dst).is_ok() {
-                return Ok(m);
-            }
+    let (got, out) = ready(cfg, source, kind, password, on_shelf.as_deref(), cancel, status, cb)?;
+    if let Some(why) = got.packed() {
+        status(&format!("{why}: it goes onto the shelf packed"));
+    }
+    let root = got.root().to_path_buf();
+    status("checksums");
+    let mut m = crate::integrity::hash_tree(&root, cancel, cb)?;
+    // a recomp that was played: not its logs, nor what's only good on this PC
+    let recomp = crate::recomps::stays_here(&root);
+    let stays = |rel: &Path| recomp(rel) || out.iter().any(|o| rel == Path::new(o));
+    m.retain(|rel, _| !stays(Path::new(rel)));
+    // unpacked on the shelf already: moved into place, not copied
+    if matches!(got, Ready::Unpacked(_)) && on_shelf.is_some() && root.is_dir() {
+        status("putting it on the shelf");
+        if move_into_place(&root, dst).is_ok() {
+            return Ok(m);
         }
-        status("copying to the shelf");
-        fs::create_dir_all(dst)?;
-        transfer::copy_tree(&root, dst, &stays, cancel, cb)?;
-        Ok(m)
-    })();
-    drop(unpacked);
-    res
+    }
+    status("copying to the shelf");
+    fs::create_dir_all(dst)?;
+    transfer::copy_tree(&root, dst, &stays, cancel, cb)?;
+    Ok(m)
 }
 
 #[cfg(test)]
@@ -863,15 +1273,15 @@ mod tests {
         assert_eq!(i.name, "Sonic Robo Blast 2");
         assert_eq!(i.kind, Kind::Fan);
         assert_eq!(i.found, ["SRB2/srb2win.exe"]);
-        let (dst, m) = place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", &i.name, "", &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
+        let (dst, m) = place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", &i.name, "", "", &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
         assert_eq!(m.len(), 2);
         assert!(dst.join("srb2win.exe").exists());
         assert!(dst.join("data/main.pk3").exists());
         assert!(!dst.join("__MACOSX").exists());
 
         // a second version beside the first is refused until the first has a version itself
-        assert!(place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", &i.name, "v2", &Cancel::default(), &mut |_| {}, &mut |_| {}).is_err());
-        let (v, _) = place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", "Sonic of the Ring", "V 0.6", &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", &i.name, "v2", "", &Cancel::default(), &mut |_| {}, &mut |_| {}).is_err());
+        let (v, _) = place(&cfg, &zp, Kind::Fan, "Sonic The Hedgehog", "Sonic of the Ring", "V 0.6", "", &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
         assert!(v.ends_with("Sonic of the Ring/V 0.6") && v.join("srb2win.exe").exists());
         assert!(v.parent().unwrap().join(shelf::VERSIONS_MARKER).exists());
 
@@ -923,6 +1333,190 @@ mod tests {
         zip_of(&data, &[("track1.ogg", b"o")]);
         zip_of(&d, &[("Game/game.exe", b"MZ"), ("Game/music.zip", &fs::read(&data).unwrap())]);
         assert!(unpack(&d).unwrap().join("music.zip").exists());
+    }
+
+    fn cfg_at(t: &Path) -> Config {
+        fs::create_dir_all(t.join("shelf/roms/switch/Games")).unwrap();
+        fs::create_dir_all(t.join("shelf/fangames")).unwrap();
+        fs::write(t.join("shelf/roms/switch/Games/.keep"), "").unwrap();
+        fs::write(t.join("shelf/fangames/.keep"), "").unwrap();
+        Config { shelf: t.join("shelf").to_string_lossy().into(), rom_local: t.join("pc").to_string_lossy().into(), ..Default::default() }
+    }
+
+    fn put(cfg: &Config, from: &Path, kind: Kind, group: &str, name: &str, password: &str) -> Result<(PathBuf, crate::integrity::Manifest, String)> {
+        let mut said = String::new();
+        let r = place(cfg, from, kind, group, name, "", password, &Cancel::default(), &mut |s| said.push_str(&format!("{s}\n")), &mut |_| {})?;
+        Ok((r.0, r.1, said))
+    }
+
+    fn inside(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = folder_entries(d).into_iter().map(|e| e.0).collect();
+        v.sort();
+        v
+    }
+
+    fn seven(args: &[&str], at: &Path) -> bool {
+        tool("7z").args(args).current_dir(at).status().is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn a_console_game_comes_out_of_everything_it_was_packed_in() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path().join("cache"));
+        let cfg = cfg_at(t.path());
+        // a zip in a zip, with adverts and a cover beside it on both levels
+        let inner = t.path().join("Mario.zip");
+        zip_of(&inner, &[("Mario/Mario [0100].xci", b"XCI"), ("Mario/Update/up.nsp", b"NSP"), ("Mario/cover.jpg", b"j"), ("Mario/site.url", b"u")]);
+        let outer = t.path().join("Super_Mario_RPG_[0100BC0018138000][v0].zip");
+        zip_of(&outer, &[("x/Mario.zip", &fs::read(&inner).unwrap()), ("x/READ ME.txt", b"r")]);
+        let i = inspect(&cfg, &outer).unwrap();
+        assert_eq!((i.kind, i.system.as_str(), i.name.as_str()), (Kind::Rom, "switch", "Super Mario RPG"));
+        let (dst, m, said) = put(&cfg, &outer, i.kind, "switch", &i.name, "").unwrap();
+        assert_eq!(inside(&dst), ["Mario [0100].xci", "Update/up.nsp"]);
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["Mario [0100].xci", "Update/up.nsp"]);
+        assert!(said.contains("left out 3 files that aren't part of the game"), "{said}");
+        assert!(outer.exists(), "the download stays");
+
+        // a big 7z file in the zip: not a program without an ending, though that begins with a number
+        for (n, want) in [("game.7z", false), ("Game.3DS", false), ("smm2recomp", true), ("Game-v1.3", true), ("libz.so.1", false)] {
+            assert_eq!(shelf::no_ending(n), want, "{n}");
+        }
+        assert_eq!(native_entry(&[("inner.7z".into(), 30_000_000)]), None);
+
+        // a folder whose game is still packed in it
+        let f = t.path().join("Pikmin 4 (World)");
+        fs::create_dir_all(&f).unwrap();
+        zip_of(&f.join("game.zip"), &[("Pikmin 4.xci", b"XCI")]);
+        fs::write(f.join("info.nfo"), b"n").unwrap();
+        let i = inspect(&cfg, &f).unwrap();
+        assert_eq!((i.kind, i.name.as_str(), i.inner.as_str()), (Kind::Rom, "Pikmin 4", "game.zip"));
+        let (dst, ..) = put(&cfg, &f, i.kind, "switch", &i.name, "").unwrap();
+        assert_eq!(inside(&dst), ["Pikmin 4.xci"]);
+        assert!(f.join("game.zip").exists() && f.join("info.nfo").exists(), "the folder given stays as it is");
+
+        // a plain folder: what isn't the game is left out, and stays where it was
+        let g = t.path().join("Yoshi");
+        fs::create_dir_all(&g).unwrap();
+        fs::write(g.join("Yoshi.nsp"), b"NSP").unwrap();
+        fs::write(g.join("cover.png"), b"p").unwrap();
+        let (dst, ..) = put(&cfg, &g, Kind::Rom, "switch", "Yoshi", "").unwrap();
+        assert_eq!(inside(&dst), ["Yoshi.nsp"]);
+        assert!(g.join("cover.png").exists());
+    }
+
+    #[test]
+    fn what_cant_be_unpacked_goes_on_the_shelf_packed() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path().join("cache"));
+        let cfg = cfg_at(t.path());
+        fs::write(t.path().join("Zelda.nsp"), b"NSP").unwrap();
+        if !seven(&["a", "-pmario", "-mhe=on", "hidden.7z", "Zelda.nsp"], t.path()) || !seven(&["a", "-pmario", "locked.zip", "Zelda.nsp"], t.path()) {
+            return; // no 7-Zip here
+        }
+        for (file, name) in [("hidden.7z", "Zelda 1"), ("locked.zip", "Zelda 2")] {
+            let from = t.path().join(file);
+            let i = inspect(&cfg, &from).unwrap();
+            assert!(i.locked && i.packed.contains("password"), "{file}: {i:?}");
+            let (dst, m, said) = put(&cfg, &from, Kind::Rom, "switch", name, "").unwrap();
+            assert_eq!((inside(&dst), m.len()), (vec![file.to_string()], 1));
+            assert!(said.contains("goes onto the shelf packed"), "{said}");
+            // the wrong one, and the right one
+            let e = put(&cfg, &from, Kind::Rom, "switch", &format!("{name} x"), "luigi").unwrap_err().to_string();
+            assert!(e.contains("that password doesn't open"), "{e}");
+            let (dst, ..) = put(&cfg, &from, Kind::Rom, "switch", &format!("{name} open"), "mario").unwrap();
+            assert_eq!(inside(&dst), ["Zelda.nsp"]);
+        }
+        // damaged: packed too
+        fs::write(t.path().join("broken.7z"), b"7z\xbc\xaf\x27\x1cnothing of use").unwrap();
+        let (dst, ..) = put(&cfg, &t.path().join("broken.7z"), Kind::Rom, "switch", "Broken", "").unwrap();
+        assert_eq!(inside(&dst), ["broken.7z"]);
+
+        // the library: it can be downloaded, and isn't played
+        let mut db = crate::db::Db::in_memory().unwrap();
+        crate::library::refresh(&cfg, &mut db, true, |_| {}).unwrap();
+        let mut games = db.games().unwrap();
+        crate::library::find_programs(&cfg, &db, &mut games, &[], false, |_| {}).unwrap();
+        // (read by a Steam-Fan that didn't know packed games: read again, though nothing changed)
+        let mut old = db.groups().unwrap();
+        for g in old.values_mut() {
+            g.form = 0;
+            g.games.iter_mut().for_each(|g| g.packed = false);
+        }
+        db.save_groups(&old).unwrap();
+        assert!(!crate::library::refresh(&cfg, &mut db, false, |_| {}).unwrap().read.is_empty());
+        let packed = |n: &str| db.games().unwrap().into_iter().find(|g| g.name == n).unwrap();
+        assert!(packed("Zelda 1").packed && packed("Broken").packed && !packed("Zelda 1 open").packed);
+        let g = packed("Zelda 1");
+        crate::library::install(&cfg, &db, &g, &Cancel::default(), &mut |_| {}).unwrap();
+        assert!(g.local_path(&cfg).join("hidden.7z").exists());
+    }
+
+    #[test]
+    fn an_archive_in_parts() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CACHE_HOME", t.path().join("cache"));
+        assert_eq!((part_number("a.part01.rar"), part_number("a.7z.002"), part_number("a.rar"), part_number("v1.002"), part_number("a.zip")), (Some(1), Some(2), None, None, None));
+        assert_eq!(tidy_name(Path::new("Sonic World.part1.rar")), "Sonic World");
+        assert_eq!(tidy_name(Path::new("Sonic World.7z.001")), "Sonic World");
+        let cfg = cfg_at(t.path());
+        let d = t.path().join("Sonic World");
+        fs::create_dir_all(&d).unwrap();
+        let mut x = 88172645463325252u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        let noise: Vec<u8> = (0..300_000).map(|_| next()).collect();
+        fs::write(t.path().join("sonic.exe"), &noise).unwrap();
+        if !seven(&["a", "-v100k", "Sonic World/game.7z", "sonic.exe"], t.path()) {
+            return;
+        }
+        assert!(d.join("game.7z.002").exists());
+        assert!(inspect(&cfg, &d.join("game.7z.002")).unwrap_err().to_string().contains("give the first part"));
+        assert_eq!(all_parts(&d.join("game.7z.001")).len(), fs::read_dir(&d).unwrap().count());
+        // the first part, and the folder with all of them
+        for (from, name) in [(d.join("game.7z.001"), "One"), (d.clone(), "Two")] {
+            let (dst, ..) = put(&cfg, &from, Kind::Fan, "Sonic", name, "").unwrap();
+            assert_eq!(inside(&dst), ["sonic.exe"]);
+            assert_eq!(fs::read(dst.join("sonic.exe")).unwrap(), noise);
+        }
+        // packed again in a zip: they come out, and none of the parts stays
+        let z = t.path().join("all.zip");
+        let parts: Vec<(String, Vec<u8>)> = inside(&d).into_iter().map(|n| (n.clone(), fs::read(d.join(&n)).unwrap())).collect();
+        zip_of(&z, &parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect::<Vec<_>>());
+        let (dst, ..) = put(&cfg, &z, Kind::Fan, "Sonic", "Three", "").unwrap();
+        assert_eq!(inside(&dst), ["sonic.exe"]);
+    }
+
+    #[test]
+    fn nothing_gets_out_of_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("secret"), b"mine").unwrap();
+        let p = t.path().join("bad.zip");
+        let mut z = zip::ZipWriter::new(fs::File::create(&p).unwrap());
+        let o: zip::write::SimpleFileOptions = Default::default();
+        z.start_file("Game/game.exe", o).unwrap();
+        z.write_all(b"MZ").unwrap();
+        z.start_file("../../escaped.txt", o).unwrap();
+        z.write_all(b"x").unwrap();
+        z.add_symlink("Game/out", t.path().join("secret").to_string_lossy(), o).unwrap();
+        z.add_symlink("Game/in", "game.exe", o).unwrap();
+        z.finish().unwrap();
+        let u = unpack(&p).unwrap();
+        assert!(u.join("game.exe").exists());
+        #[cfg(unix)]
+        assert!(!u.join("out").is_symlink() && u.join("in").is_symlink());
+        assert!(!t.path().join("escaped.txt").exists() && !u.dirs[0].parent().unwrap().parent().unwrap().join("escaped.txt").exists());
+        // more than the list says
+        let mut cb = |_: &Progress| {};
+        let mut w = Watch { dir: t.path(), total: 1000, cb: &mut cb, last: std::time::Instant::now() };
+        assert!(w.at(1000).is_ok());
+        assert!(w.at(400 << 20).unwrap_err().to_string().contains("more comes out"));
     }
 
     #[test]
@@ -979,7 +1573,7 @@ mod tests {
         let incoming = t.path().join("shelf/.steam-fan-incoming");
         let dst = t.path().join("shelf/fangames/Crossover/Game");
         let mut said = vec![];
-        let m = place_with(&a, &dst, Some(incoming.clone()), &Cancel::default(), &mut |s| said.push(s.to_string()), &mut |_| {}).unwrap();
+        let m = place_with(&Config::default(), &a, &dst, Kind::Fan, "", Some(incoming.clone()), &Cancel::default(), &mut |s| said.push(s.to_string()), &mut |_| {}).unwrap();
         assert!(dst.join("game.exe").exists() && dst.join("data/level.dat").exists());
         assert_eq!(m.keys().collect::<Vec<_>>(), ["data/level.dat", "game.exe"]);
         assert!(said.contains(&"putting it on the shelf".to_string()) && !said.contains(&"copying to the shelf".to_string()), "{said:?}");
@@ -1052,8 +1646,8 @@ mod tests {
         let mut got = vec![];
         let mut cb = |p: &Progress| got.push((p.done_bytes, p.total_bytes));
         let mut w = Watch { dir: t.path(), total: 1000, cb: &mut cb, last: std::time::Instant::now() - std::time::Duration::from_secs(3) };
-        w.tick();
-        w.tick(); // not again so soon
+        w.tick().unwrap();
+        w.tick().unwrap(); // not again so soon
         assert_eq!(got, [(300, 1000)]);
     }
 

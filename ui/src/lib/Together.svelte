@@ -44,10 +44,15 @@
   let fname = $state(common(host.name, guest.name) || host.name);
   let error = $state("");
   let working = $state(false);
+  // recomps: nothing moves (many a project's own tools look for their folder where it was)
+  // svelte-ignore state_referenced_locally
+  const stays = host.kind === "Recomp" && guest.kind === "Recomp" && guestSingle;
 
   const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
   const ready = $derived(
-    mode === "versions"
+    mode === "versions" && stays
+      ? !!guestLabel.trim()
+      : mode === "versions"
       ? !rom && !!name.trim() && (!hostSingle || !!hostLabel.trim()) && (!guestSingle || !!guestLabel.trim()) && !(hostSingle && guestSingle && same(hostLabel, guestLabel))
       : room && !!fname.trim(),
   );
@@ -57,6 +62,11 @@
     (g.versions?.length ?? 0) > 0 ? api.relocateTitle(g.id, g.kind, path, n) : api.relocate(g.version_id ?? g.id, g.kind, path, n, g.version_folder ?? "");
 
   async function versions() {
+    if (stays) {
+      const p = guest.soft?.place;
+      await api.placeSet(guest.id, { group: p?.group ?? "", name: p?.name ?? "", version_of: host.id, label: guestLabel.trim() });
+      return ondone({ text: `${guest.name} is in ${host.name}'s version list now`, open: host.id });
+    }
     const id = await api.makeVersions(host.id, guest.id, name.trim(), hostLabel.trim(), guestLabel.trim());
     ondone({ text: `${name.trim()} has ${guest.name} as ${guestSingle ? "a version" : "versions"} now: pick one to play on its page`, ids: { [host.id]: id, [guest.id]: id }, open: id });
   }
@@ -106,7 +116,7 @@
     <div class="body">
       <div class="kinds">
         <button class="kind" class:on={mode === "versions"} disabled={rom} onclick={() => (mode = "versions")}>
-          <b>Versions of one game</b><br /><span class="faint">one page and one Steam entry; you pick the version to play</span>
+          <b>Versions of one game</b><br /><span class="faint">{stays ? "one tile with a version list; you pick the one to play" : "one page and one Steam entry; you pick the version to play"}</span>
         </button>
         <button class="kind" class:on={mode === "folder"} disabled={!room} onclick={() => (mode = "folder")}>
           <b>A folder with both</b><br /><span class="faint">they stay games of their own, side by side in a folder</span>
@@ -115,7 +125,10 @@
       {#if rom}<p class="faint small">Emulator games aren't kept in versions; they can share a folder.</p>{/if}
       {#if !room}<p class="faint small">{shownPath(parent)} is two folders deep already, so no folder fits in it. Drag both onto a folder instead.</p>{/if}
 
-      {#if mode === "versions"}
+      {#if mode === "versions" && stays}
+        <label class="field"><span>{guest.name} is called, in the list</span><input class="input" bind:value={guestLabel} disabled={working} /></label>
+        <p class="faint small">Nothing moves: both keep their folder, saves, pictures and Steam entry.</p>
+      {:else if mode === "versions"}
         <label class="field"><span>The game's name</span><input class="input" bind:value={name} disabled={working} /></label>
         <div class="fields">
           {#if hostSingle}
@@ -140,7 +153,7 @@
     </div>
     <footer>
       <button class="btn" disabled={working} onclick={onclose}>Cancel</button>
-      <button class="btn primary" disabled={working || !ready} onclick={go}>{working ? "Moving…" : mode === "versions" ? "Make versions" : "Make the folder"}</button>
+      <button class="btn primary" disabled={working || !ready} onclick={go}>{working ? (stays && mode === "versions" ? "One moment…" : "Moving…") : mode === "versions" ? "Make versions" : "Make the folder"}</button>
     </footer>
   </div>
 </div>

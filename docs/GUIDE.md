@@ -9,7 +9,7 @@ Everything Steam-Fan can do, in detail. New here? Start with the [README](../REA
 | | |
 |---|---|
 | 🧭 [Getting around](#around) | 🗄️ [The shelf: games, versions, folders](#shelf) |
-| 🎮 [A game's page](#page) | 🛠️ [Recomps](#recomps) and their 🪟 [Windows versions](#windows-versions) |
+| 🎮 [A game's page](#page) | 🛠️ [Recomps](#recomps) and their 💻 [programs for every system](#windows-versions) |
 | ➕ [Adding games and the other buttons](#buttons) | 🕹️ [Emulator systems](#emulators) |
 | 🎨 [Appearance](#appearance) and 🖼️ [artwork](#artwork) | 🎟️ [Sharing your library](#sharing) |
 | 🔄 [Updates of Steam-Fan](#updates) | 🪟 🍎 [Windows and Mac](#systems) |
@@ -78,6 +78,7 @@ For fan and non-Steam games.
 - **Add mod…** takes a file, a zip/7z/rar, a folder or a link (GameBanana, GitHub, a direct link), unpacks it and keeps it with the game on the shelf, in the folder the game loads mods from: `addons` for Sonic Robo Blast 2, the game's own `mods` folder for others (with `character`, `level`… when it sorts them: Steam-Fan asks when the mod doesn't say). A game without one gets a `Mods` folder beside its program, for you or a mod manager.
 - The game's own files never change, with one exception: **Sonic World**. Release 7 to 10 and Ultimate only load characters and stages that their own lists (`Characters.xml`, `Stages.xml`) name, so Steam-Fan adds a line for each and takes it out again with the mod (Release 7 takes 6 characters, Release 8 to 10 26, Ultimate 165; examples make room). DX finds its mods by itself. Voice packs need a line you add by hand; Steam-Fan says which.
 - A game kept in versions has mods per version, and **Also add it to** puts one mod in several. Empty, cut-off and web-page "downloads" are refused with the reason. The list also shows mods put there by hand, and marks empty files and ones the game can't load.
+- More than 8 mods: the list gets a search field and a button per type, and scrolls in a box of its own.
 - Each PC gets added mods, and loses removed ones, the next time it plays; a removed mod waits in the shelf's trash for 30 days. Mods stay when the game is downloaded again, moved or renamed.
 
 ### ⏪ Earlier saves
@@ -88,9 +89,9 @@ When a save is broken or was played over, **Go back to this save** brings an ear
 
 Files kept with a game that it doesn't use as it is now: an update newer than a recomp takes, DLC, patches, the console game it was built from, a manual. **Add extras…** copies files or folders to the shelf and sorts them into Game files, Updates, DLC, Patches and Other (by a Switch file's id, else by its name; the list beside each one changes it). They're on the shelf only and never come to a PC with the game, and updating the game doesn't touch them: **Download** puts one in this PC's Downloads. They go along when the game is moved, renamed or joined with another as a version, and stay when it's taken off the shelf. **Remove** moves one to the shelf's trash (30 days).
 
-### 🪟 Windows version
+### 💻 Programs
 
-**Windows version** (recomps and games made for Linux): adds the program Windows PCs need ([more](#windows-versions)).
+What starts the game, in one list: a line for **Linux**, **Windows** and **Mac**, as far as it has them. **＋ Add program…** takes an `.exe`, `.AppImage`, `.dmg`, a zip or a folder and sees by itself which system it's for. Every PC gets its own ([more](#windows-versions)). A recomp also says here whether it's set up, and puts the finished game on the shelf.
 
 ### 📦 Updates and DLC
 
@@ -118,7 +119,13 @@ Cover, banner, logo, icon. For each, **Change** lets you pick from a web page (t
 
 ## ➕ Adding games and the other buttons
 
-- **Add game:** drop a download (zip, 7z, rar), a folder or a ROM onto the window, or press **Add game**. Pick **Fan game / Non-Steam game / Emulator game**, the group or system, and the name. It's unpacked straight onto the shelf, gets artwork, and goes into Steam if Steam is closed.
+- **Add game:** drop a download (zip, 7z, rar), a folder or a ROM onto the window, or press **Add game**. Steam-Fan sorts it by itself:
+  - 📦 It's **unpacked**, also when the game is in an archive inside the archive, or in several parts (`.part1.rar`, `.7z.001`).
+  - 🧹 **What isn't the game stays out**: links to websites, shortcuts, `Thumbs.db`; beside a console game also covers, notes and programs. You see what's left out. Your download stays as it is.
+  - 📂 **The folder is picked** where games like it are. When that isn't clear, it asks.
+  - 🔒 **An archive that can't be unpacked** (it needs a password, or it's damaged) goes onto the shelf **packed**: it can be downloaded, not played. Give the password, if you have it, and it's unpacked like any other.
+
+  Then it gets artwork, and goes into Steam if Steam is closed. Unpacking is gentle: one archive at a time, behind everything else that runs, and it stops before the disk is full.
 
 - **Read shelf** looks for new or changed games, then fills in missing artwork. **Artwork** does only the artwork: new pictures come to this PC and go straight into Steam, which shows them when it starts next (it can stay open). **Update Steam library** adds, updates and removes Steam entries. When Steam is running, the button becomes **Restart Steam & update**: it quits Steam, updates the library and starts Steam again (Steam rewrites its library when it quits, so it can't stay open).
 
@@ -141,7 +148,7 @@ Cover, banner, logo, icon. For each, **Change** lets you pick from a web page (t
 <shelf>/saves/                                save backups, never deleted by Steam-Fan
 <shelf>/save-history/                         the last 10 saves of each game, to go back to
 <shelf>/extras/                               files kept with a game that it doesn't use (Extras on its page)
-<shelf>/windows/                              Windows versions of Linux games: only what differs from the game's folder
+<shelf>/linux/, windows/, mac/                a game's programs for other systems: only what differs from the game's folder
 <shelf>/artwork/                              pictures picked or uploaded in the app
 ```
 
@@ -157,13 +164,17 @@ A folder holding several games (`Sonic World/` with `Sonic World Release 1` ... 
 - **Switching versions:** the Steam entry stays the same, with its playtime and pictures. The next Play copies the chosen version to the PC if it isn't there yet.
 - **Saves:** each version has its own.
 - **Moving or renaming:** Move/Rename moves the whole game or just one version.
-- **Each version has its own profile.** A version is a member of its game, and the game is the group. On the game's page, the strip under its name (*The game · 3.2.1 ★ · 0.0.1*) opens one version. There you can:
+- **Each version has its own profile.** A version is a member of its game, and the game is the group. On the game's page, the **Version** list (★ the newest, ▶ the one Play starts) opens one version. There you can:
   - give it its own cover, logo, banner and icon, and its own description, credits and links;
   - copy just that version to this PC, or remove it;
   - make it the one Play uses.
 
   Whatever a version leaves empty comes from the newest version, then from the game. A version's own **download link** belongs to it alone, so Check for update and Re-download fetch that version's file. Its pictures and info are kept on the shelf in `artwork/<kind>/<game>/<version>/`.
 - **＋ Add version** on a game's page adds a version (Sonic Boll 0.0.1, then 3.2.1…) from a zip, a folder or its own download link. A game that isn't kept in versions yet becomes one: you name the version you already have, and both end up under one entry.
+- **A game that's in the library already** can be a version too, without moving: **＋ Add version → A game that's in the library already**. This is the way for recomps (*Mario Kart Wii* and its *Retro Rewind*), whose own tools often look for their folder where it was.
+  - One tile with one version list. The tile shows the version you played last, and opens it.
+  - Both keep their folder, pictures, text, saves and their own Steam entry, with its play time.
+  - **Not a version?** on its page takes it out of the list again.
 
 ### 🗂️ Two kinds of groups
 
@@ -182,7 +193,7 @@ A folder holding several games (`Sonic World/` with `Sonic World Release 1` ... 
 
 **Move / Rename** on a game's page has both ways:
 
-- **Only place it there** (soft): nothing moves on the shelf. The game is shown in the group you choose, also in Steam's collections, and every PC sees it that way. It can also be shown as a version of another game, marked ↗; its own page, saves and Steam entry stay its own. **Make it real** moves the folder later, **Undo** takes the placement back. Emulator games can't be placed softly.
+- **Only place it there** (soft): nothing moves on the shelf. The game is shown in the group you choose, also in Steam's collections, and every PC sees it that way. It can also be in another game's version list; its own page, saves and Steam entry stay its own. **Make it real** moves the folder later, **Undo** takes the placement back. Emulator games can't be placed softly.
 - **Move the folder** (hard): the folder really moves, with its saves, pictures, history, the copy on this PC and its Steam entry. Dragging a cover onto a folder does this too.
 
 PCs have a soft and a hard way as well: see [Sharing your library](#sharing). Step by step: [Soft and hard](TUTORIALS.md#soft-hard).
@@ -223,18 +234,28 @@ Programs like SMM2Recomp and Super3D have their own section, **Recomps**: add th
 
 <a id="windows-versions"></a>
 
-### 🪟 Windows versions of recomps
+### 💻 One game, a program for every system
 
 ![The shelf keeps the game's big files once and adds the Linux and the Windows program](pictures/windows.svg)
 
-A Linux recomp doesn't run on Windows, but most projects have a download for Windows too. **Windows version** on the game's page (on a PC paired with a 6-digit code) takes that download: an archive, a folder or the `.exe`. Only what's different is kept, in `windows/` on the shelf; the game's own files, the gigabytes, are there once and both versions use them. Windows PCs then get the game's files without the Linux programs, with the Windows ones on top. Linux PCs notice nothing.
+A Linux recomp doesn't run on Windows, but most projects have a download for Windows too, and many fan games have one for Linux or a Mac. **＋ Add program…** under **Programs** on the game's page (on a PC paired with a 6-digit code) takes it: an archive, a folder, or the `.exe`, `.AppImage` or `.dmg` itself. Only what's different is kept, in `windows/`, `linux/` or `mac/` on the shelf; the game's own files, the gigabytes, are there once and all of them use them.
 
-- **Building it for Windows.** Many recomps turn the console game's code into a library (`.so` on Linux, `.dll` on Windows). The Linux one is no use on Windows, so the box says **not set up yet** until there's a Windows one. Until then each Windows PC builds it itself at the first start, a guest's too: the recomp's own setup opens (Mario Galaxy: press **Prepare**, it takes a few minutes; the game's files are there already). To do it once for all of them, start it on a Windows PC paired with a 6-digit code, then press **Put the finished game on the shelf**. A folder where it was set up already can be added as well: files the game has aren't sent, and saves and settings stay out.
+| This PC | starts |
+|---|---|
+| 🐧 Linux | the Linux program, else the Windows one through Proton |
+| 🪟 Windows | the Windows program |
+| 🍎 Mac | the Mac program, else the Windows one through Wine |
+
+- **The same system again** replaces that one, and what was built for it stays. The game's own program gets a newer version with **Update…** or **Re-download…** instead.
+- **A copy that's on this PC already** plays on as it is. Press **Verify** to give it the new program.
+- **On a Mac** a `.dmg` is opened by itself at the first start. (Nobody has tried Steam-Fan's Mac part on a real Mac yet.)
+
+- **Building it for Windows.** Many recomps turn the console game's code into a library (`.so` on Linux, `.dll` on Windows). The Linux one is no use on Windows, so its line says **needs setup** until there's a Windows one. Until then each Windows PC builds it itself at the first start, a guest's too: the recomp's own setup opens (Mario Galaxy: press **Prepare**, it takes a few minutes; the game's files are there already). To do it once for all of them, start it on a Windows PC paired with a 6-digit code, then press **Put the finished game on the shelf**. A folder where it was set up already can be added as well: files the game has aren't sent, and saves and settings stay out.
 - **Its own menu.** A recomp that opens with a menu on Linux (settings, online co-op, mods) does so on Windows too: New Super Mario Bros. U Deluxe, Wonder, Odyssey and Breath of the Wild. Others go straight into the game on both.
 - **New Super Mario Bros. U Deluxe closes when File 1 is chosen?** The recomp (Reluxe 0.0.5) does that itself: left at the title screen for half a minute, it writes a blank game into an empty File 1. Steam-Fan empties that file again before the game starts. Files with a game in them aren't touched.
 - **When a setup asks for the game**, choose the game's own folder (its page shows where it is): the game's files are in there already. Some setups also want your console's keys; Steam-Fan never puts those on the shelf by itself.
 - Its setup can fail under Proton or Wine: the compiler that comes with some (Zig) locks files in a way Wine 11 doesn't know (`manifest_create Unexpected`). That's not so on Windows.
-- Replacing it keeps what was built. It goes along when the game is moved, renamed or removed.
+- They go along when the game is moved, renamed or removed.
 - It needs Steam-Fan-Server: that puts the two together. To see on Linux what a Windows PC gets, start Steam-Fan with `STEAM_FAN_SYSTEM=windows` (and other folders for its settings and games).
 
 <p align="right"><a href="#index">⬆️ Index</a></p>
@@ -311,7 +332,7 @@ Settings → **Share with other PCs** shows a **guest code**. A PC paired with i
 | saves | stay on that PC | go to the shelf, so every PC continues |
 | Steam games | not shown (Steam shares those itself, with Steam Families) | yes |
 
-**Windows PCs** play Windows games, and Linux recomps once the shelf has their Windows version ([more](#windows-versions)). Until then such a game says "only for Linux" there, and can't be downloaded.
+**Windows PCs** play Windows games, and Linux recomps once the shelf has their Windows program ([more](#windows-versions)). Until then such a game says "no program for this system" there, and can't be downloaded.
 
 The guest code stays the same until you press **New code** or **Turn off**; PCs that are in stay in until you press **Remove** beside them. The server refuses a guest's changes to the shelf itself, whatever app asks.
 
@@ -413,30 +434,80 @@ Set them in **Settings** or edit the file. An environment variable with the same
 
 ## ⌨️ Terminal commands
 
+Everything the window does on the shelf, a terminal does too. `steam-fan help` lists the commands, `steam-fan help add` explains one. A game is named by its name, a part of it, or its id.
+
+Uploads and downloads show their **%, size, speed and time left**, and they're in the window's bottom line too, with Stop, wherever they were started.
+
+**👀 Look**
+
 ```text
-steam-fan                    open the library window
-steam-fan add <zip|folder|rom> --group "Sonic The Hedgehog" [--kind fan|nonsteam|recomp|rom] [--name ...]
-steam-fan art [--again]      artwork: copy from the shelf, fetch missing ones, update Steam's
-steam-fan verify "Sonic Robo Blast 2"          repair the PC copy from the shelf (like Steam's Verify integrity)
-steam-fan redownload "Sonic Robo Blast 2" [--version "v2.2.14"]   get it again from its download link
-steam-fan redownload "Sonic Quantum Collision" --file ~/Downloads/sqc.zip   same, from a file you downloaded
-steam-fan mods "Sonic Robo Blast 2"             its mods; --add <file or link> [--name ...] [--to character], --remove <mod>
-steam-fan saves "New Super Mario Bros"         its earlier saves; --back <number> goes back to one
-steam-fan extras "Age of Calamity"             its extras; --add <file or folder> [--as updates], --download <name> [--to folder], --remove <name>
-steam-fan recomp "Super Mario 3D World" [--send]  a recomp: finished here, on the shelf? --send puts the finished game there
-steam-fan windows                                which Linux recomps have a Windows version on the shelf
-steam-fan windows "Super Mario 3D World"         one game's; --add <file or folder> adds or replaces it, --remove
-steam-fan extras "Breath of the Wild" [--get]    an emulator game's updates and DLC, and which are used
-steam-fan link "https://gamejolt.com/games/ChaosShards/415280"          what a download link leads to (file, size, version)
-steam-fan link "https://github.com/STJr/SRB2"                           the latest GitHub release and the file it would download
-steam-fan sync [--dry-run] [--only "Mario 63"] [--rescan]
-steam-fan list [--installed]
-steam-fan install "Super Mario 63"
-steam-fan remove  "Super Mario 63"
-steam-fan archive list | restore <appid> | upload <appid>
-steam-fan steam              update the library if Steam is closed, then start Steam
-steam-fan launch <id> %command%   what Steam runs when you press Play
+steam-fan                                  open the library window
+steam-fan status                           the shelf, the library, the trash, what's running
+steam-fan status "Pikmin 4"                everything about one game
+steam-fan list [text] [--installed] [--kind rom] [--group Kirby] [--packed]
+steam-fan jobs [--watch] [--stop 1]        what's being copied now, in the window and in terminals
+steam-fan read [--all]                     read the shelf again
 ```
+
+**➕ Add**
+
+```text
+steam-fan add <file or folder>...          unpack, leave the clutter out, pick the folder
+      --dry-run                            only say what it is and where it would go
+      --group "Sonic The Hedgehog"  --kind fan|nonsteam|recomp|rom  --name ...  --version V2  --password ...
+steam-fan redownload "Sonic Robo Blast 2" [--version v2.2.14] [--file sqc.zip]   again, from its download link or a file
+steam-fan link <url>                       what a download link leads to
+```
+
+**✏️ Change**
+
+```text
+steam-fan move "Kirby Air" --to "Kirby/Racing" [--name ...] [--kind recomp]
+steam-fan move "Kirby Air" --to Racing --softly      only show it there; --back undoes that
+steam-fan rename "Kirby Air" --title "Kirby Air Ride" [--folder ...] [--version OLD=NEW]
+steam-fan edit "Kirby Air" --about "..." --developer ... --link <url> --tag Racing     without options: show it
+steam-fan picture "Kirby Air" --set cover=cover.png --screenshot shot.png [--remove logo]
+steam-fan versions "Sonic World" [--play V2] [--newest V2]
+steam-fan join <game> <other>              make two games versions of one; separate: the other way
+steam-fan join "Mario Kart Wii" "Mario Kart Wii Retro Rewind"   recomps (and with --softly): one list, nothing moves
+steam-fan folder list | make Sonic/Classic --kind fan | rename Sonic "Sonic The Hedgehog" | delete Sonic
+```
+
+**📄 Files, extras, mods**
+
+```text
+steam-fan files "Pikmin 4"                 every file of it on the shelf
+steam-fan files "Pikmin 4" --add new.exe [--to data/] | --get data/a.pak | --rename a.txt b.txt | --remove old.dll
+steam-fan extras "Pikmin 4" --add update.nsp --as updates | --download update.nsp | --rename a.nsp b.nsp | --sort a.nsp dlc | --remove a.nsp
+steam-fan extras "Breath of the Wild" [--get]        an emulator game's updates and DLC, and which are used
+steam-fan mods "Sonic Robo Blast 2" [--add <file or link>] [--remove <mod>]
+steam-fan programs "Super Mario 3D World" [--add game.exe] [--remove windows]          one for each system (Linux, Windows, Mac)
+steam-fan recomp "Super Mario 3D World" [--send]     put the finished recomp on the shelf
+```
+
+**🗑️ Take away, and back**
+
+```text
+steam-fan delete "Kirby Air" [--version V2]          off the shelf, into its trash for 30 days
+steam-fan trash | trash restore "Kirby Air"          what's in it; put one back
+steam-fan trash delete 1 --yes | trash empty --yes   for good
+```
+
+**🎮 This PC and Steam**
+
+```text
+steam-fan install "Super Mario 63"                   copy it to this PC; remove: take it off this PC
+steam-fan saves "New Super Mario Bros" [--back 2]    its earlier saves
+steam-fan verify "Sonic Robo Blast 2"                repair the PC copy from the shelf
+steam-fan sync [--dry-run] [--only "Mario 63"]       put the library into Steam (Steam closed)
+steam-fan art [--again]                              artwork: from the shelf, and what's missing
+steam-fan steam                                      update the library, then start Steam
+steam-fan archive list | restore <appid> | upload <appid>
+steam-fan emulators [--check] [--update cemu]
+steam-fan server status | pair <url> <code> | find | update
+```
+
+**🤖 In scripts:** `--json` gives `status`, `list`, `jobs`, `trash`, `folder list`, `files`, `info` and `add --dry-run` as JSON. The exit code is 0 when it worked, 1 when it didn't, 2 when the command was wrong, and 3 when `add` has to be told the folder. A 🟩 soft-paired PC can look, download and change things for itself; what would change the shelf is refused.
 
 <p align="right"><a href="#index">⬆️ Index</a></p>
 

@@ -82,6 +82,7 @@
           {/if}
         {/if}
         {#if j.status}<div class="sub ell">{j.status}</div>{/if}
+        {#if j.outside}<div class="sub faint">started in the terminal</div>{/if}
       {:else}
         <div class="sub">{j.error ?? j.result}</div>
       {/if}
@@ -95,7 +96,7 @@
   /* under windows (they're at 50): a window's buttons are never covered */
   .stack { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 10px; z-index: 45; width: 360px; max-height: calc(100vh - 80px); overflow-y: auto; }
   /* small, on a page without a bottom bar: only the line, as wide as it needs */
-  .stack.min { width: auto; max-width: 300px; align-items: flex-end; }
+  .stack.min { width: auto; max-width: 380px; align-items: flex-end; }
   .toast { background: rgba(var(--panel-rgb), .96); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 12px 14px; box-shadow: var(--shadow); animation: rise .2s ease-out; backdrop-filter: blur(8px); flex: none; }
   .toast.ok { border-color: rgba(var(--good-rgb), .45); }
   .toast.err { border-color: rgba(var(--bad-rgb), .5); }

@@ -33,7 +33,7 @@
 | 🚀 **Start** | [set up a NAS](docs/TUTORIALS.md#nas) · [without a NAS](docs/TUTORIALS.md#no-nas) · [install Steam-Fan](docs/TUTORIALS.md#install) |
 | 🔗 **Link softly or hard** | [soft and hard, explained](docs/TUTORIALS.md#soft-hard) · [my own PC](docs/TUTORIALS.md#hard-pair) · [someone else's PC](docs/TUTORIALS.md#soft-pair) · [place a game softly](docs/TUTORIALS.md#soft-place) · [move it for real](docs/TUTORIALS.md#hard-move) |
 | ▶️ **Play** | [a game](docs/TUTORIALS.md#play-game) · [get it ready for later](docs/TUTORIALS.md#copy) · [free up space](docs/TUTORIALS.md#remove-pc) · [Steam is down](docs/TUTORIALS.md#steam-down) · [on a phone or TV](docs/TUTORIALS.md#phone) |
-| ➕ **Add** | [a game](docs/TUTORIALS.md#add-game) · [a version](docs/TUTORIALS.md#add-version) · [an emulator game](docs/TUTORIALS.md#add-rom) · [a recomp](docs/TUTORIALS.md#add-recomp) · [its Windows version](docs/TUTORIALS.md#add-windows) · [a mod](docs/TUTORIALS.md#add-mod) |
+| ➕ **Add** | [a game](docs/TUTORIALS.md#add-game) · [a version](docs/TUTORIALS.md#add-version) · [an emulator game](docs/TUTORIALS.md#add-rom) · [a recomp](docs/TUTORIALS.md#add-recomp) · [a program for another system](docs/TUTORIALS.md#add-windows) · [a mod](docs/TUTORIALS.md#add-mod) |
 | 🗂️ **Tidy up** | [folders](docs/TUTORIALS.md#folder) · [rename](docs/TUTORIALS.md#rename) · [put games together](docs/TUTORIALS.md#together) · [collections](docs/TUTORIALS.md#collections) |
 | 🎨 **Make it pretty** | [covers](docs/TUTORIALS.md#covers) · [screenshots](docs/TUTORIALS.md#screenshots) · [the look](docs/TUTORIALS.md#look) |
 | 🔧 **Repair and update** | [a broken game](docs/TUTORIALS.md#verify) · [an old save](docs/TUTORIALS.md#saves) · [the trash](docs/TUTORIALS.md#trash) · [updates](docs/TUTORIALS.md#update-game) |
@@ -182,11 +182,11 @@ On a game's page, press **Move / Rename**. **Only place it there** is the soft w
 
 <a id="windows-versions"></a>
 
-### 🪟 A Linux recomp on a Windows PC
+### 💻 One game on Linux, Windows and a Mac
 
 ![The shelf keeps the big game files once. A Linux PC gets them with the Linux program, a Windows PC with the Windows program](docs/pictures/windows.svg)
 
-Add the Windows download once, with **Windows version** on the game's page. Every Windows PC then gets the right files by itself. Some recomps build the game once more at their first start there: press **Prepare** and give it a few minutes ([more](docs/GUIDE.md#windows-versions)).
+Add each system's program once, under **Programs** on the game's page: an `.exe`, `.AppImage`, `.dmg` or zip. Every PC then gets the right one by itself. Some recomps build the game once more at their first start there: press **Prepare** and give it a few minutes ([more](docs/GUIDE.md#windows-versions)).
 
 <a id="help"></a>
 

@@ -185,7 +185,7 @@ pub fn rename(cfg: &Config, db: &mut Db, kind: Kind, path: &str, name: &str) -> 
     let k = kind.folder();
     let shelf = cfg.shelf();
     // emulator saves belong to the whole system: they stay
-    let tops: &[&str] = if kind == Kind::Rom { &["artwork", crate::kept::FOLDER, crate::save_history::FOLDER] } else { &["saves", "artwork", crate::kept::FOLDER, crate::save_history::FOLDER, crate::windows::FOLDER] };
+    let tops: &[&str] = if kind == Kind::Rom { &["artwork", crate::kept::FOLDER, crate::save_history::FOLDER] } else { &["saves", "artwork", crate::kept::FOLDER, crate::save_history::FOLDER, "linux", "windows", "mac"] };
     let mut moves: Vec<(PathBuf, PathBuf)> = vec![(dir_of(cfg, kind, &path), dir_of(cfg, kind, &new_path))];
     moves.extend(tops.iter().map(|top| (shelf.join(top).join(k).join(&path), shelf.join(top).join(k).join(&new_path))));
     if !moves[0].0.is_dir() {

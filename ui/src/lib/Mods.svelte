@@ -13,7 +13,8 @@
   const st = $derived(got?.id === id ? got.st : null);
   let adding = $state(null); // the form: { link, paths, name, kind, also: { [version id]: true } }
   let sure = $state(null); // the mod asked about before it's removed
-  let all = $state(false);
+  let find = $state(""); // a long list: only the ones with these words, and of this kind
+  let kind = $state("");
   let error = $state("");
   let mine = $state([]); // the jobs started here
   let lately = $state(0); // how many of them the last Add started
@@ -34,7 +35,7 @@
     last = id;
     adding = null;
     sure = null;
-    all = false;
+    find = kind = "";
     error = said = "";
     mine = [];
   });
@@ -47,7 +48,20 @@
   // broken ones first: they need something done
   const rows = $derived([...(st?.mods ?? [])].sort((a, b) => (b.empty - a.empty) || (b.unusable - a.unusable)));
   const empty = $derived(rows.filter((m) => m.empty).length);
-  const shown = $derived(all ? rows : rows.slice(0, FEW));
+  const long = $derived(rows.length > FEW);
+  // how many there are of each kind, the most first
+  const kinds = $derived.by(() => {
+    const n = new Map();
+    for (const m of rows) n.set(m.kind || "other", (n.get(m.kind || "other") ?? 0) + 1);
+    return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  });
+  const shown = $derived.by(() => {
+    if (!long) return rows;
+    const words = find.toLowerCase().replace(/[_\-.]+/g, " ").split(/\s+/).filter(Boolean);
+    const hay = (m) => `${m.name} ${m.kind}`.toLowerCase().replace(/[_\-.]+/g, " ");
+    const of = kinds.some(([k]) => k === kind) ? kind : "";
+    return rows.filter((m) => (!of || (m.kind || "other") === of) && words.every((w) => hay(m).includes(w)));
+  });
   const fixed = $derived(!st || !!st.why); // can't be changed now
   const world = $derived(st?.place.world); // a Sonic World: how this version loads them
 
@@ -111,6 +125,7 @@
       return m.source === m.name ? "" : m.source;
     }
   }
+  const about = (m) => [m.size ? human(m.size) : "", m.files > 1 ? `${m.files} files` : "", m.added ? `added ${day(m.added)}` : ""].filter(Boolean).join(" · ");
   const isLink = (s) => /^https?:\/\//.test(s ?? "");
 </script>
 
@@ -138,17 +153,27 @@
     {#if empty}<p class="note warn small">{empty === 1 ? "One is" : `${empty} are`} empty (0 bytes): the download never finished, so the game can't load {empty === 1 ? "it" : "them"}. Download {empty === 1 ? "it" : "them"} again and add {empty === 1 ? "it" : "them"} here; the empty file is replaced.</p>{/if}
 
     {#if rows.length}
-      <ul>
+      {#if long}
+        <div class="sift">
+          <input class="input" type="search" bind:value={find} placeholder="Search {rows.length} mods" aria-label="Search mods" />
+          {#if kinds.length > 1}
+            <div class="chips">
+              {#each kinds as [k, n] (k)}<button class="chip" class:on={kind === k} aria-pressed={kind === k} onclick={() => (kind = kind === k ? "" : k)}>{k} <b>{n}</b></button>{/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      <ul class:long>
         {#each shown as m (m.key)}
-          <li>
+          <li title={long ? [m.name, m.kind, about(m), from(m)].filter(Boolean).join(" · ") : null}>
             <div class="what">
               <b>{m.name}</b>
               {#if m.kind}<span class="tagk">{m.kind}</span>{/if}
               {#if m.mine}<span class="tagk">yours</span>{:else if m.off}<span class="tagk">taken out</span>{/if}
               {#if m.empty}<span class="tagk badk">empty</span>{:else if m.unusable}<span class="tagk badk" title="It can load {st.place.loads.filter((l) => l !== 'cfg').map((l) => '.' + l).join(', ')} files. If this is an archive, add it here: it's unpacked.">can't be loaded</span>{/if}
-              <div class="faint">
-                {[m.size ? human(m.size) : "", m.files > 1 ? `${m.files} files` : "", m.added ? `added ${day(m.added)}` : ""].filter(Boolean).join(" · ")}{#if from(m)}{" · "}{#if isLink(m.source)}<button class="lnk" onclick={() => api.open(m.source)} title={m.source}>{from(m)}</button>{:else}{from(m)}{/if}{/if}
-              </div>
+              <span class="faint">
+                {long ? (m.size ? human(m.size) : "") : about(m)}{#if from(m)}{" · "}{#if isLink(m.source)}<button class="lnk" onclick={() => api.open(m.source)} title={m.source}>{from(m)}</button>{:else}{from(m)}{/if}{/if}
+              </span>
             </div>
             {#if !fixed && m.off}
               <button class="btn small" disabled={held} title={held ? waitFor : "Put the shelf's mod in this PC's copy again"} onclick={() => putBack(m)}>Put back</button>
@@ -162,11 +187,10 @@
               {/if}
             {/if}
           </li>
+        {:else}
+          <li class="faint">No mod here matches that.</li>
         {/each}
       </ul>
-      {#if rows.length > FEW}
-        <button class="btn small ghost" onclick={() => (all = !all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</button>
-      {/if}
     {/if}
 
     {#if adding}
@@ -227,12 +251,25 @@
   .note { margin: 10px 0 0; overflow-wrap: anywhere; user-select: text; }
   .warn { margin: 0 0 10px; padding: 8px 12px; border-radius: var(--r); background: rgba(var(--warn-rgb), .1); border: 1px solid rgba(var(--warn-rgb), .4); }
   .bad { color: var(--bad); }
-  ul { list-style: none; margin: 0 0 8px; padding: 0; max-height: 420px; overflow-y: auto; }
-  li { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  ul { list-style: none; margin: 0 0 12px; padding: 0; }
+  /* a long list stays this tall and scrolls; rows out of sight aren't drawn, so thousands are fine */
+  ul.long { height: min(340px, 50vh); overflow-y: auto; overscroll-behavior: contain; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r); }
+  ul.long li { content-visibility: auto; contain-intrinsic-size: auto 34px; }
+  /* one line each: the rest is said when the mouse is on it */
+  .long .what { flex-wrap: nowrap; white-space: nowrap; }
+  .long .what b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .long .what .tagk, .long .what .faint { flex: none; }
+  li { display: flex; align-items: center; gap: 8px; padding: 3px 0; border-top: 1px solid var(--line); font-size: 13px; min-height: 28px; }
   li:first-child { border-top: 0; }
-  .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .what .faint { font-size: 12px; margin-top: 1px; }
-  .tagk { font-size: 11px; padding: 1px 7px; margin-left: 4px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
+  .what { flex: 1; min-width: 0; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
+  .what .faint { font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .sift { display: grid; gap: 8px; margin: 0 0 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font: inherit; font-size: 12px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line-2); background: none; color: var(--muted); cursor: pointer; }
+  .chip:hover { background: var(--hover); }
+  .chip b { font-weight: 600; color: var(--text); }
+  .chip.on { border-color: var(--accent); background: rgba(var(--accent-rgb), .14); color: var(--text); }
+  .tagk { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
   .badk { background: rgba(var(--warn-rgb), .16); color: var(--warn); }
   .lnk { border: 0; background: none; padding: 0; color: var(--accent-text); cursor: pointer; font-size: inherit; }
   .lnk:hover { text-decoration: underline; }

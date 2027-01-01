@@ -18,7 +18,7 @@ use steam_fan_core::artwork::{self, Art};
 use steam_fan_core::config::secrets;
 use steam_fan_core::steam::{self, Manifest};
 use steam_fan_core::into_steam::How;
-use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, trash, transfer, windows, Config, Db, Game, Kind, Platform};
+use steam_fan_core::{extras, folders, game_updater, import, into_steam, kept, library, mods, recomps, save_history, steam_store, programs, trash, transfer, Config, Db, Game, Kind, Platform};
 use tauri::{Emitter, Manager, State};
 
 pub struct App {
@@ -82,6 +82,8 @@ struct VersionView {
     label: String,
     on_pc: bool,
     playable: bool,
+    /// Only an archive that couldn't be unpacked: it can be downloaded, not played.
+    packed: bool,
     /// Program date (Unix seconds), 0: not known.
     built: i64,
     /// An "Old" folder: never the default.
@@ -123,6 +125,8 @@ struct GameView {
     platform: Platform,
     program: String,
     playable: bool,
+    /// Only an archive that couldn't be unpacked: it can be downloaded, not played.
+    packed: bool,
     on_pc: bool,
     /// Steam archive only: up to date / shelf is newer / ...
     fresh: Option<&'static str>,
@@ -137,6 +141,17 @@ struct GameView {
     tags: Vec<String>,
     /// Placed softly somewhere else: where its folder really is, and the placement.
     soft: Option<SoftView>,
+    /// The version in its list that was played last, when that's one with a folder of its own: its
+    /// tile shows that one, and opens it.
+    tile: Option<TileView>,
+}
+
+#[derive(Serialize, Clone)]
+struct TileView {
+    id: String,
+    label: String,
+    on_pc: bool,
+    art: ArtView,
 }
 
 #[derive(Serialize)]
@@ -150,6 +165,8 @@ struct SoftView {
 #[derive(Serialize)]
 struct LibraryView {
     games: Vec<GameView>,
+    /// The ones shown only in another game's version list (they have a page of their own).
+    listed: Vec<GameView>,
     /// The folders fan and non-Steam games are kept in, empty ones too.
     folders: Vec<folders::Folder>,
     shelf: String,
@@ -266,6 +283,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
         let d = db()?;
         let games = d.games().map_err(err)?;
         let folder_list = folders::list(&d).unwrap_or_default();
+        let started = d.recently_started(200);
         drop(d);
         let local = local_manifests(&cfg);
         let mut ids = steam_ids(&cfg);
@@ -285,7 +303,8 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         folder: v.version.clone(),
                         label: v.version_label(),
                         on_pc: library::is_installed(&cfg, v),
-                        playable: windows::plays(v),
+                        playable: programs::plays(v),
+                        packed: v.packed,
                         built: v.built,
                         old: steam_fan_core::shelf::is_old_version(&v.version),
                         program: v.program.clone(),
@@ -325,9 +344,11 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                     art,
                     tags,
                     soft,
+                    tile: None,
                     steam_id: if g.kind == Kind::Steam { Some(g.appid) } else { ids.get(&g.title_id()).copied() },
                     kind_label: g.kind.label(),
-                    playable: g.kind == Kind::Steam || windows::plays(&g),
+                    playable: g.kind == Kind::Steam || programs::plays(&g),
+                    packed: g.packed,
                     fresh: fresh.map(|f| f.label()),
                     fresh_code: fresh.map(|f| format!("{f:?}")),
                     on_pc,
@@ -363,9 +384,10 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         VersionView {
                             id: v.id.clone(),
                             folder: String::new(),
-                            label: if p.label.is_empty() { v.soft.as_ref().unwrap().name.clone() } else { p.label.clone() },
+                            label: if p.label.is_empty() { v.name.clone() } else { p.label.clone() },
                             on_pc: v.on_pc,
                             playable: v.playable,
+                            packed: v.packed,
                             built: 0,
                             old: false,
                             program: v.program.clone(),
@@ -390,6 +412,7 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                         label: h.name.clone(),
                         on_pc: h.on_pc,
                         playable: h.playable,
+                        packed: h.packed,
                         built: 0,
                         old: false,
                         program: h.program.clone(),
@@ -402,9 +425,15 @@ async fn library(app: State<'_, App>) -> Res<LibraryView> {
                 h.versions.push(m);
             }
         }
-        views.retain(|v| !placed.contains(&v.id));
+        for h in views.iter_mut().filter(|h| h.versions.iter().any(|v| v.soft)) {
+            let own: Vec<String> = h.versions.iter().filter(|v| v.soft).map(|v| v.id.clone()).collect();
+            let last = library::played_last(&started, &h.id, &own);
+            h.tile = h.versions.iter().find(|v| Some(&v.id) == last).map(|v| TileView { id: v.id.clone(), label: v.label.clone(), on_pc: v.on_pc, art: v.art.clone() });
+        }
+        let (listed, games) = views.into_iter().partition(|v| placed.contains(&v.id));
         Ok(LibraryView {
-            games: views,
+            games,
+            listed,
             folders: folder_list,
             shelf: cfg.shelf().display().to_string(),
             unknown_systems: steam_fan_core::shelf::unknown_systems(&cfg),
@@ -571,7 +600,7 @@ fn send_saves(handle: &tauri::AppHandle, cfg: &Config) {
         let on = game.as_ref().map_or(id.clone(), |g| g.id.clone());
         let busy = app.jobs.list().iter().filter(|j| !j.done).any(|j| match &j.game {
             Some(g) => *g == on || on.starts_with(&format!("{g}/")) || g.starts_with(&format!("{on}/")),
-            None => matches!(j.what, "trash" | "read"),
+            None => matches!(j.what.as_ref(), "trash" | "read"),
         });
         if busy {
             continue;
@@ -1453,28 +1482,28 @@ fn recomp_send(handle: tauri::AppHandle, app: State<'_, App>, id: String) -> Res
     }))
 }
 
-/// A Linux game's Windows version on the shelf. None: it's no game that could need one.
+/// A game's programs, one for each system. None: it's no game with programs.
 #[tauri::command]
-async fn windows_look(app: State<'_, App>, id: String) -> Res<Option<windows::State>> {
+async fn programs_look(app: State<'_, App>, id: String) -> Res<Option<programs::State>> {
     let cfg = cfg(&app);
-    blocking(move || Ok(windows::look(&cfg, &find(&id)?))).await
+    blocking(move || Ok(programs::look(&cfg, &find(&id)?))).await
 }
 
 /// Add one, or replace it: from an archive, a folder or a program on this PC.
 #[tauri::command]
-fn windows_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, source: String) -> Res<u64> {
+fn programs_add(handle: tauri::AppHandle, app: State<'_, App>, id: String, source: String) -> Res<u64> {
     let cfg = cfg(&app);
     let g = find(&id)?;
-    Ok(app.jobs.start(&handle, &format!("Adding the Windows version of {}", g.full_name()), On::heavy("windows", Some(id)), move |ctx: Ctx| {
-        Ok(windows::add(&cfg, &mut Db::open_default()?, &g, std::path::Path::new(&source), &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?)
+    Ok(app.jobs.start(&handle, &format!("Adding a program of {}", g.full_name()), On::heavy("programs", Some(id)), move |ctx: Ctx| {
+        Ok(programs::add(&cfg, &mut Db::open_default()?, &g, std::path::Path::new(&source), None, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?)
     }))
 }
 
 /// Take it away, into the shelf's trash.
 #[tauri::command]
-async fn windows_remove(app: State<'_, App>, id: String) -> Res<String> {
+async fn programs_remove(app: State<'_, App>, id: String, system: programs::System) -> Res<String> {
     let cfg = cfg(&app);
-    blocking(move || windows::remove(&cfg, &mut Db::open_default().map_err(err)?, &find(&id)?).map_err(err)).await
+    blocking(move || programs::remove(&cfg, &mut Db::open_default().map_err(err)?, &find(&id)?, system).map_err(err)).await
 }
 
 /// A game's mods and where they go. None: this kind of game has none.
@@ -1702,14 +1731,29 @@ async fn screenshots_add_urls(app: State<'_, App>, id: String, urls: Vec<String>
 
 // ---------------------------------------------------------------- adding games
 
-#[tauri::command]
-async fn import_inspect(app: State<'_, App>, path: String) -> Res<import::Inspect> {
-    let cfg = cfg(&app);
-    blocking(move || import::inspect(&cfg, &PathBuf::from(path)).map_err(err)).await
+/// A download looked into, and where on the shelf it belongs.
+#[derive(Serialize)]
+struct Looked {
+    #[serde(flatten)]
+    found: import::Inspect,
+    belongs: steam_fan_core::sorting::Belongs,
 }
 
 #[tauri::command]
-fn import_place(handle: tauri::AppHandle, app: State<'_, App>, source: String, kind: Kind, group: String, name: String, version: String) -> u64 {
+async fn import_inspect(app: State<'_, App>, path: String) -> Res<Looked> {
+    let cfg = cfg(&app);
+    blocking(move || {
+        let found = import::inspect(&cfg, &PathBuf::from(path)).map_err(err)?;
+        let belongs = steam_fan_core::sorting::belongs(&db()?, found.kind, &found.system, &found.name).map_err(err)?;
+        Ok(Looked { found, belongs })
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn import_place(handle: tauri::AppHandle, app: State<'_, App>, source: String, kind: Kind, group: String, name: String, version: String, password: Option<String>) -> u64 {
+    let password = password.unwrap_or_default();
     let cfg = cfg(&app);
     let on = On::heavy("add", Some([format!("{}:{group}", kind.prefix()), name.clone(), version.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")));
     // several versions of one game side by side: each says which
@@ -1717,21 +1761,22 @@ fn import_place(handle: tauri::AppHandle, app: State<'_, App>, source: String, k
     app.jobs.start(&handle, &title, on, move |ctx: Ctx| {
         if cfg.server_mode() {
             let mut db = Db::open_default()?;
-            let msg = steam_fan_core::remote::import(&cfg, &mut db, &PathBuf::from(&source), kind, &group, &name, &version, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
+            let msg = steam_fan_core::remote::import(&cfg, &mut db, &PathBuf::from(&source), kind, &group, &name, &version, &password, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
             if !steam::running() {
                 let _ = library::sync_to_steam(&cfg, &mut db, &[], false, false, |_| {});
             }
             return Ok(msg);
         }
-        place_on_shelf(&cfg, &ctx, &PathBuf::from(&source), kind, &group, &name, &version)
+        place_on_shelf(&cfg, &ctx, &PathBuf::from(&source), kind, &group, &name, &version, &password)
     })
 }
 
 /// Put a game (or a version of one) on the shelf from a file or folder on this PC: read it,
 /// find its program and pictures, keep its checksums, and add it to Steam if Steam is closed.
-fn place_on_shelf(cfg: &Config, ctx: &Ctx, source: &std::path::Path, kind: Kind, group: &str, name: &str, version: &str) -> anyhow::Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn place_on_shelf(cfg: &Config, ctx: &Ctx, source: &std::path::Path, kind: Kind, group: &str, name: &str, version: &str, password: &str) -> anyhow::Result<String> {
     let cfg = cfg.clone();
-    let (dst, sums) = import::place(&cfg, source, kind, group, name, version, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
+    let (dst, sums) = import::place(&cfg, source, kind, group, name, version, password, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?;
     ctx.status("reading the shelf");
     let mut db = Db::open_default()?;
     library::refresh_after_adding(&cfg, &mut db, &dst)?;
@@ -1808,7 +1853,7 @@ fn add_version(handle: tauri::AppHandle, app: State<'_, App>, id: String, versio
             (Some(u), _) => {
                 ctx.status("downloading");
                 let file = steam_fan_core::source::fetch(u, &ctx.cancel, &mut |p| ctx.progress(p))?;
-                let m = place_on_shelf(&cfg, &ctx, &file, g.kind, &group, &name, &version);
+                let m = place_on_shelf(&cfg, &ctx, &file, g.kind, &group, &name, &version, "");
                 steam_fan_core::source::downloads_dir_clean();
                 let m = m?;
                 // the new version keeps its link for itself
@@ -1820,9 +1865,9 @@ fn add_version(handle: tauri::AppHandle, app: State<'_, App>, id: String, versio
                 m
             }
             (None, Some(src)) if cfg.server_mode() => {
-                steam_fan_core::remote::import(&cfg, &mut db, &PathBuf::from(src), g.kind, &group, &name, &version, &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?
+                steam_fan_core::remote::import(&cfg, &mut db, &PathBuf::from(src), g.kind, &group, &name, &version, "", &ctx.cancel, &mut |s| ctx.status(s), &mut |p| ctx.progress(p))?
             }
-            (None, Some(src)) => place_on_shelf(&cfg, &ctx, &PathBuf::from(src), g.kind, &group, &name, &version)?,
+            (None, Some(src)) => place_on_shelf(&cfg, &ctx, &PathBuf::from(src), g.kind, &group, &name, &version, "")?,
             (None, None) => unreachable!(),
         };
         Ok(msg)
@@ -2394,7 +2439,7 @@ async fn server_update(app: State<'_, App>) -> Res<steam_fan_core::remote::Build
     let cfg = cfg(&app);
     blocking(move || {
         let db = db()?;
-        let b = steam_fan_core::remote::update_server(&cfg, &mut |_| {}).map_err(err)?;
+        let b = steam_fan_core::remote::update_server(&cfg, &mut |_| {}, &mut |_| {}).map_err(err)?;
         db.log("", &format!("Steam-Fan-Server updated from this PC (code {})", b.stamp));
         Ok(b)
     })
@@ -2559,6 +2604,7 @@ fn stub_game(id: &str) -> Game {
         installdir: String::new(),
         size: 0,
         built: 0,
+        packed: false,
     }
 }
 
@@ -2646,7 +2692,7 @@ fn picture_bytes(cfg: &Config, url: &str, crop: Option<artwork::Crop>) -> Res<Ve
 const NOT_FOR_GUESTS: &[&str] = &[
     "archive_upload", "import_place", "add_version", "place_make_real", "relocate", "relocate_title", "make_versions",
     "folder_make", "folder_rename", "folder_left", "folder_delete", "set_separate", "redownload", "check_update", "own_update_check", "own_update", "own_update_undo",
-    "kept_add", "kept_sort", "kept_remove", "recomp_send", "windows_look", "windows_add", "windows_remove", "server_update", "trash_remove", "guests", "guests_change",
+    "kept_add", "kept_sort", "kept_remove", "recomp_send", "programs_look", "programs_add", "programs_remove", "server_update", "trash_remove", "guests", "guests_change",
 ];
 
 type Handler = dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync;
@@ -2698,7 +2744,7 @@ fn main() {
         .invoke_handler(for_guests_too(tauri::generate_handler![
             library, status, shelf_check, details, store_look, jobs, job_cancel, refresh, sync_steam, install, remove, archive_upload,
             refresh_art, art_search, art_options, art_set_url, art_set_file, art_remove, import_inspect,
-            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, mine_reset, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, mod_back, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, windows_look, windows_add, windows_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, steam_key_check, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
+            import_place, add_version, place_set, place_make_real, tags_set, detailed_log_set, groups, info_save, mine_reset, screenshots_add, screenshot_remove, screenshots_adopt, relocate, relocate_title, rename, make_versions, folder_make, folder_rename, folder_left, folder_delete, set_version, set_newest, set_separate, sync_steam_restart, play_adding, verify, redownload, check_update, own_updater, own_update_check, own_update, own_update_undo, mods_list, mod_add, mod_remove, mod_back, save_list, save_back, kept_list, kept_add, kept_get, kept_sort, kept_remove, extras_look, extras_get, recomp_look, recomp_send, programs_look, programs_add, programs_remove, page_images, screenshots_add_urls, settings, settings_save, secret_set, steam_key_check, shelf_reachable, server_pair, server_reachable, server_discover, server_builds, server_update, art_here, theme_load, theme_save, emulators_info, emulator_get, emulator_newest,
             emulator_system,
             emulator_system_add, emulator_add, emulator_use_shelfs, trash_remove, trash_list, trash_restore, trash_delete, skins_list, skin_load, skin_install, skin_export, skins_folder, skin_remove, open, play, human, guests, guests_change,
             updates::app_update, updates::app_update_look, updates::app_update_restart, updates::app_update_auto
@@ -2709,6 +2755,7 @@ fn main() {
             }
             tray::start(app.handle());
             tray::one::listen(app.handle().clone());
+            app.state::<App>().jobs.follow(app.handle().clone());
             watch_shelf(app.handle().clone());
             watch_store(app.handle().clone());
             updates::watch(app.handle().clone());

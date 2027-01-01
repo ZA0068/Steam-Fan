@@ -14,7 +14,7 @@ Short steps for every action. Words in **bold** are the buttons, just as they're
 | **🚀 [Start](#start)** | [Set up the shelf on a NAS](#nas) · [Without a NAS](#no-nas) · [Install Steam-Fan](#install) |
 | **🔗 [Soft and hard](#soft-hard)** | [Hard-pair your own PC](#hard-pair) · [Soft-pair someone else's PC](#soft-pair) · [Change soft to hard, or back](#switch) · [Remove a PC](#unpair) · [Play away from home](#away) · [Place a game softly](#soft-place) · [Move it for real](#hard-move) |
 | **▶️ [Play](#play)** | [Play a game](#play-game) · [Get it ready for later](#copy) · [Free up space](#remove-pc) · [Pick a version](#pick-version) · [Play when Steam is down](#steam-down) · [Play on a phone or TV](#phone) |
-| **➕ [Add](#add)** | [A game](#add-game) · [Several at once](#add-many) · [A new version](#add-version) · [An emulator game](#add-rom) · [A recomp](#add-recomp) · [Its Windows version](#add-windows) · [A mod](#add-mod) · [Extras](#add-extras) |
+| **➕ [Add](#add)** | [A game](#add-game) · [Several at once](#add-many) · [A new version](#add-version) · [An emulator game](#add-rom) · [A recomp](#add-recomp) · [A program for another system](#add-windows) · [A mod](#add-mod) · [Extras](#add-extras) · [From a terminal](#terminal) |
 | **🗂️ [Tidy up](#tidy)** | [Make a folder](#folder) · [Rename or delete a folder](#folder-edit) · [Rename a game](#rename) · [Put two games together](#together) · [Collections](#collections) |
 | **🎨 [Make it pretty](#pretty)** | [Covers and logos](#covers) · [Screenshots](#screenshots) · [The About text](#about) · [Change the look](#look) |
 | **🔧 [Repair and update](#repair)** | [Repair a game](#verify) · [Update a game](#update-game) · [Go back to an earlier save](#saves) · [Take a game off the shelf](#off-shelf) · [Get it back](#trash) · [Update Steam-Fan](#update-app) · [Update the server](#update-server) |
@@ -110,7 +110,7 @@ It worked when it says *This PC is paired and can do everything*. The code works
 Done. That PC sees your library with its pictures, downloads and plays. It can also choose its own covers, names, texts, mods and emulators: only that PC sees them. The code stays the same, so it works for the next PC too.
 
 > [!IMPORTANT]
-> A guest's saves are **only on that PC**. And a game that says *only for Linux* needs its [Windows version](#add-windows) first.
+> A guest's saves are **only on that PC**. And a game that says *no program for this system* needs its [Windows program](#add-windows) first.
 
 <a id="switch"></a>
 
@@ -242,8 +242,10 @@ Touch controls and more: [EMULATORS.md](EMULATORS.md#steam-link-phone-tablet-tv)
 ### ⭐ A game
 
 1. Drop the download (zip, 7z, rar) or a folder onto the window. Or press **Add game → Choose files…**
-2. Pick what it is: **Fan game**, **Non-Steam game**, **Recomp** or **Emulator game**.
-3. Check the group and the name, and press **Add to shelf**.
+2. Steam-Fan looks inside: what it is, its name, and the group where games like it are. Check them. Isn't the group clear? Then it asks.
+3. Press **Add to shelf**. It's unpacked, and adverts, web links and other clutter stay out.
+
+🔒 **It needs a password?** Type it in. Without it, the game goes onto the shelf **packed**: it can be downloaded, not played.
 
 💡 Drop it **onto a folder** in the sidebar, and the group is filled in already.
 
@@ -285,17 +287,17 @@ Every other PC now plays it right away, without setup, game files or keys.
 
 <a id="add-windows"></a>
 
-### 🪟 The Windows version of a recomp
+### 💻 A program for another system
 
 ![The shelf keeps the game's big files once, with a small program for Linux and one for Windows](pictures/windows.svg)
 
-1. Get the project's **Windows download**. Use the same version as your Linux one.
-2. Open the game, find **Windows version** and press **Add a file…** (or **Add a folder…**).
-3. Look at the label:
-   - 🟢 **ready to play:** nothing left to do.
-   - 🟡 **not set up yet:** each Windows PC builds the game's code itself at the first start. Press **Set up** or **Prepare** there and wait a few minutes.
+1. Get the project's download for **Windows**, **Linux** or a **Mac**. Use the same version as the one you have.
+2. Open the game and press **＋ Add program…** under **Programs**. An `.exe`, `.AppImage`, `.dmg` or zip: Steam-Fan sees which system it's for.
+3. Look at its line:
+   - 🟢 **ready:** nothing left to do.
+   - 🟡 **needs setup:** each PC with that system builds the game's code itself at the first start. Press **Set up** or **Prepare** there and wait a few minutes.
 
-The game's own files are **not copied again**. Linux PCs keep getting the Linux program and notice nothing.
+The game's own files are **not copied again**. Every PC gets its own system's program and notices nothing of the others.
 
 💡 To spare everyone the wait, start it once on a hard-paired Windows PC, then press **Put the finished game on the shelf**.
 
@@ -319,6 +321,16 @@ The game's own files are **not copied again**. Linux PCs keep getting the Linux 
 2. Choose files or a folder, check the kind beside each one, and press **Add**.
 
 They're kept with the game, on the shelf only. **Download** puts one into this PC's Downloads 🟩.
+
+<a id="terminal"></a>
+
+### ⌨️ All of it from a terminal
+
+```bash
+steam-fan add ~/Downloads/*.zip --dry-run
+```
+
+Shows what each one is and where it would go. Without `--dry-run` they're added, with **%, size and speed**, here and in Steam-Fan's window. [Every command](GUIDE.md#terminal)
 
 <p align="right"><a href="#index">⬆️ Index</a></p>
 
@@ -358,7 +370,7 @@ Saves, pictures and the play time in Steam stay. 🎟️ A guest's name for it i
 
 Drag one cover onto the other, then choose:
 
-- **Versions of one game:** one page, one Steam entry, and you pick the version to play.
+- **Versions of one game:** one tile, and you pick the version to play. Recomps stay in their own folders, with their own Steam entry; other games share one.
 - **A folder with both:** they stay two games, side by side.
 
 Did Steam-Fan take different games for versions? Press **Different games?** on the page. The other way round: **Versions of one game?**

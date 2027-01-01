@@ -50,7 +50,7 @@ crates/core      the library: no window code, all tested
   recomps.rs       recompiled console games: how they start, which of their files are saves, the finished game on the shelf
   recomp_update.rs a newer version of a recomp takes the old one's place, and what was set up stays
   kept.rs          a game's Extras: files kept with it on the shelf that it doesn't use
-  windows.rs       the Windows version of a Linux game, beside it on the shelf
+  programs.rs      a game's programs: its own, and the ones for other systems beside it on the shelf
   mods.rs          mods kept with their game: where they go, checking them, adding, removing, each PC's copy
   mods/            sonic_world.rs: what each Sonic World version loads, and its lists
   transfer.rs      copying that resumes and skips identical files

@@ -18,6 +18,8 @@
   let common = $state("");
   let chose = false; // picked by hand: no more guessing
   let decided = false; // kind and group come from the first file found
+  let likely = $state([]); // folders it may belong in, the likeliest first
+  let placed = $state(""); // the folder that was picked by itself
 
   const kinds = [
     { id: "Fan", label: "Fan game", key: "fan", help: "Made by fans: Sonic, Mario, Kirby…" },
@@ -25,7 +27,10 @@
     { id: "Recomp", label: "Recomp", key: "recomp", help: "A console game made into a PC program" },
     { id: "Rom", label: "Emulator game", key: "rom", help: "A game for Wii, Wii U, Switch…" },
   ];
-  const suggestions = $derived(groups[kinds.find((k) => k.id === kind)?.key] ?? []);
+  const suggestions = $derived.by(() => {
+    const all = groups[kinds.find((k) => k.id === kind)?.key] ?? [];
+    return kind === ready[0]?.found.kind ? [...new Set([...likely, ...all])] : all;
+  });
   // games already in the chosen group (right in it, not in a folder inside it)
   const inGroup = $derived(
     games.filter((g) => {
@@ -98,7 +103,10 @@
       if (!decided) {
         decided = true;
         kind = f.kind;
-        group = f.kind === "Rom" ? f.system : "";
+        // where games like it are on the shelf; when that isn't clear it's asked (the likely ones first)
+        likely = f.belongs?.likely ?? [];
+        group = f.belongs ? (f.belongs.sure ? f.belongs.group : "") : f.kind === "Rom" ? f.system : "";
+        placed = group;
         // a game for the folder it was dropped on (an emulator game only to a folder of its own system)
         if (into && f.kind !== "Rom" && into.kind !== "Rom") {
           kind = into.kind;
@@ -118,7 +126,7 @@
   async function addPaths(ps) {
     error = "";
     const fresh = (Array.isArray(ps) ? ps : [ps]).filter((p) => p && !items.some((i) => i.source === p));
-    for (const p of fresh) items.push({ source: p, found: null, name: "", version: "", error: "", looking: true });
+    for (const p of fresh) items.push({ source: p, found: null, name: "", version: "", password: "", error: "", looking: true });
     // one after another (they may be big), while the window stays usable
     for (const p of fresh) {
       const it = items.find((i) => i.source === p);
@@ -136,7 +144,7 @@
     sending = true;
     try {
       // each its own job: they run side by side, a few at a time; the rest wait in line
-      for (const it of ready) await api.importPlace(it.found.source, kind, group.trim(), nameOf(it), versionOf(it));
+      for (const it of ready) await api.importPlace(it.found.source, kind, group.trim(), nameOf(it), versionOf(it), it.password.trim());
       onclose();
     } catch (e) {
       error = String(e);
@@ -188,7 +196,7 @@
             <span class="ic">{found.is_archive ? "🗜" : "📁"}</span>
             <div>
               <div class="mono">{found.source}</div>
-              <div class="faint">{found.files} files · {human(found.size)}{found.is_archive ? " · unpacked onto the shelf" : " · copied onto the shelf"}</div>
+              <div class="faint">{#if found.files}{found.files} files · {/if}{human(found.size)}{found.packed && !one.password ? " · goes onto the shelf packed" : found.is_archive || found.inner ? " · unpacked onto the shelf" : " · copied onto the shelf"}</div>
               {#if found.inner}<div class="faint">Holds another archive, <span class="mono">{found.inner}</span>: it's unpacked too.</div>{/if}
             </div>
             <button class="btn small ghost" onclick={async () => addPaths(await pickFile({ archives: true, multiple: true }))} title="Add more downloads with this one">＋ More</button>
@@ -218,6 +226,11 @@
           {/if}
           <datalist id="titles">{#each titles as t}<option value={t}></option>{/each}</datalist>
         </div>
+        {#if placed && group === placed}
+          <p class="faint small">Steam-Fan picked this folder: games like it are there. Change it if it's wrong.</p>
+        {:else if ready.length && !group.trim() && likely.length}
+          <p class="warn small">It isn't clear where this belongs: pick a folder, or type a new one.</p>
+        {/if}
         {#if suggestions.length}
           <div class="chips">
             {#each suggestions.slice(0, 14) as s}
@@ -241,11 +254,21 @@
           {#if problems[0]}<p class="warn small">{problems[0]}</p>{/if}
           <p class="faint small">Goes to <span class="mono">{target(one)}</span></p>
 
+          {#if found.packed}
+            <p class="warn small">{found.locked ? "This archive needs a password." : "This archive can't be opened: it's damaged, or it needs a password."} Without it, it goes onto the shelf as it is: it can be downloaded from there, not played.</p>
+            <label class="field">
+              <span>Password <i class="faint">(if you have it)</i></span>
+              <input class="input" bind:value={one.password} autocomplete="off" />
+            </label>
+          {/if}
+          {#if found.clutter?.length && (!found.packed || one.password)}
+            <p class="faint small" title={found.clutter.join("\n")}>Left out, not part of the game: {found.clutter.slice(0, 3).map(file).join(", ")}{found.clutter.length > 3 ? ` and ${found.clutter.length - 3} more` : ""}{found.clutter_size ? ` (${human(found.clutter_size)})` : ""}. Your download stays as it is.</p>
+          {/if}
           {#if found.found.length}
             <p class="muted small">{kind === "Rom" ? "Game file" : "Program"} found: <span class="mono">{found.found.join(", ")}</span></p>
           {:else if found.inner}
             <p class="muted small">The program is probably in <span class="mono">{found.inner}</span> (too big to look into first). If it isn't, the game goes on the shelf as it is.</p>
-          {:else}
+          {:else if !found.packed}
             <p class="warn small">No program or game file found inside. It can still go on the shelf, but won't be playable until there is one.</p>
           {/if}
         {:else}
@@ -278,7 +301,7 @@
                 <div class="what">
                   <div class="mono ell" title={it.source}>{file(it.source)}</div>
                   <div class="faint ell">
-                    {#if it.looking}looking inside…{:else if it.found}{human(it.found.size)} · {it.found.files} files{#if !it.found.found.length && !it.found.inner} · <span class="warn">no program found</span>{/if}{:else}couldn't be read{/if}
+                    {#if it.looking}looking inside…{:else if it.found}{human(it.found.size)} · {it.found.files} files{#if it.found.packed} · <span class="warn">stays packed{it.found.locked ? " (password)" : ""}</span>{:else if !it.found.found.length && !it.found.inner} · <span class="warn">no program found</span>{/if}{:else}couldn't be read{/if}
                   </div>
                 </div>
                 {#if it.found}

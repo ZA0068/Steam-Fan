@@ -17,7 +17,7 @@ use crate::transfer::{Cancel, Progress};
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -314,7 +314,7 @@ pub fn builds(cfg: &Config) -> Builds {
 
 /// Send this PC's server program to the server, which starts it in place of its own, and wait
 /// until it answers with it. Returns what the server runs then.
-pub fn update_server(cfg: &Config, status: &mut dyn FnMut(&str)) -> Result<Build> {
+pub fn update_server(cfg: &Config, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<Build> {
     let s = require(cfg)?;
     let (program, here) = program_here().context("this PC has no server program to send: install.sh builds one (or scripts/build-server.sh)")?;
     let before = health_of(&s.base)?;
@@ -325,7 +325,7 @@ pub fn update_server(cfg: &Config, status: &mut dyn FnMut(&str)) -> Result<Build
         return Ok(before);
     }
     status("Sending the new server program");
-    s.upload::<Build>("/server-update", &program, &Cancel::default(), &mut |_| {})?;
+    s.upload::<Build>("/server-update", &program, &Cancel::default(), cb)?;
     status("Waiting for the server to start again");
     let t0 = Instant::now();
     std::thread::sleep(Duration::from_secs(2));
@@ -671,6 +671,30 @@ impl Server {
     }
 }
 
+/// Something the server is busy with.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ServerJob {
+    pub id: u64,
+    pub title: String,
+    pub waiting: bool,
+    pub status: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub fraction: Option<f32>,
+    pub done: bool,
+}
+
+/// What the server is busy with, for every PC.
+pub fn jobs(cfg: &Config) -> Result<Vec<ServerJob>> {
+    require(cfg)?.get_json("/jobs")
+}
+
+pub fn job_cancel(cfg: &Config, id: u64) -> Result<()> {
+    let _: bool = require(cfg)?.post("/job/cancel", serde_json::json!({ "id": id }))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- games that update themselves
 
 fn require_game_updates(cfg: &Config) -> Result<Server> {
@@ -749,24 +773,24 @@ pub(crate) fn recomp_send(cfg: &Config, g: &Game, files: crate::folder_stream::S
     s.upload_from(&format!("/recomp?id={}{}", q(&g.id), system(cfg)), files, size, cancel, cb)
 }
 
-// ---------------------------------------------------------------- Windows versions
+// ---------------------------------------------------------------- programs for other systems
 
-/// A Windows PC says so: the server puts a game's Windows version together with the files both
-/// systems use (`windows`). An older server doesn't look at it.
+/// A PC says what it runs: the server puts its program of a game together with the files they all
+/// use (`programs`). An older server knows only Windows, and doesn't look at the others.
 fn system(cfg: &Config) -> String {
-    if crate::windows::here(cfg) { format!("&system={}", crate::windows::SYSTEM) } else { String::new() }
+    if cfg.server_mode() { format!("&system={}", crate::programs::System::here().key()) } else { String::new() }
 }
 
-fn windows_ready(cfg: &Config) -> Result<Server> {
-    if !server_can(cfg, crate::windows::FEATURE)? {
-        bail!("Steam-Fan-Server on the NAS is older than Windows versions: press Update server (Settings › Steam-Fan-Server) first");
+fn programs_ready(cfg: &Config) -> Result<Server> {
+    if !server_can(cfg, crate::programs::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than this: press Update server (Settings › Steam-Fan-Server) first");
     }
     require(cfg)
 }
 
-/// A game's Windows version on the server's shelf.
-pub fn windows(cfg: &Config, g: &Game) -> Result<crate::windows::State> {
-    windows_ready(cfg)?.get_json(&format!("/windows?id={}", q(&g.id)))
+/// A game's programs on the server's shelf.
+pub fn programs(cfg: &Config, g: &Game) -> Result<crate::programs::State> {
+    programs_ready(cfg)?.get_json(&format!("/programs?id={}", q(&g.id)))
 }
 
 /// The files in the game's own folder there, whatever this PC runs.
@@ -774,13 +798,13 @@ pub(crate) fn own_files(cfg: &Config, g: &Game) -> Result<Vec<FileEntry>> {
     Ok(require(cfg)?.get_json::<RemoteManifest>(&format!("/manifest?id={}", q(&g.id)))?.files)
 }
 
-pub(crate) fn windows_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+pub(crate) fn program_send(cfg: &Config, g: &Game, sys: crate::programs::System, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<String> {
     let size = files.len();
-    for_big(cfg)?.upload_from(&format!("/windows?id={}", q(&g.id)), files, size, cancel, cb)
+    for_big(cfg)?.upload_from(&format!("/programs?id={}&system={}", q(&g.id), sys.key()), files, size, cancel, cb)
 }
 
-pub(crate) fn windows_remove(cfg: &Config, g: &Game) -> Result<String> {
-    windows_ready(cfg)?.post("/windows/remove", serde_json::json!({ "id": g.id }))
+pub(crate) fn program_remove(cfg: &Config, g: &Game, sys: crate::programs::System) -> Result<String> {
+    programs_ready(cfg)?.post("/programs/remove", serde_json::json!({ "id": g.id, "system": sys.key() }))
 }
 
 // ---------------------------------------------------------------- mods
@@ -867,6 +891,32 @@ pub fn kept_remove(cfg: &Config, g: &Game, key: &str) -> Result<String> {
 
 pub fn kept_sort(cfg: &Config, g: &Game, key: &str, place: crate::kept::Place) -> Result<String> {
     kept_ready(cfg)?.post("/kept/sort", serde_json::json!({ "id": g.id, "key": key, "place": place.folder() }))
+}
+
+pub fn kept_rename(cfg: &Config, g: &Game, key: &str, name: &str) -> Result<String> {
+    game_files_ready(cfg)?.post("/kept/rename", serde_json::json!({ "id": g.id, "key": key, "name": name }))
+}
+
+/// Can the server change single files of a game, and rename its extras?
+pub fn game_files_ready(cfg: &Config) -> Result<Server> {
+    if !server_can(cfg, crate::game_files::FEATURE)? {
+        bail!("Steam-Fan-Server on the NAS is older than this: press Update server (Settings › Steam-Fan-Server), or run: steam-fan server update");
+    }
+    require(cfg)
+}
+
+/// Send files that go into a game's folder on the shelf.
+pub fn game_files_send(cfg: &Config, g: &Game, files: crate::folder_stream::Sender, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+    let size = files.len();
+    for_big(cfg)?.upload_from(&format!("/game-files?id={}", q(&g.id)), files, size, cancel, cb)
+}
+
+pub fn game_files_remove(cfg: &Config, g: &Game, rels: &[String]) -> Result<String> {
+    game_files_ready(cfg)?.post("/game-files/remove", serde_json::json!({ "id": g.id, "files": rels }))
+}
+
+pub fn game_files_rename(cfg: &Config, g: &Game, rel: &str, new: &str) -> Result<String> {
+    game_files_ready(cfg)?.post("/game-files/rename", serde_json::json!({ "id": g.id, "file": rel, "name": new }))
 }
 
 /// The files of one.
@@ -1026,7 +1076,10 @@ struct Snapshot {
     /// The folders on the shelf, empty ones too (`fangames/Sonic/Classic`).
     #[serde(default)]
     folders: Vec<String>,
-    /// The programs of the Windows versions, by the game's id.
+    /// The programs for other systems than the game's own, by its id. (`windows`: all an older server
+    /// knows.)
+    #[serde(default)]
+    programs: HashMap<String, BTreeMap<crate::programs::System, String>>,
     #[serde(default)]
     windows: HashMap<String, String>,
 }
@@ -1042,15 +1095,15 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
         eprintln!("changes kept on this PC weren't all sent: {e:#}");
     }
     let mut snap: Snapshot = s.get_json("/snapshot")?;
-    if crate::windows::here(cfg) {
-        // here that's the game: a Windows one. When the shelf has none any more, a copy on this PC
-        // still plays.
-        let known = db.programs()?;
-        for g in snap.games.iter_mut().filter(|g| g.platform == crate::Platform::Linux) {
-            let ours = || known.get(&g.id).filter(|(p, on)| *on == crate::Platform::Windows && !p.is_empty() && g.local_path(cfg).join(p).is_file()).map(|(p, _)| p.clone());
-            if let Some(p) = snap.windows.remove(&g.id).or_else(ours) {
-                (g.program, g.platform) = (p, crate::Platform::Windows);
-            }
+    // the program this PC starts: the game's own, or its own system's beside it
+    let known = db.programs()?;
+    for g in snap.games.iter_mut().filter(|g| g.kind.is_program()) {
+        let mut beside = snap.programs.remove(&g.id).unwrap_or_default();
+        if let Some(p) = snap.windows.remove(&g.id) {
+            beside.insert(crate::programs::System::Windows, p);
+        }
+        if let Some((p, on)) = crate::programs::here_it_is(cfg, g, &beside, known.get(&g.id)) {
+            (g.program, g.platform) = (p, on);
         }
     }
     for g in &snap.games {
@@ -1061,7 +1114,7 @@ pub fn refresh(cfg: &Config, db: &mut Db) -> Result<crate::library::RefreshRepor
     }
     let n = snap.games.len();
     let mut groups = HashMap::new();
-    groups.insert("server".to_string(), GroupScan { path: "server".into(), mtime: 0, subgroups: vec![], games: snap.games.clone(), folders: snap.folders.clone() });
+    groups.insert("server".to_string(), GroupScan { path: "server".into(), mtime: 0, form: crate::shelf::FORM, subgroups: vec![], games: snap.games.clone(), folders: snap.folders.clone() });
     db.save_groups(&groups)?;
     // info, and which pictures and screenshots each entry has
     for t in crate::library::titles(snap.games) {
@@ -1451,8 +1504,8 @@ pub fn one_file(cfg: &Config, g: &Game, f: &FileEntry, to: &Path) -> Result<()> 
 /// Copy a game from the server to this PC: only missing or changed files, each checked
 /// against its checksum when the server has one.
 pub fn install(cfg: &Config, db: &Db, g: &Game, cancel: &Cancel, cb: &mut dyn FnMut(&Progress)) -> Result<()> {
-    if g.kind.is_program() && !g.program.is_empty() && !crate::windows::plays(g) {
-        bail!("{} can't be played on this PC yet: {}", g.name, crate::windows::NONE_YET);
+    if g.kind.is_program() && !g.program.is_empty() && !crate::programs::plays(g) {
+        bail!("{} can't be played on this PC yet: {}", g.name, crate::programs::NONE_YET);
     }
     let s = for_big(cfg)?;
     let m = manifest_from(&s, cfg, g)?;
@@ -2023,7 +2076,7 @@ fn nearby(s: &Server) -> bool {
 /// On the home network an archive is unpacked here (much quicker than on the NAS) and its files
 /// are sent; the server writes them straight into their place. A folder is sent the same way.
 /// From outside, or with an older server, the archive itself goes and the server unpacks it.
-pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind, group: &str, name: &str, version: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
+pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind, group: &str, name: &str, version: &str, password: &str, cancel: &Cancel, status: &mut dyn FnMut(&str), cb: &mut dyn FnMut(&Progress)) -> Result<String> {
     if kind == crate::shelf::Kind::Recomp {
         recomps_ready(cfg)?;
     }
@@ -2032,26 +2085,34 @@ pub fn import(cfg: &Config, db: &mut Db, source: &Path, kind: crate::shelf::Kind
     struct Sent {
         job: u64,
     }
+    // (one with a password is opened here: the password stays on this PC)
     let as_files = server_knows(cfg, "import-files")
-        && (source.is_dir() || (crate::import::is_archive(source) && nearby(&s) && crate::import::room_to_unpack(source)));
+        && (source.is_dir() || (crate::import::is_archive(source) && (!password.is_empty() || (nearby(&s) && crate::import::room_to_unpack(source)))));
     if as_files {
-        let unpacked = if source.is_dir() {
-            None
-        } else {
-            status("unpacking on this PC");
-            Some(crate::import::unpack_with(source, cancel, cb)?)
+        let (got, out) = crate::import::ready(cfg, source, kind, password, None, cancel, &mut |s| status(if s == "unpacking" { "unpacking on this PC" } else { s }), cb)?;
+        let root = got.root().to_path_buf();
+        let files = match got.packed() {
+            Some(why) => {
+                status(&format!("{why}: it goes onto the shelf packed"));
+                crate::folder_stream::Sender::one(&root, &root.file_name().context("no file name")?.to_string_lossy())?
+            }
+            None => {
+                let recomp = crate::recomps::stays_here(&root);
+                crate::folder_stream::Sender::part(&root, "", &|rel| recomp(rel) || out.iter().any(|o| rel == Path::new(o)))?
+            }
         };
-        let root = unpacked.as_ref().map_or_else(|| source.to_path_buf(), |u| u.root.clone());
-        let files = crate::folder_stream::Sender::part(&root, "", &crate::recomps::stays_here(&root))?;
         let size = files.len();
         let path = format!("/import-files?kind={}&group={}&name={}&version={}", kind.prefix(), q(group), q(name), q(version));
         status("sending the files to the server");
         let st: Result<Sent> = s.upload_from(&path, files, size, cancel, cb);
         // the unpacked copy here isn't needed any more, whatever happened
-        drop(unpacked);
+        drop(got);
         let msg = s.wait(st?.job, cancel, status, cb)?;
         read_added(cfg, db, status)?;
         return Ok(msg);
+    }
+    if !password.is_empty() {
+        bail!("Steam-Fan-Server is too old to take an archive with a password: update it first (steam-fan server update)");
     }
     // a folder travels as a zip
     let tmp;
@@ -2414,7 +2475,7 @@ mod tests {
         forget();
         let game = |n: &str| Game {
             id: format!("recomp:Zelda/{n}"), kind: crate::shelf::Kind::Recomp, rel: format!("Zelda/{n}"), system: String::new(), name: n.into(), version: String::new(),
-            group: "Zelda".into(), program: "game.exe".into(), platform: crate::Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+            group: "Zelda".into(), program: "game.exe".into(), platform: crate::Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0, packed: false,
         };
         const DATE: i64 = 1_700_000_000;
         let known = |n: &str| {

@@ -205,7 +205,8 @@
   }
   const shown = () => !document.hidden && poll(true);
 
-  const game = $derived(lib.games.find((g) => g.id === selected) ?? null);
+  // (a game only shown in another one's version list has its own page too)
+  const game = $derived(lib.games.find((g) => g.id === selected) ?? lib.listed?.find((g) => g.id === selected) ?? null);
 
   const titles = { all: "Library", pc: "On this PC", tags: "Collections", Fan: "Fan games", NonSteam: "Non-Steam games", Recomp: "Recomps", Rom: "Emulator games", Steam: "Steam archive" };
   // soft groups: every collection name in use

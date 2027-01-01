@@ -4,21 +4,26 @@
 //!
 //! Heavy work (adding games, downloads, copies, checks) waits in line: a few at once
 //! (`queue::AT_ONCE`), the rest start by themselves when one finishes.
+//!
+//! What another Steam-Fan on this PC does (a command in a terminal) is in the list too, with its
+//! own Stop, and the window's jobs are told to the others (`running`).
 
 use serde::Serialize;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use steam_fan_core::queue::{self, Line};
+use steam_fan_core::running::{self, Work};
 use steam_fan_core::transfer::{self, Cancel, Progress, Speed};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct JobView {
     pub id: u64,
     pub title: String,
     /// What it does ("add", "copy", "read", "steam", …): the window keeps only the buttons
     /// that would get in its way waiting.
-    pub what: &'static str,
+    pub what: Cow<'static, str>,
     /// The game or version it works on.
     pub game: Option<String>,
     /// In line: not started yet.
@@ -33,6 +38,52 @@ pub struct JobView {
     pub done: bool,
     pub error: Option<String>,
     pub result: Option<String>,
+    /// Started in a terminal, not in this window.
+    pub outside: bool,
+}
+
+impl From<Work> for JobView {
+    fn from(w: Work) -> JobView {
+        JobView {
+            id: w.id,
+            title: w.title,
+            what: w.what.into(),
+            game: w.game,
+            waiting: w.waiting,
+            status: w.status,
+            done_bytes: w.done_bytes,
+            total_bytes: w.total_bytes,
+            speed: w.speed,
+            time_left: w.time_left,
+            fraction: w.fraction,
+            done: w.done,
+            error: w.error,
+            result: w.result,
+            outside: true,
+        }
+    }
+}
+
+/// The window's jobs for the others on this PC. (What's long finished isn't news.)
+fn told(list: &[JobView]) -> Vec<Work> {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let work = |j: &JobView| Work {
+        id: running::id_of(j.id),
+        by: "window".into(),
+        title: j.title.clone(),
+        what: j.what.to_string(),
+        game: j.game.clone(),
+        waiting: j.waiting,
+        status: j.status.clone(),
+        done_bytes: j.done_bytes,
+        total_bytes: j.total_bytes,
+        speed: j.speed,
+        time_left: j.time_left,
+        fraction: j.fraction,
+        at,
+        ..Default::default()
+    };
+    list.iter().filter(|j| !j.done).map(work).collect()
 }
 
 /// What a job is, for the window and the line.
@@ -58,11 +109,13 @@ pub struct Jobs {
     list: Arc<Mutex<Vec<JobView>>>,
     cancels: Mutex<Vec<(u64, Cancel)>>,
     line: Arc<Line>,
+    /// What other Steam-Fans on this PC do.
+    others: Arc<Mutex<Vec<JobView>>>,
 }
 
 impl Default for Jobs {
     fn default() -> Self {
-        Jobs { next: AtomicU64::new(0), list: Arc::default(), cancels: Mutex::default(), line: Line::new(queue::AT_ONCE) }
+        Jobs { next: AtomicU64::new(0), list: Arc::default(), cancels: Mutex::default(), line: Line::new(queue::AT_ONCE), others: Arc::default() }
     }
 }
 
@@ -71,10 +124,24 @@ impl Default for Jobs {
 pub struct Ctx {
     id: u64,
     list: Arc<Mutex<Vec<JobView>>>,
+    others: Arc<Mutex<Vec<JobView>>>,
     handle: AppHandle,
     pub cancel: Cancel,
     last: Arc<Mutex<std::time::Instant>>,
     speed: Arc<Mutex<Speed>>,
+}
+
+/// The jobs as they are now, to the window and the tray (which shows them while the window is closed).
+fn show(handle: &AppHandle, list: &Mutex<Vec<JobView>>, others: &Mutex<Vec<JobView>>, force: bool) {
+    let all = together(list, others);
+    crate::tray::jobs(handle, &all, force);
+    let _ = handle.emit("jobs", all);
+}
+
+fn together(list: &Mutex<Vec<JobView>>, others: &Mutex<Vec<JobView>>) -> Vec<JobView> {
+    let mut all = list.lock().unwrap().clone();
+    all.extend(others.lock().unwrap().iter().cloned());
+    all
 }
 
 impl Ctx {
@@ -88,10 +155,7 @@ impl Ctx {
         let mut last = self.last.lock().unwrap();
         if force || last.elapsed().as_millis() > 120 {
             *last = std::time::Instant::now();
-            let list = self.list.lock().unwrap().clone();
-            // the tray shows it too: there while the window is closed
-            crate::tray::jobs(&self.handle, &list, force);
-            let _ = self.handle.emit("jobs", list);
+            show(&self.handle, &self.list, &self.others, force);
         }
     }
     pub fn status(&self, s: &str) {
@@ -136,7 +200,7 @@ impl Jobs {
             l.push(JobView {
                 id,
                 title: title.to_string(),
-                what: on.what,
+                what: on.what.into(),
                 game: on.game,
                 waiting: on.heavy,
                 status: if on.heavy { "waiting in line".into() } else { String::new() },
@@ -152,14 +216,13 @@ impl Jobs {
         let ctx = Ctx {
             id,
             list: self.list.clone(),
+            others: self.others.clone(),
             handle: handle.clone(),
             cancel,
             last: Arc::new(Mutex::new(std::time::Instant::now())),
             speed: Arc::default(),
         };
-        let list = self.list.lock().unwrap().clone();
-        crate::tray::jobs(handle, &list, true);
-        let _ = handle.emit("jobs", list);
+        show(handle, &self.list, &self.others, true);
         let line = on.heavy.then(|| self.line.clone());
         std::thread::spawn(move || {
             let turn = match &line {
@@ -209,7 +272,37 @@ impl Jobs {
     }
 
     pub fn list(&self) -> Vec<JobView> {
-        self.list.lock().unwrap().clone()
+        together(&self.list, &self.others)
+    }
+
+    /// Follow what the other Steam-Fans on this PC do, and tell them what this one does.
+    pub fn follow(&self, handle: AppHandle) {
+        let (list, others) = (self.list.clone(), self.others.clone());
+        std::thread::spawn(move || {
+            let mut said: Vec<Work> = vec![];
+            loop {
+                let now = told(&list.lock().unwrap());
+                if now != said {
+                    running::publish(&now);
+                    said = now;
+                }
+                for n in running::stops_for_me() {
+                    handle.state::<crate::App>().jobs.cancel(n);
+                }
+                let fresh: Vec<JobView> = running::others().into_iter().map(Into::into).collect();
+                let was = std::mem::replace(&mut *others.lock().unwrap(), fresh.clone());
+                if was != fresh {
+                    let ended = |j: &&JobView| j.done && !was.iter().any(|w| w.id == j.id && w.done);
+                    let some_ended = fresh.iter().any(|j| ended(&j));
+                    show(&handle, &list, &others, some_ended || was.len() != fresh.len());
+                    // it may have added or removed a game
+                    if some_ended {
+                        let _ = handle.emit("library-changed", ());
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+        });
     }
 
     /// Is work of this kind going on?
@@ -220,6 +313,8 @@ impl Jobs {
     pub fn cancel(&self, id: u64) {
         if let Some((_, c)) = self.cancels.lock().unwrap().iter().find(|(i, _)| *i == id) {
             c.cancel();
+        } else if self.others.lock().unwrap().iter().any(|j| j.id == id && !j.done) {
+            running::stop(id);
         }
     }
 }

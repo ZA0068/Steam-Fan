@@ -362,6 +362,40 @@ pub fn sort(cfg: &Config, g: &Game, key: &str, place: Place) -> Result<String> {
     Ok(format!("{name} is under {} now", place.folder()))
 }
 
+/// Another name for one (its kind stays: `sort` changes that).
+pub fn rename(cfg: &Config, db: &Db, g: &Game, key: &str, name: &str) -> Result<String> {
+    can(g)?;
+    let said = if cfg.server_mode() { crate::remote::kept_rename(cfg, g, key, name)? } else { rename_here(cfg, g, key, name)? };
+    db.log(&g.id, &said);
+    Ok(said)
+}
+
+/// The shelf's part of `rename`.
+pub fn rename_here(cfg: &Config, g: &Game, key: &str, name: &str) -> Result<String> {
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let at = there(cfg, g, key)?;
+    let (place, old) = split_key(key)?;
+    if name.contains(['/', '\\']) {
+        bail!("only a name, without a folder");
+    }
+    let mut new = shelf_name(Path::new(name.trim()))?;
+    // (an ending that was left out stays: `update 1.2` for `game.nsp` is `update 1.2.nsp`)
+    if at.is_file() {
+        let end = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+        if let Some(e) = Path::new(old).extension().filter(|_| end(&new) != end(old)) {
+            new = format!("{new}.{}", e.to_string_lossy());
+        }
+    }
+    if new == old {
+        return Ok(format!("{old} has that name already"));
+    }
+    if !new.eq_ignore_ascii_case(old) {
+        not_twice(&on_shelf(cfg, g)?, g, &new)?;
+    }
+    crate::library::move_path(&at, &dir(cfg, g).join(place.folder()).join(&new))?;
+    Ok(format!("{old} is called {new} now"))
+}
+
 // ---------------------------------------------------------------- a PC's part
 
 fn state(cfg: &Config, g: &Game) -> Result<State> {

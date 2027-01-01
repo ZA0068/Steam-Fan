@@ -41,7 +41,7 @@ pub fn launch(id: &str, command: &[String]) -> i32 {
     }
 
     // nothing to start (a game still packed): say so before copying it
-    if let Some(why) = launch::rom_unstartable(&cfg, &g) {
+    if let Some(why) = launch::unstartable(&cfg, &g) {
         return show_error(&format!("Can't start {}", g.name), &why);
     }
 

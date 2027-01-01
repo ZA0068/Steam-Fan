@@ -120,6 +120,8 @@ impl Db {
                 g.platform = *plat;
             }
             g.built = built.get(&g.id).copied().unwrap_or(0);
+            // (something to start was found after all: it isn't only an archive)
+            g.packed &= g.program.is_empty();
         }
         all.sort_by(|a, b| (a.kind, a.group.to_lowercase(), a.name.to_lowercase()).cmp(&(b.kind, b.group.to_lowercase(), b.name.to_lowercase())));
         Ok(all)

@@ -45,7 +45,7 @@ export const api = {
   artHere: (id) => call("art_here", { id }),
   artRemove: (id, art, version = null) => call("art_remove", { id, art, version }),
   importInspect: (path) => call("import_inspect", { path }),
-  importPlace: (source, kind, group, name, version = "") => call("import_place", { source, kind, group, name, version }),
+  importPlace: (source, kind, group, name, version = "", password = "") => call("import_place", { source, kind, group, name, version, password }),
   groups: () => call("groups"),
   infoSave: (id, info, version = null) => call("info_save", { id, info, version }),
   tagsSet: (id, tags) => call("tags_set", { id, tags }),
@@ -103,10 +103,10 @@ export const api = {
   extrasGet: (id) => call("extras_get", { id }),
   recompLook: (id) => call("recomp_look", { id }),
   recompSend: (id) => call("recomp_send", { id }),
-  // the Windows version of a Linux game, beside it on the shelf (null: it needs none)
-  windowsLook: (id) => call("windows_look", { id }),
-  windowsAdd: (id, source) => call("windows_add", { id, source }),
-  windowsRemove: (id) => call("windows_remove", { id }),
+  // a game's programs, one for each system (null: it's no game with programs)
+  programsLook: (id) => call("programs_look", { id }),
+  programsAdd: (id, source) => call("programs_add", { id, source }),
+  programsRemove: (id, system) => call("programs_remove", { id, system }),
   pageImages: (url) => call("page_images", { url }),
   screenshotsAddUrls: (id, urls, version = null) => call("screenshots_add_urls", { id, urls, version }),
   settings: () => call("settings"),
@@ -175,15 +175,21 @@ export async function onDrop(fn, onHover) {
   });
 }
 
-export async function pickFile({ images = false, archives = false, folder = false, multiple = false } = {}) {
+export async function pickFile({ images = false, archives = false, programs = false, folder = false, multiple = false } = {}) {
   // the demo (plain browser): made-up downloads, to try adding several at once
+  // (localStorage "mock-pick": another name for them)
+  const other = !inTauri && globalThis.localStorage?.getItem("mock-pick");
+  if (other && !images) return multiple ? [other] : other;
+  if (!inTauri && programs) return "/home/you/Downloads/Game-macOS.dmg";
   if (!inTauri) return images ? null : folder ? "/home/you/Downloads/Sonic Docs" : multiple ? ["/home/you/Downloads/Sonic Mugen V3.7z", "/home/you/Downloads/Sonic Mugen V4.7z"] : "/home/you/Downloads/Sonic Mugen V3.7z";
   const { open } = await import("@tauri-apps/plugin-dialog");
   const filters = images
     ? [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "webp", "ico", "bmp", "gif"] }]
     : archives
       ? [{ name: "Games and archives", extensions: ["zip", "7z", "rar", "tar", "gz", "xz", "zst", "exe", "iso", "wbfs", "rvz", "nsp", "xci", "wua", "wux", "appimage"] }]
-      : undefined;
+      : programs
+        ? [{ name: "Programs and archives", extensions: ["exe", "appimage", "AppImage", "x86_64", "dmg", "zip", "7z", "rar", "tar", "gz", "xz", "zst"] }, { name: "All files", extensions: ["*"] }]
+        : undefined;
   const r = await open({ directory: folder, multiple, filters });
   return r || null;
 }

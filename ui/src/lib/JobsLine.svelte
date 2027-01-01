@@ -13,6 +13,12 @@
     const f = running.filter((j) => j.fraction != null);
     return f.length ? Math.round((100 * f.reduce((a, j) => a + j.fraction, 0)) / f.length) : null;
   });
+  // and how many bytes of how many
+  const bytes = $derived.by(() => {
+    const b = running.filter((j) => j.total_bytes);
+    const sum = (k) => b.reduce((a, j) => a + j[k], 0);
+    return b.length ? `${human(sum("done_bytes")) || "0 MB"} of ${human(sum("total_bytes"))}` : "";
+  });
   const speed = $derived(running.reduce((a, j) => a + (jobsUi.still[j.id] ? 0 : (j.speed ?? 0)), 0));
   const summary = $derived.by(() => {
     const line = shown.line;
@@ -31,7 +37,7 @@
     title={jobsUi.min ? "Show the jobs" : "Make it small: one line, in the bottom bar"}>
     {#if running.length}<span class="spin"></span>{:else if failed.length}<span class="bad">⚠</span>{:else}<span class="good">✓</span>{/if}
     <span class="sum">{summary}</span>
-    {#if pct != null}<span class="pct">{pct}%{#if speed}{" · "}{human(speed)}/s{/if}</span>{/if}
+    {#if pct != null}<span class="pct">{pct}%{#if bytes}{" · "}{bytes}{/if}{#if speed}{" · "}{human(speed)}/s{/if}</span>{/if}
     <span class="chev" aria-hidden="true">{jobsUi.min ? "▴" : "▾"}</span>
     {#if jobsUi.min && pct != null}<span class="thin" style="width:{pct}%"></span>{/if}
   </button>
@@ -48,9 +54,9 @@
   .good { color: var(--good); }
   .thin { position: absolute; left: 0; bottom: 0; height: 2px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width .2s; }
   /* small, floating (a page without a bottom bar): a pill as wide as it needs */
-  .head.small { width: auto; max-width: 300px; border-radius: 99px; padding: 6px 14px; }
+  .head.small { width: auto; max-width: 380px; border-radius: 99px; padding: 6px 14px; }
   /* small, in the bottom bar: part of the bar */
-  .head.docked { width: auto; max-width: min(380px, 40vw); padding: 3px 12px; border-radius: 99px; background: var(--bg-2); box-shadow: none; backdrop-filter: none; font-size: 12px; }
+  .head.docked { width: auto; max-width: min(460px, 50vw); padding: 3px 12px; border-radius: 99px; background: var(--bg-2); box-shadow: none; backdrop-filter: none; font-size: 12px; }
   .spin { width: 11px; height: 11px; border: 2px solid var(--line-2); border-top-color: var(--accent); border-radius: 50%; animation: s .8s linear infinite; flex: none; }
   @keyframes s { to { transform: rotate(360deg); } }
 </style>

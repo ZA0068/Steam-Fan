@@ -764,7 +764,7 @@ impl Arriving {
 
 /// The path as it's on the disk already, whatever its capitals (Windows games, and the Windows
 /// PCs that get them, don't tell `Mods` from `mods`).
-fn as_on_disk(root: &Path, rel: &str) -> String {
+pub(crate) fn as_on_disk(root: &Path, rel: &str) -> String {
     let mut out = String::new();
     for part in rel.split('/') {
         let dir = root.join(&out);
@@ -1468,7 +1468,7 @@ mod tests {
                 buildid: String::new(),
                 installdir: String::new(),
                 size: 0,
-                built: 0,
+                built: 0, packed: false,
             }
         }
         fn srb2(&self) -> Game {

@@ -80,6 +80,8 @@ pub enum Platform {
     Windows,
     /// Native Linux program.
     Linux,
+    /// A Mac's. Only a Mac starts one; the shelf keeps it beside the game (`programs`).
+    Mac,
     /// Started by an emulator from the settings.
     Emulator,
     /// A real Steam game.
@@ -114,6 +116,10 @@ pub struct Game {
     /// When the program file was built (its date, Unix seconds): tells which version is newest.
     #[serde(default)]
     pub built: i64,
+    /// Its folder holds only an archive (one that couldn't be unpacked): it can be downloaded,
+    /// not played.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
 }
 
 impl Game {
@@ -305,9 +311,10 @@ pub fn is_program(name: &str) -> bool {
 }
 
 /// Many Linux programs have no file ending (`smm2recomp`, `Super3D`); a version number isn't one
-/// (but `libz.so.1` is a library).
+/// (but `libz.so.1` is a library, and `.7z` and `.3ds` are endings).
 pub fn no_ending(name: &str) -> bool {
-    !name.contains(".so.") && Path::new(name).extension().is_none_or(|x| x.to_string_lossy().starts_with(|c: char| c.is_ascii_digit()))
+    let low = name.to_lowercase();
+    !name.contains(".so.") && !crate::import::is_archive_name(&low) && ![".3ds", ".32x"].iter().any(|e| low.ends_with(e)) && Path::new(name).extension().is_none_or(|x| x.to_string_lossy().starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Is this file a Linux program, whatever it's called?
@@ -633,11 +640,106 @@ pub fn pick_program(game_path: &Path, game_name: &str) -> Option<(String, Platfo
 
 /// The Windows program in a folder, whatever else is in there.
 pub fn pick_windows_program(dir: &Path, game_name: &str) -> Option<String> {
-    if let Some(p) = crate::recomps::card(dir).and_then(|c| c.program(dir)).filter(|p| is_windows_program(p)) {
+    pick_program_for(dir, game_name, Platform::Windows)
+}
+
+/// The program for one system in a folder, whatever else is in there.
+pub fn pick_program_for(dir: &Path, game_name: &str, system: Platform) -> Option<String> {
+    if let Some(p) = crate::recomps::card(dir).and_then(|c| c.program_if(dir, |p| made_for(&dir.join(p)) == Some(system))) {
         return Some(p);
     }
-    let pool: Vec<_> = programs_in(dir).into_iter().filter(|(p, _)| is_windows_program(&p.to_string_lossy())).collect();
+    let pool: Vec<(PathBuf, u64)> = match system {
+        Platform::Windows => programs_in(dir).into_iter().filter(|(p, _)| is_windows_program(&p.to_string_lossy())).collect(),
+        Platform::Linux => {
+            let named: Vec<_> = programs_in(dir).into_iter().filter(|(p, _)| is_linux_program(&p.to_string_lossy())).collect();
+            if named.is_empty() { bare_programs(dir, is_native) } else { named }
+        }
+        Platform::Mac => {
+            let apps = mac_programs(dir);
+            if apps.is_empty() { bare_programs(dir, is_mac) } else { apps }
+        }
+        _ => return None,
+    };
     likeliest(dir, game_name, &pool)
+}
+
+/// Programs without a file ending, right inside a folder or else one folder deeper.
+fn bare_programs(dir: &Path, is: fn(&Path) -> bool) -> Vec<(PathBuf, u64)> {
+    let within = |d: &Path, items: &[Entry]| -> Vec<(PathBuf, u64)> {
+        let all = items.iter().filter(|e| e.is_file && no_ending(&e.name)).map(|e| d.join(&e.name)).filter(|p| is(p));
+        all.map(|p| (fs::metadata(&p).map_or(0, |m| m.len()), p)).map(|(n, p)| (p, n)).collect()
+    };
+    let items = listing(dir).unwrap_or_default();
+    let top = within(dir, &items);
+    if !top.is_empty() {
+        return top;
+    }
+    items.iter().filter(|e| e.is_dir).map(|e| dir.join(&e.name)).flat_map(|d| within(&d, &listing(&d).unwrap_or_default())).collect()
+}
+
+/// What a Mac starts: the program inside each `Game.app`, or a disk image (`.dmg`) with one in it.
+fn mac_programs(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let (mut apps, mut images) = (vec![], vec![]);
+    let mut walk = walkdir::WalkDir::new(dir).max_depth(4).into_iter();
+    while let Some(e) = walk.next() {
+        let Ok(e) = e else { continue };
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if e.file_type().is_dir() && name.ends_with(".app") {
+            walk.skip_current_dir();
+            apps.extend(in_app(e.path()));
+        } else if e.file_type().is_file() && name.ends_with(".dmg") {
+            images.push((e.path().to_path_buf(), e.metadata().map_or(0, |m| m.len())));
+        }
+    }
+    if apps.is_empty() { images } else { apps }
+}
+
+/// The program of a `Game.app`: the one its `Info.plist` names, or the only one it has.
+fn in_app(app: &Path) -> Option<(PathBuf, u64)> {
+    let dir = app.join("Contents/MacOS");
+    let named = fs::read_to_string(app.join("Contents/Info.plist")).ok().and_then(|t| {
+        let rest = &t[t.find("<key>CFBundleExecutable</key>")?..];
+        let from = rest.find("<string>")? + 8;
+        Some(rest[from..from + rest[from..].find("</string>")?].trim().to_string())
+    });
+    let p = match named.map(|n| dir.join(n)).filter(|p| p.is_file()) {
+        Some(p) => p,
+        None => listing(&dir).ok()?.into_iter().filter(|e| e.is_file && no_ending(&e.name)).map(|e| dir.join(e.name)).next()?,
+    };
+    let size = fs::metadata(&p).map_or(0, |m| m.len());
+    Some((p, size))
+}
+
+/// Is this file a Mac's program, whatever it's called?
+pub fn is_mac(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    if fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        return false;
+    }
+    match b[..4] {
+        [0xcf | 0xce, 0xfa, 0xed, 0xfe] => true,
+        // for several processors: how many comes next (Java's files start the same, with a version
+        // from 45 on there)
+        [0xca, 0xfe, 0xba, 0xbe] => u32::from_be_bytes([b[4], b[5], b[6], b[7]]) < 30,
+        _ => false,
+    }
+}
+
+/// Which system a program is for. None: it's no program.
+pub fn made_for(p: &Path) -> Option<Platform> {
+    let name = p.file_name()?.to_string_lossy().into_owned();
+    if !p.is_file() {
+        None
+    } else if is_windows_program(&name) {
+        Some(Platform::Windows)
+    } else if is_linux_program(&name) {
+        Some(Platform::Linux)
+    } else if name.to_lowercase().ends_with(".dmg") || is_mac(p) {
+        Some(Platform::Mac)
+    } else {
+        is_native(p).then_some(Platform::Linux)
+    }
 }
 
 /// Which of these programs is the game: near the top, called like it, big, and no helper.
@@ -697,10 +799,19 @@ pub struct GroupScan {
     /// to the shelf, empty ones too.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Which Steam-Fan read it (`FORM`): one that saw less is read again.
+    #[serde(default)]
+    pub form: u32,
 }
+
+/// Counted up when reading a folder finds more than before. 1: games that are still packed.
+pub const FORM: u32 = 1;
 
 impl GroupScan {
     pub fn unchanged(&self, shelf: &Path) -> bool {
+        if self.form != FORM {
+            return false;
+        }
         let p = shelf.join(&self.path);
         mtime(&p) == self.mtime && self.subgroups.iter().all(|(n, t)| mtime(&p.join(n)) == *t)
     }
@@ -739,7 +850,23 @@ fn blank(kind: Kind, system: &str, rel: String, name: String, group: String) -> 
         installdir: String::new(),
         size: 0,
         built: 0,
+        packed: false,
     }
+}
+
+/// A game's folder with nothing in it but archives (and notes beside them)?
+fn only_packed(items: &[Entry]) -> bool {
+    let mut archives = items.iter().filter(|e| e.is_file && crate::import::is_archive_name(&e.name)).peekable();
+    archives.peek().is_some() && !items.iter().any(|e| e.is_dir || (e.is_file && is_program(&e.name)))
+}
+
+/// A game in a folder of its own, as it lies there.
+fn in_folder(mut g: Game, dir: &Path, items: Option<&[Entry]>) -> Game {
+    g.packed = match items {
+        Some(i) => only_packed(i),
+        None => listing(dir).is_ok_and(|i| only_packed(&i)),
+    };
+    g
 }
 
 fn stem_name(file: &str) -> String {
@@ -756,7 +883,7 @@ pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Res
     // a recomp put right in `recomps/` by hand, without a group
     if kind == Kind::Recomp && top_program(&gpath, &items) {
         let games = vec![blank(kind, "", group.into(), group.into(), kind.label().into())];
-        return Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders: vec![] });
+        return Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders: vec![], form: FORM });
     }
     for e in items {
         let epath = gpath.join(&e.name);
@@ -794,10 +921,10 @@ pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Res
                     for v in listing(&gp)?.iter().filter(|v| v.is_dir && !NOT_VERSIONS.contains(&v.name.to_lowercase().as_str())) {
                         let mut x = blank(kind, "", format!("{sub}/{}/{}", g.name, v.name), g.name.clone(), e.name.clone());
                         x.version = v.name.clone();
-                        games.push(x);
+                        games.push(in_folder(x, &gp.join(&v.name), None));
                     }
                 } else {
-                    games.push(blank(kind, "", format!("{sub}/{}", g.name), g.name.clone(), e.name.clone()));
+                    games.push(in_folder(blank(kind, "", format!("{sub}/{}", g.name), g.name.clone(), e.name.clone()), &gp, None));
                 }
             }
             continue;
@@ -809,14 +936,14 @@ pub fn read_program_group(shelf: &Path, kind: Kind, group: &str) -> std::io::Res
             for v in items.iter().filter(|v| v.is_dir && !NOT_VERSIONS.contains(&v.name.to_lowercase().as_str())) {
                 let mut g = blank(kind, "", format!("{group}/{}/{}", e.name, v.name), e.name.clone(), group.into());
                 g.version = v.name.clone();
-                games.push(g);
+                games.push(in_folder(g, &epath.join(&v.name), None));
             }
         } else {
             // a game (also one marked as a folder of games that has a program of its own)
-            games.push(blank(kind, "", format!("{group}/{}", e.name), e.name.clone(), group.into()));
+            games.push(in_folder(blank(kind, "", format!("{group}/{}", e.name), e.name.clone(), group.into()), &epath, Some(&items)));
         }
     }
-    Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders })
+    Ok(GroupScan { path: format!("{}/{group}", kind.folder()), mtime: mtime(&gpath), subgroups, games, folders, form: FORM })
 }
 
 /// Read one system folder of `roms/`.
@@ -830,6 +957,7 @@ pub fn read_rom_system(shelf: &Path, system: &str, emu: &Emulator) -> std::io::R
         subgroups: vec![],
         games: vec![],
         folders: vec![format!("roms/{system}")],
+        form: FORM,
     };
     read_rom_folder(&root, "", system, emu, &exts, &mut scan)?;
     Ok(scan)
@@ -859,7 +987,7 @@ fn read_rom_folder(dir: &Path, sub: &str, system: &str, emu: &Emulator, exts: &[
             if emu.uses == "cemu" && crate::extras::wiiu::is_extra(&p) {
                 continue;
             }
-            scan.games.push(blank(Kind::Rom, system, rel(&e.name), e.name.clone(), system.to_string()));
+            scan.games.push(in_folder(blank(Kind::Rom, system, rel(&e.name), e.name.clone(), system.to_string()), &p, None));
         } else if is_rom_file {
             scan.games.push(blank(Kind::Rom, system, rel(&e.name), stem_name(&e.name), system.to_string()));
         }
@@ -891,7 +1019,7 @@ pub fn read_steam_archive(shelf: &Path) -> std::io::Result<GroupScan> {
             (p, t)
         })
         .collect();
-    Ok(GroupScan { path: "steam".into(), mtime: mtime(&root), subgroups, games, folders: vec![] })
+    Ok(GroupScan { path: "steam".into(), mtime: mtime(&root), subgroups, games, folders: vec![], form: FORM })
 }
 
 /// Systems in `roms/` that have no emulator in the settings.

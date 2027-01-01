@@ -376,9 +376,46 @@ pub fn game_command(cfg: &Config, exe: &Path, platform: Platform) -> Result<Vec<
              (or name a Wine in Steam-Fan's settings to start them without Steam)"
         ),
         Platform::Linux if LINUX => Ok(vec![exe_s]),
-        Platform::Linux => bail!("it doesn't run on this computer: {}", crate::windows::NONE_YET),
+        Platform::Mac if MACOS => Ok(mac_command(exe, &crate::config::data_dir().join("mac-apps"))),
+        Platform::Mac => bail!("it's a Mac's program: {}", crate::programs::NONE_YET),
+        Platform::Linux => bail!("it doesn't run on this computer: {}", crate::programs::NONE_YET),
         _ => Ok(vec![exe_s]),
     }
+}
+
+/// A Mac's program starts as it is. A disk image (`.dmg`) is opened first and the game in it copied
+/// to `apps`, as one drags it to Applications; once, until the image is a newer one.
+fn mac_command(program: &Path, apps: &Path) -> Vec<String> {
+    const OPEN: &str = r#"
+set -e
+if [ ! -d "$2" ] || [ "$1" -nt "$2" ]; then
+  m=$(mktemp -d)
+  hdiutil attach -nobrowse -readonly -mountpoint "$m" "$1" >/dev/null
+  trap 'hdiutil detach "$m" >/dev/null' EXIT
+  for a in "$m"/*.app; do app=$a; break; done
+  [ -d "$app" ] || { echo "there is no program in $1" >&2; exit 1; }
+  rm -rf "$2.part"
+  ditto "$app" "$2.part"
+  rm -rf "$2"
+  mv "$2.part" "$2"
+  touch "$2"
+  hdiutil detach "$m" >/dev/null
+  trap - EXIT
+fi
+exec open -W -n "$2"
+"#;
+    let exe = program.to_string_lossy().into_owned();
+    if !program.extension().is_some_and(|x| x.eq_ignore_ascii_case("dmg")) {
+        return vec![exe];
+    }
+    let name = program.file_stem().unwrap_or_default().to_string_lossy();
+    // (two games' images can be called the same)
+    let app = apps.join(format!("{name} {:08x}.app", crc32fast::hash(exe.as_bytes())));
+    vec!["/bin/sh".into(), "-c".into(), format!("mkdir -p {}\n{OPEN}", shell_quote(&apps.to_string_lossy())), "steam-fan".into(), exe, app.to_string_lossy().into_owned()]
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// A program or a script may be run: the server's lists don't say which files were. (Its own
@@ -390,7 +427,7 @@ pub fn runnable(p: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let mut b = [0u8; 4];
         let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
-        if b[..n].starts_with(b"\x7fELF") || b[..n].starts_with(b"#!") {
+        if b[..n].starts_with(b"\x7fELF") || b[..n].starts_with(b"#!") || crate::shelf::is_mac(p) {
             if let Ok(m) = std::fs::metadata(p) {
                 if m.permissions().mode() & 0o111 == 0 {
                     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m.permissions().mode() | 0o755));
@@ -405,6 +442,37 @@ pub fn runnable(p: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The game in a disk image is copied out once, then started (with stand-ins for a Mac's tools).
+    #[cfg(unix)]
+    #[test]
+    fn a_macs_disk_image_is_opened_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (bin, log, apps) = (t.path().join("bin"), t.path().join("log"), t.path().join("my 'apps'"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = |name: &str, text: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho {name} >> '{}'\n{text}\n", log.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        tool("hdiutil", r#"[ "$1" = attach ] || exit 0; mkdir -p "$5/Dash.app/Contents"; echo game > "$5/Dash.app/Contents/game""#);
+        tool("ditto", r#"cp -r "$1" "$2""#);
+        tool("open", r#"cat "$3/Contents/game""#);
+        let image = t.path().join("Dash 1.0.dmg");
+        std::fs::write(&image, "image").unwrap();
+        let start = || {
+            let c = mac_command(&image, &apps);
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let o = Command::new(&c[0]).args(&c[1..]).env("PATH", path).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), "game\n", "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        start();
+        start();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "hdiutil\nditto\nhdiutil\nopen\nopen\n");
+        // a program starts as it is
+        assert_eq!(mac_command(Path::new("/g/Dash.app/Contents/MacOS/dash"), &apps), ["/g/Dash.app/Contents/MacOS/dash"]);
+    }
 
     /// This PC as it was: an RTX 2060 whose driver is built for the zen kernel only, started
     /// with the Arch kernel, and Intel graphics without a Vulkan driver.

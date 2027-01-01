@@ -240,6 +240,44 @@ pub fn set_place(cfg: &Config, t: &Title, place: Option<crate::artwork::Place>) 
     crate::artwork::save_info(cfg, &t.game, &info)
 }
 
+/// Put `guest` into `host`'s version list without moving anything: both keep their folder, saves,
+/// pictures and Steam entry. The way for recomps: many a project's own tools look for their folder
+/// where it was.
+pub fn list_as_version(cfg: &Config, all: &[Title], host: &Title, guest: &Title, label: &str) -> Result<()> {
+    let name = |t: &Title| title_of(&t.game);
+    if host.game.kind != guest.game.kind || !host.game.kind.is_program() {
+        bail!("{} and {} are different kinds of games", name(host), name(guest));
+    }
+    if let Some(p) = placement(&host.game).filter(|p| !p.version_of.is_empty()) {
+        bail!("{} is a version of another game itself ({})", name(host), p.version_of);
+    }
+    if let Some(x) = listed(all, &guest.id()).first() {
+        bail!("{} has versions of its own ({})", name(guest), name(x));
+    }
+    let mut place = placement(&guest.game).unwrap_or_default();
+    place.version_of = host.id();
+    place.label = label.to_string();
+    set_place(cfg, guest, Some(place))
+}
+
+/// The games in a game's version list that keep their own folders.
+pub fn listed<'a>(all: &'a [Title], host: &str) -> Vec<&'a Title> {
+    all.iter().filter(|t| placement(&t.game).is_some_and(|p| p.version_of == host)).collect()
+}
+
+/// What a game is called in the version list it's in.
+pub fn listed_label(g: &Game) -> String {
+    placement(g).map(|p| p.label).filter(|l| !l.is_empty()).unwrap_or_else(|| title_of(g))
+}
+
+/// Which game of a version list was played last, when it's one with a folder of its own: its tile
+/// and its page come first then. `started`: what was played lately, the last first.
+pub fn played_last<'a>(started: &[String], host: &str, listed: &'a [String]) -> Option<&'a String> {
+    let of_host = |id: &str| id == host || id.strip_prefix(host).is_some_and(|r| r.starts_with('/'));
+    let last = started.iter().find(|id| of_host(id) || listed.contains(id))?;
+    listed.iter().find(|l| *l == last)
+}
+
 /// Make a soft placement real: the folder moves there. Returns the game's new id.
 pub fn make_place_real(cfg: &Config, db: &mut Db, t: &Title) -> Result<String> {
     let p = placement(&t.game).context("it isn't placed anywhere softly")?;
@@ -304,6 +342,7 @@ pub fn find_programs(cfg: &Config, db: &Db, games: &mut [Game], only: &[String],
         db.set_program(&g.id, &p, plat)?;
         g.program = p;
         g.platform = plat;
+        g.packed &= g.program.is_empty();
         if !g.program.is_empty() {
             g.built = program_date(cfg, g);
             db.set_built(&g.id, g.built)?;
@@ -485,7 +524,7 @@ pub fn self_exe() -> PathBuf {
 
 /// The Steam library entry for a game.
 pub fn wanted(cfg: &Config, g: &Game, icon: Option<PathBuf>) -> Option<Wanted> {
-    if g.kind == Kind::Steam || !crate::windows::plays(g) {
+    if g.kind == Kind::Steam || !crate::programs::plays(g) {
         return None;
     }
     let bin = self_exe();
@@ -716,7 +755,7 @@ pub fn relocate_title(cfg: &Config, db: &mut Db, t: &Title, kind: Kind, group: &
     move_path(&old.save_path(cfg), &new.save_path(cfg))?;
     crate::kept::carry(cfg, &old, &new)?;
     crate::save_history::carry(cfg, &old, &new)?;
-    crate::windows::carry(cfg, &old, &new)?;
+    crate::programs::carry(cfg, &old, &new)?;
     move_path(&artwork::shelf_dir(cfg, &old), &artwork::shelf_dir(cfg, &new))?;
     let _ = move_path(&artwork::cache_dir(&old), &artwork::cache_dir(&new));
     let local_old = old.local_path(cfg);
@@ -1154,7 +1193,7 @@ pub fn relocate(cfg: &Config, db: &mut Db, g: &Game, kind: Kind, group: &str, na
     }
     crate::kept::carry(cfg, g, &ng)?;
     crate::save_history::carry(cfg, g, &ng)?;
-    crate::windows::carry(cfg, g, &ng)?;
+    crate::programs::carry(cfg, g, &ng)?;
     artwork::carry(cfg, g, &ng, title_there, last)?;
     if local_old.exists() {
         mv(&local_old, &ng.local_path(cfg))?;
@@ -1229,7 +1268,7 @@ pub fn redownload(
                     parts[..keep].join("/")
                 }
             };
-            let (dst, m) = import::place(cfg, &file, g.kind, &group, &g.name, v, cancel, status, cb)?;
+            let (dst, m) = import::place(cfg, &file, g.kind, &group, &g.name, v, "", cancel, status, cb)?;
             reread(cfg, db, &[g])?;
             if let Some(ng) = db.games()?.into_iter().find(|x| x.shelf_path(cfg) == dst) {
                 let _ = integrity::write(&integrity::manifest_path(cfg, &ng), &m);
@@ -1265,7 +1304,7 @@ pub fn redownload(
         }
         let _ = fs::remove_dir_all(&aside);
         fs::rename(&shelf, &aside).context("cannot move the old copy aside")?;
-        let placed = import::place_at(cfg, &file, &shelf, cancel, status, cb).and_then(|mut m| {
+        let placed = import::place_at(cfg, &file, &shelf, g.kind, cancel, status, cb).and_then(|mut m| {
             if update {
                 recomp_update::fits(g, &aside, &shelf)?;
             }
@@ -1322,6 +1361,55 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Mario Kart Wii and its Retro Rewind: one version list, and no folder moves.
+    #[test]
+    fn a_recomp_in_anothers_version_list_keeps_its_folder() {
+        let _env = crate::env_lock();
+        let t = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_DATA_HOME", t.path().join("data"));
+        let shelf = t.path().join("shelf");
+        for (at, name) in [("recomps/Mario/Kart", "kart"), ("recomps/Mario/Kart Rewind", "rewind"), ("recomps/Mario/Maker", "maker"), ("fangames/Sonic/Dash", "dash")] {
+            fs::create_dir_all(shelf.join(at)).unwrap();
+            fs::write(shelf.join(at).join(format!("{name}.exe")), "MZ").unwrap();
+        }
+        let cfg = Config { shelf: shelf.display().to_string(), recomp_local: t.path().join("rec").display().to_string(), ..Default::default() };
+        let mut db = Db::open(&t.path().join("x.db")).unwrap();
+        refresh(&cfg, &mut db, true, |_| {}).unwrap();
+        let all = |db: &Db| titles(db.games().unwrap());
+        let get = |db: &Db, id: &str| all(db).into_iter().find(|t| t.id() == id).unwrap();
+        let (kart, rewind, maker) = ("recomp:Mario/Kart", "recomp:Mario/Kart Rewind", "recomp:Mario/Maker");
+        let put = |db: &Db, host: &str, guest: &str, label: &str| list_as_version(&cfg, &all(db), &get(db, host), &get(db, guest), label);
+
+        put(&db, kart, rewind, "Rewind").unwrap();
+        let (now, in_list) = (all(&db), |now: &[Title], id: &str| listed(now, id).iter().map(|t| t.id()).collect::<Vec<_>>());
+        assert_eq!(in_list(&now, kart), [rewind]);
+        assert_eq!(listed_label(&get(&db, rewind).game), "Rewind");
+        assert!(shelf.join("recomps/Mario/Kart Rewind/rewind.exe").is_file() && shelf.join("recomps/Mario/Kart/kart.exe").is_file(), "nothing moved");
+        refresh(&cfg, &mut db, true, |_| {}).unwrap();
+        assert_eq!(in_list(&all(&db), kart), [rewind], "still so when the shelf is read again");
+
+        // one list only, of games of one kind
+        assert!(put(&db, rewind, maker, "x").unwrap_err().to_string().contains("is a version of another game itself"));
+        assert!(put(&db, maker, kart, "x").unwrap_err().to_string().contains("has versions of its own"));
+        assert!(put(&db, kart, kart, "x").is_err());
+        assert!(put(&db, kart, "fan:Sonic/Dash", "x").unwrap_err().to_string().contains("different kinds"));
+
+        set_place(&cfg, &get(&db, rewind), None).unwrap();
+        assert!(in_list(&all(&db), kart).is_empty(), "out of the list again");
+    }
+
+    #[test]
+    fn the_version_played_last_comes_first() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let list = s(&["recomp:M/Kart Rewind"]);
+        let last = |started: &[&str]| played_last(&s(started), "recomp:M/Kart", &list).cloned();
+        assert_eq!(last(&["fan:x", "recomp:M/Kart Rewind", "recomp:M/Kart"]).as_deref(), Some("recomp:M/Kart Rewind"));
+        assert_eq!(last(&["recomp:M/Kart", "recomp:M/Kart Rewind"]), None, "the game itself");
+        assert_eq!(last(&["recomp:M/Kart/V2", "recomp:M/Kart Rewind"]), None, "one of its real versions");
+        assert_eq!(last(&["recomp:M/Kart 8", "recomp:M/Kart Rewind"]).as_deref(), Some("recomp:M/Kart Rewind"), "another game with a name like it");
+        assert_eq!(last(&[]), None);
+    }
+
     #[test]
     fn played_lately_each_game_once_newest_first() {
         let _env = crate::env_lock();
@@ -1341,7 +1429,7 @@ mod tests {
             buildid: String::new(),
             installdir: String::new(),
             size: 0,
-            built: 0,
+            built: 0, packed: false,
         };
         let games = vec![
             game("Sonic/Arcadia Coast", "", "Arcadia Coast"),
@@ -1535,7 +1623,7 @@ mod tests {
         };
         let game = |name: &str| Game {
             id: format!("fan:Sonic/{name}"), kind: Kind::Fan, rel: format!("Sonic/{name}"), system: String::new(), name: name.into(), version: String::new(),
-            group: "Sonic".into(), program: String::new(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0,
+            group: "Sonic".into(), program: String::new(), platform: Platform::Windows, appid: 0, buildid: String::new(), installdir: String::new(), size: 0, built: 0, packed: false,
         };
 
         // the server and SteamGridDB in one: what the server has, and everything that was asked

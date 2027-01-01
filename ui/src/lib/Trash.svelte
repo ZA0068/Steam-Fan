@@ -72,7 +72,7 @@
     <div class="trash">
       {#each items as e (e.key)}
         <div class="name">
-          <b>{e.name}</b>{#if e.mod_of}<span class="faint"> · a mod of {e.mod_of}</span>{/if}{#if e.extra_of}<span class="faint"> · an extra of {e.extra_of}</span>{/if}{#if e.folder}<span class="faint"> · a folder without games</span>{/if}{#if e.versions > 1}<span class="faint"> · {e.versions} versions</span>{/if}
+          <b>{e.name}</b>{#if e.mod_of}<span class="faint"> · a mod of {e.mod_of}</span>{/if}{#if e.extra_of}<span class="faint"> · an extra of {e.extra_of}</span>{/if}{#if e.files_of}<span class="faint"> · {e.replaced ? "replaced files" : "files"} of {e.files_of}</span>{/if}{#if e.folder}<span class="faint"> · a folder without games</span>{/if}{#if e.versions > 1}<span class="faint"> · {e.versions} versions</span>{/if}
           <div class="faint mono">{e.from}</div>
         </div>
         <div class="small">

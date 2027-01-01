@@ -1,7 +1,7 @@
 //! The shelf's trash. A game removed from the shelf waits in it for 30 days, then it's deleted
 //! for good; Restore puts it back where it was. Its saves and extras stay where they are (`saves/`
 //! and `extras/` on the shelf), so the game added again later finds them. Its pictures go with it,
-//! and so does its Windows version (`windows`).
+//! and so do its programs for other systems (`programs`).
 //!
 //! `<shelf>/.steam-fan-trash/<key>/` holds `entry.json`, `game/<its folder or file>`, `artwork/`
 //! and `windows/`. Places are kept relative to the shelf, so Steam-Fan-Server and a PC that mounts
@@ -53,8 +53,13 @@ pub struct Entry {
     pub mod_of: String,
     /// One of a game's extras (`kept`): that game's name.
     pub extra_of: String,
-    /// A game's Windows version (`windows`), taken away by itself: that game's name.
-    pub windows_of: String,
+    /// A game's program for another system (`programs`), taken away by itself: that game's name.
+    #[serde(alias = "windows_of")]
+    pub program_of: String,
+    /// Single files of a game (`game_files`): that game's name. `game/` holds them laid out as in
+    /// the game's folder (`from`). `replaced`: others took their place.
+    pub files_of: String,
+    pub replaced: bool,
     /// A folder that held no games, with the other files in it (`folders::delete`).
     pub folder: bool,
 }
@@ -106,6 +111,10 @@ pub fn remove(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Resul
     if t.game.kind == Kind::Steam {
         bail!("Steam games are uninstalled in Steam; the NAS keeps their archive copy");
     }
+    // (said before this PC's copy goes)
+    if cfg.guest() {
+        bail!("{}", crate::remote::GUEST_NO);
+    }
     if cfg.server_mode() {
         crate::remote::trash_ready(cfg)?;
     } else if !cfg.shelf_online() {
@@ -151,7 +160,7 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
     }
     let art = if w.version.is_empty() { artwork::shelf_dir(cfg, &w) } else { artwork::version_dir(cfg, &w) };
     // (of a folder of versions: theirs)
-    let win = crate::windows::dir(cfg, &w);
+    let others: Vec<(crate::programs::System, PathBuf)> = crate::programs::dirs(cfg, &w).into_iter().filter(|(_, d)| d.is_dir()).collect();
     let rel = |p: &Path| -> Result<String> {
         Ok(p.strip_prefix(&shelf).with_context(|| format!("{} isn't on the shelf", p.display()))?.to_string_lossy().replace('\\', "/"))
     };
@@ -167,7 +176,7 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         versions: if w.version.is_empty() { t.versions.len() } else { 0 },
         removed: at,
         until: at + KEEP_DAYS * 86_400,
-        size: crate::transfer::dir_size(&src) + if win.is_dir() { crate::transfer::dir_size(&win) } else { 0 },
+        size: crate::transfer::dir_size(&src) + others.iter().map(|(_, d)| crate::transfer::dir_size(d)).sum::<u64>(),
         from: rel(&src)?,
         art_from: rel(&art)?,
         markers: vec![],
@@ -186,14 +195,19 @@ pub fn put_away(cfg: &Config, db: &mut Db, t: &Title, only: Option<&str>) -> Res
         let _ = fs::remove_dir_all(&dir);
         return Err(err.context(format!("{}'s pictures couldn't be moved, so it was NOT removed", e.name)));
     }
-    if win.is_dir() {
-        if let Err(err) = library::move_path(&win, &dir.join(crate::windows::FOLDER)) {
+    for (n, (sys, at)) in others.iter().enumerate() {
+        if let Err(err) = library::move_path(at, &dir.join(sys.key())) {
+            for (sys, at) in &others[..n] {
+                let _ = library::move_path(&dir.join(sys.key()), at);
+            }
             let _ = library::move_path(&dir.join("artwork"), &art);
             let _ = library::move_path(&item, &src);
             let _ = fs::remove_dir_all(&dir);
-            return Err(err.context(format!("{}'s Windows version couldn't be moved, so it was NOT removed", e.name)));
+            return Err(err.context(format!("{}'s {} program couldn't be moved, so it was NOT removed", e.name, sys.name())));
         }
-        crate::kept::tidy(&shelf.join(crate::windows::FOLDER), &win);
+    }
+    for (sys, at) in &others {
+        crate::kept::tidy(&shelf.join(sys.key()), at);
     }
     e.markers = tidy(src.parent(), &kind_root(cfg, &w));
     tidy(art.parent(), &art_root(cfg, &w));
@@ -285,12 +299,52 @@ pub(crate) fn put_kept(cfg: &Config, g: &Game, name: &str, at: &Path) -> Result<
     Ok(())
 }
 
-/// A game's Windows version, in the folder `at` (`windows::take`).
-pub(crate) fn put_windows(cfg: &Config, g: &Game, at: &Path) -> Result<()> {
+/// Single files or folders of a game (`game_files`), named from its folder `root_dir`.
+pub(crate) fn put_files(cfg: &Config, g: &Game, root_dir: &Path, rels: &[String], replaced: bool) -> Result<()> {
+    purge(cfg);
+    let removed = now();
+    let from = root_dir.strip_prefix(cfg.shelf()).with_context(|| format!("{} isn't on the shelf", root_dir.display()))?.to_string_lossy().replace('\\', "/");
+    let name = crate::game_files::named(rels);
+    let (key, dir) = new_entry(cfg, removed, &name)?;
+    let e = Entry {
+        key,
+        id: g.id.clone(),
+        name: name.clone(),
+        kind: Some(g.kind),
+        removed,
+        until: removed + KEEP_DAYS * 86_400,
+        size: rels.iter().map(|r| crate::transfer::dir_size(&root_dir.join(r))).sum(),
+        from,
+        files_of: g.full_name(),
+        replaced,
+        ..Default::default()
+    };
+    let went = std::cell::RefCell::new(vec![]);
+    let go = || -> Result<()> {
+        write(&dir, &e)?;
+        for r in rels {
+            library::move_path(&root_dir.join(r), &dir.join("game").join(r))?;
+            went.borrow_mut().push(r);
+        }
+        Ok(())
+    };
+    if let Err(err) = go() {
+        // all of them or none: what went already comes back
+        for r in went.borrow().iter() {
+            let _ = library::move_path(&dir.join("game").join(r), &root_dir.join(r));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err.context(format!("{name} was NOT removed")));
+    }
+    Ok(())
+}
+
+/// A game's program for another system, in the folder `at` (`programs::take`).
+pub(crate) fn put_program(cfg: &Config, g: &Game, sys: crate::programs::System, at: &Path) -> Result<()> {
     purge(cfg);
     let removed = now();
     let from = at.strip_prefix(cfg.shelf()).with_context(|| format!("{} isn't on the shelf", at.display()))?.to_string_lossy().replace('\\', "/");
-    let name = format!("Windows version of {}", g.full_name());
+    let name = format!("{} program of {}", sys.name(), g.full_name());
     let (key, dir) = new_entry(cfg, removed, &name)?;
     let e = Entry {
         key,
@@ -301,7 +355,7 @@ pub(crate) fn put_windows(cfg: &Config, g: &Game, at: &Path) -> Result<()> {
         until: removed + KEEP_DAYS * 86_400,
         size: crate::transfer::dir_size(at),
         from,
-        windows_of: g.full_name(),
+        program_of: g.full_name(),
         ..Default::default()
     };
     let r = write(&dir, &e).and_then(|_| library::move_path(at, &dir.join("game").join(at.file_name().context("no name")?)));
@@ -487,13 +541,19 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         db.log(&e.id, &format!("{} was put back from the shelf's trash", e.name));
         return Ok(format!("{} is back in {}'s extras", e.name, g.map_or(e.extra_of, |g| g.full_name())));
     }
-    if !e.windows_of.is_empty() && inside(&e.from) {
+    if !e.files_of.is_empty() && inside(&e.from) {
+        let g = db.games()?.into_iter().find(|g| g.id == e.id).with_context(|| format!("{} isn't on the shelf any more (or it was renamed): its files can't be put back", e.files_of))?;
+        crate::game_files::give_back(cfg, db, &g, &dir.join("game"))?;
+        let _ = fs::remove_dir_all(&dir);
+        return Ok(format!("{} is back in {}", e.name, g.full_name()));
+    }
+    if !e.program_of.is_empty() && inside(&e.from) {
         let item = fs::read_dir(dir.join("game")).into_iter().flatten().flatten().next().map(|x| x.path()).with_context(|| format!("{}'s files aren't in the trash any more", e.name))?;
         let g = db.games()?.into_iter().find(|g| g.id == e.id);
-        crate::windows::give_back(cfg, g.as_ref(), &e.from, &item)?;
+        let sys = crate::programs::give_back(cfg, g.as_ref(), &e.from, &item)?.name();
         let _ = fs::remove_dir_all(&dir);
-        db.log(&e.id, "its Windows version was put back from the shelf's trash");
-        return Ok(format!("{} has its Windows version again", g.map_or(e.windows_of, |g| g.full_name())));
+        db.log(&e.id, &format!("its {sys} program was put back from the shelf's trash"));
+        return Ok(format!("{} has its {sys} program again", g.map_or(e.program_of, |g| g.full_name())));
     }
     if e.folder && inside(&e.from) {
         let item = fs::read_dir(dir.join("game")).into_iter().flatten().flatten().next().map(|x| x.path()).with_context(|| format!("{}'s files aren't in the trash any more", e.name))?;
@@ -539,7 +599,9 @@ pub fn restore(cfg: &Config, db: &mut Db, key: &str) -> Result<String> {
         library::move_path(&item, &to)?;
     }
     merge(&dir.join("artwork"), &shelf.join(&e.art_from));
-    merge(&dir.join(crate::windows::FOLDER), &shelf.join(crate::windows::FOLDER).join(&e.from));
+    for s in crate::programs::System::ALL {
+        merge(&dir.join(s.key()), &shelf.join(s.key()).join(&e.from));
+    }
     let _ = fs::remove_dir_all(&dir);
     db.log(&e.id, "put back from the shelf's trash");
     library::refresh_after_adding(cfg, db, &to)?;
@@ -591,7 +653,7 @@ pub fn delete(cfg: &Config, key: Option<&str>) -> Result<String> {
             Ok(match all.len() {
                 0 => "The trash was empty".into(),
                 1 => format!("{} is deleted for good ({} freed)", all[0].name, human(all[0].size)),
-                n => format!("{n} {} are deleted for good ({} freed)", if all.iter().any(|e| e.taken.is_some() || !e.extra_of.is_empty() || e.folder) { "things" } else { "games" }, human(all.iter().map(|e| e.size).sum())),
+                n => format!("{n} {} are deleted for good ({} freed)", if all.iter().any(|e| e.taken.is_some() || !e.extra_of.is_empty() || !e.files_of.is_empty() || e.folder) { "things" } else { "games" }, human(all.iter().map(|e| e.size).sum())),
             })
         }
     }
@@ -653,7 +715,7 @@ mod tests {
             buildid: String::new(),
             installdir: String::new(),
             size: 0,
-            built: 0,
+            built: 0, packed: false,
         }
     }
 

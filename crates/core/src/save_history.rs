@@ -763,7 +763,7 @@ mod tests {
             buildid: String::new(),
             installdir: String::new(),
             size: 0,
-            built: 0,
+            built: 0, packed: false,
         }
     }
 

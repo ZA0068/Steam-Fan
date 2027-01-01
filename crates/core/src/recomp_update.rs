@@ -23,12 +23,12 @@ pub fn fits(g: &Game, old: &Path, new: &Path) -> Result<()> {
     let name = |p: Platform| match p {
         Platform::Windows => "Windows",
         Platform::Linux => "Linux",
+        Platform::Mac => "Mac",
         _ => "another system",
     };
     let Some((_, made_for)) = crate::shelf::pick_program(new, &g.name) else { bail!("there's no program in this download") };
     if !g.program.is_empty() && made_for != g.platform {
-        let add = if made_for == Platform::Windows { ". Add it under Windows version, on the game's page" } else { "" };
-        bail!("this download is for {}, and the one on the shelf is for {}{add}", name(made_for), name(g.platform));
+        bail!("this download is for {}, and the one on the shelf is for {}. Add it under Programs, on the game's page", name(made_for), name(g.platform));
     }
     if crate::recomps::built_folder(old).is_some() && crate::recomps::built_folder(new).is_none() {
         bail!("this doesn't look like a download of {}", g.name);

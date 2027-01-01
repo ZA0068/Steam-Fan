@@ -51,16 +51,23 @@ fn super3d(cfg: &Config) -> PathBuf {
 }
 
 fn give(cfg: &Config, db: &mut Db, g: &Game, from: &Path) -> Result<String> {
-    add(cfg, db, g, from, &Cancel::default(), &mut |_| {}, &mut |_| {})
+    add(cfg, db, g, from, None, &Cancel::default(), &mut |_| {}, &mut |_| {})
+}
+
+const WIN: System = System::Windows;
+
+fn windows(cfg: &Config, g: &Game) -> Option<Program> {
+    let p = look(cfg, g)?.get(WIN).cloned()?;
+    (!p.own).then_some(p)
 }
 
 /// What a Windows PC would get.
 fn both(cfg: &Config, g: &Game) -> Vec<String> {
     let list = |d: &Path| -> Vec<String> { crate::recomp_update::list(d).unwrap().into_iter().map(|f| f.path).filter(|p| !crate::integrity::ours(p)).collect() };
-    let (root, over) = (list(&g.shelf_path(cfg)), list(&dir(cfg, g)));
+    let (root, over) = (list(&g.shelf_path(cfg)), list(&dir(cfg, g, WIN)));
     let refs = |v: &'_ Vec<String>| -> Vec<String> { v.clone() };
     let (a, b) = (refs(&root), refs(&over));
-    let keep = shared(&g.shelf_path(cfg), &a.iter().map(String::as_str).collect::<Vec<_>>(), &b.iter().map(String::as_str).collect::<Vec<_>>());
+    let keep = shared(&g.shelf_path(cfg), &a.iter().map(String::as_str).collect::<Vec<_>>(), &b.iter().map(String::as_str).collect::<Vec<_>>(), WIN);
     let mut all: Vec<String> = keep.into_iter().map(str::to_string).chain(over).collect();
     all.sort();
     all
@@ -73,14 +80,14 @@ fn a_windows_version_uses_the_games_files() {
     super3d(&cfg);
     let g = game(&cfg, &mut db, "recomp:Mario/3D World");
     assert_eq!((g.program.as_str(), g.platform), ("Super3D", Platform::Linux));
-    assert_eq!(program(&cfg, &g), None);
-    assert!(look(&cfg, &g).unwrap().version.is_none());
+    assert_eq!(program(&cfg, &g, WIN), None);
+    assert!(windows(&cfg, &g).is_none());
 
     // a download for Linux isn't one
     let linux = t.path().join("dl/linux");
     elf(&linux.join("Super3D"), 62, 64);
     let e = give(&cfg, &mut db, &g, &linux).unwrap_err().to_string();
-    assert!(e.contains("no Windows program"), "{e}");
+    assert!(e.contains("for Linux already"), "{e}");
 
     // the project's download: the program alone, not set up
     let dl = t.path().join("dl/windows");
@@ -90,7 +97,7 @@ fn a_windows_version_uses_the_games_files() {
     file(&dl.join("notes.txt"), b"windows notes");
     let said = give(&cfg, &mut db, &g, &dl).unwrap();
     assert!(said.contains("Super3D.exe") && said.contains("isn't set up yet"), "{said}");
-    let v = look(&cfg, &g).unwrap().version.unwrap();
+    let v = windows(&cfg, &g).unwrap();
     assert_eq!((v.program.as_str(), v.files, v.ready), ("Super3D.exe", 4, false));
     assert!(dl.join("Super3D.exe").is_file(), "the one given stays");
     // nothing for Linux only, and one `notes.txt` (Windows doesn't tell it from `Notes.txt`)
@@ -102,19 +109,19 @@ fn a_windows_version_uses_the_games_files() {
     let there = t.path().join("arrived");
     file(&there.join("data/game/libsuper3d_game.dll"), b"MZ built");
     let sums = crate::integrity::hash_tree(&there, &Cancel::default(), &mut |_| {}).unwrap();
-    crate::recomps::put(&cfg, &g, &there, &sums, true).unwrap();
-    assert!(look(&cfg, &g).unwrap().version.unwrap().ready);
-    assert!(self::sums(&dir(&cfg, &g)).unwrap().contains_key("data/game/libsuper3d_game.dll"));
+    crate::recomps::put(&cfg, &g, &there, &sums, Some(WIN)).unwrap();
+    assert!(windows(&cfg, &g).unwrap().ready);
+    assert!(self::sums(&dir(&cfg, &g, WIN)).unwrap().contains_key("data/game/libsuper3d_game.dll"));
     assert!(!g.shelf_path(&cfg).join("data/game/libsuper3d_game.dll").exists());
 
     // a newer one: what was built stays, the old program goes
     let new = t.path().join("dl/newer");
     file(&new.join("Super3D-v0.9.exe"), b"MZ 0.9");
     give(&cfg, &mut db, &g, &new).unwrap();
-    let v = look(&cfg, &g).unwrap().version.unwrap();
+    let v = windows(&cfg, &g).unwrap();
     assert_eq!((v.program.as_str(), v.ready), ("Super3D-v0.9.exe", true));
-    assert!(!dir(&cfg, &g).join("Super3D.exe").exists());
-    assert!(self::sums(&dir(&cfg, &g)).unwrap().contains_key("data/game/libsuper3d_game.dll"));
+    assert!(!dir(&cfg, &g, WIN).join("Super3D.exe").exists());
+    assert!(self::sums(&dir(&cfg, &g, WIN)).unwrap().contains_key("data/game/libsuper3d_game.dll"));
 }
 
 /// A whole folder where it was set up and played: the game's own files aren't kept twice, and the
@@ -131,10 +138,10 @@ fn a_whole_folder_brings_only_whats_new() {
     file(&whole.join("data/game/libsuper3d_game.dll"), b"MZ built");
     file(&whole.join("data/user/save/slot1.sav"), b"mine");
     give(&cfg, &mut db, &g, &whole).unwrap();
-    let mut has: Vec<String> = sums(&dir(&cfg, &g)).unwrap().into_keys().collect();
+    let mut has: Vec<String> = sums(&dir(&cfg, &g, WIN)).unwrap().into_keys().collect();
     has.sort();
     assert_eq!(has, ["Super3D.exe", "data/game/libsuper3d_game.dll"]);
-    assert!(look(&cfg, &g).unwrap().version.unwrap().ready);
+    assert!(windows(&cfg, &g).unwrap().ready);
 }
 
 #[test]
@@ -167,35 +174,135 @@ fn it_goes_where_the_game_goes() {
 
     // and by itself
     g = game(&cfg, &mut db, &g.id);
-    remove(&cfg, &mut db, &g).unwrap();
-    assert!(look(&cfg, &g).unwrap().version.is_none() && g.shelf_path(&cfg).join("Super3D").is_file());
+    remove(&cfg, &mut db, &g, WIN).unwrap();
+    assert!(windows(&cfg, &g).is_none() && g.shelf_path(&cfg).join("Super3D").is_file());
     let e = trash::list(&cfg).unwrap().remove(0);
-    assert_eq!(e.windows_of, "Bowser's Fury");
+    assert_eq!(e.program_of, "Bowser's Fury");
     trash::restore(&cfg, &mut db, &e.key).unwrap();
-    assert_eq!(program(&cfg, &g).as_deref(), Some("Super3D.exe"));
+    assert_eq!(program(&cfg, &g, WIN).as_deref(), Some("Super3D.exe"));
     // not over one that came since
-    remove(&cfg, &mut db, &g).unwrap();
+    remove(&cfg, &mut db, &g, WIN).unwrap();
     give(&cfg, &mut db, &g, &exe).unwrap();
     let key = trash::list(&cfg).unwrap()[0].key.clone();
     assert!(trash::restore(&cfg, &mut db, &key).unwrap_err().to_string().contains("again"));
 }
 
+/// A game made for Windows gets a program for Linux and one for a Mac, each worked out from what's
+/// added.
 #[test]
-fn only_for_games_made_for_linux() {
+fn every_system_has_its_own() {
     let _env = crate::env_lock();
     let (t, cfg, mut db) = setup();
-    file(&cfg.shelf().join("recomps/Sonic/Unleashed/Unleashed.exe"), b"MZ");
-    let g = game(&cfg, &mut db, "recomp:Sonic/Unleashed");
-    assert!(look(&cfg, &g).is_none());
-    let exe = t.path().join("x.exe");
-    file(&exe, b"MZ");
-    assert!(give(&cfg, &mut db, &g, &exe).unwrap_err().to_string().contains("Windows game already"));
+    let at = cfg.shelf().join("fangames/Sonic/Dash");
+    file(&at.join("Dash.exe"), b"MZ");
+    file(&at.join("SDL2.dll"), b"MZ");
+    file(&at.join("data.win"), b"the game");
+    let g = game(&cfg, &mut db, "fan:Sonic/Dash");
+    let have = |g: &Game| -> Vec<(System, bool, String)> { look(&cfg, g).unwrap().programs.into_iter().map(|p| (p.system, p.own, p.program)).collect() };
+    assert_eq!(have(&g), [(WIN, true, "Dash.exe".to_string())]);
 
-    // one put on the shelf by hand is found
+    // one for its own system isn't another program
+    let exe = t.path().join("Dash2.exe");
+    file(&exe, b"MZ");
+    assert!(give(&cfg, &mut db, &g, &exe).unwrap_err().to_string().contains("for Windows already"));
+    // no program at all
+    let text = t.path().join("readme.txt");
+    file(&text, b"hello there");
+    assert!(give(&cfg, &mut db, &g, &text).unwrap_err().to_string().contains("no program in there"));
+
+    // the .AppImage alone, a program without an ending, and a folder with both systems' files
+    let app = t.path().join("Dash.AppImage");
+    elf(&app, 62, 64);
+    assert!(give(&cfg, &mut db, &g, &app).unwrap().contains("a Linux program"));
+    let folder = t.path().join("dl/both");
+    elf(&folder.join("dash"), 62, 64);
+    file(&folder.join("Dash.exe"), b"MZ");
+    file(&folder.join("SDL2.dll"), b"MZ");
+    give(&cfg, &mut db, &g, &folder).unwrap();
+    // (replaced; and what the game has is sent only when it's another file)
+    assert_eq!(program(&cfg, &g, System::Linux).as_deref(), Some("dash"));
+
+    // a Mac's: a disk image, then a program in its folder
+    let image = t.path().join("Dash.dmg");
+    file(&image, b"a disk image");
+    give(&cfg, &mut db, &g, &image).unwrap();
+    assert_eq!(program(&cfg, &g, System::Mac).as_deref(), Some("Dash.dmg"));
+    let mac = t.path().join("dl/mac");
+    file(&mac.join("Dash.app/Contents/MacOS/helper"), b"\xcf\xfa\xed\xfe\0\0\0\0");
+    file(&mac.join("Dash.app/Contents/MacOS/dash-mac"), b"\xcf\xfa\xed\xfe\0\0\0\0");
+    file(&mac.join("Dash.app/Contents/Info.plist"), b"<plist><dict><key>CFBundleExecutable</key>\n<string>dash-mac</string></dict></plist>");
+    give(&cfg, &mut db, &g, &mac).unwrap();
+    let mac_program = "Dash.app/Contents/MacOS/dash-mac";
+    assert_eq!(have(&g), [(WIN, true, "Dash.exe".to_string()), (System::Linux, false, "dash".into()), (System::Mac, false, mac_program.into())]);
+
+    // one download with the other two: which one has to be said
+    let e = give(&cfg, &mut db, &g, &{
+        elf(&mac.join("dash"), 62, 64);
+        mac.clone()
+    });
+    assert!(e.unwrap_err().to_string().contains("for Linux and Mac"));
+    add(&cfg, &mut db, &g, &mac, Some(System::Mac), &Cancel::default(), &mut |_| {}, &mut |_| {}).unwrap();
+
+    // who gets what
+    let gets = |system: &str| for_pc(&cfg, &g, system).map(|(s, _)| s);
+    assert_eq!((gets("linux"), gets("windows"), gets("mac"), gets("")), (Some(System::Linux), None, Some(System::Mac), None));
+    // (a Mac takes the one for Windows when there's none of its own, and what's for Linux never)
+    remove(&cfg, &mut db, &g, System::Mac).unwrap();
+    assert_eq!(gets("mac"), None, "the game's own, through Wine");
     super3d(&cfg);
-    let g = game(&cfg, &mut db, "recomp:Mario/3D World");
-    file(&dir(&cfg, &g).join("Super3D.exe"), b"MZ");
-    assert_eq!(program(&cfg, &g).as_deref(), Some("Super3D.exe"));
+    let w = game(&cfg, &mut db, "recomp:Mario/3D World");
+    assert!(for_pc(&cfg, &w, "mac").is_none());
+    file(&dir(&cfg, &w, WIN).join("Super3D.exe"), b"MZ"); // put there by hand
+    assert_eq!(for_pc(&cfg, &w, "mac").unwrap().0, WIN);
+    assert!(for_pc(&cfg, &w, "linux").is_none());
+
+    // the game's files go along whole: a .NET game has its .exe and .dll everywhere
+    let files = ["Dash.exe", "SDL2.dll", "data.win"];
+    assert_eq!(shared(&g.shelf_path(&cfg), &files, &["dash"], System::Linux).len(), 3);
+    // its own isn't taken away by itself
+    assert!(remove(&cfg, &mut db, &g, WIN).unwrap_err().to_string().contains("the game's own"));
+    // both go to the trash with the game, and come back with it
+    give(&cfg, &mut db, &g, &image).unwrap();
+    let title = library::titles(db.games().unwrap()).into_iter().find(|t| t.id() == g.id).unwrap();
+    trash::remove(&cfg, &mut db, &title, None).unwrap();
+    assert!(!cfg.shelf().join("linux/fangames").exists() && !cfg.shelf().join("mac/fangames").exists());
+    let key = trash::list(&cfg).unwrap().into_iter().find(|e| e.program_of.is_empty()).unwrap().key;
+    trash::restore(&cfg, &mut db, &key).unwrap();
+    let g = game(&cfg, &mut db, "fan:Sonic/Dash");
+    assert_eq!(have(&g).len(), 3);
+}
+
+/// What a PC starts: its own system's program, once it has it.
+#[test]
+fn a_copy_on_this_pc_plays_on_until_it_has_the_new_one() {
+    let _env = crate::env_lock();
+    let (_t, cfg, mut db) = setup();
+    file(&cfg.shelf().join("fangames/Sonic/Dash/Dash.exe"), b"MZ");
+    let g = game(&cfg, &mut db, "fan:Sonic/Dash");
+    let one = |s: System, p: &str| -> BTreeMap<System, String> { [(s, p.to_string())].into() };
+    let linux = one(System::Linux, "dash");
+    let now = |g: &Game, beside: &BTreeMap<System, String>, known: Option<(&str, Platform)>| here_it_is(&cfg, g, beside, known.map(|(p, o)| (p.to_string(), o)).as_ref());
+    let yes = |p: &str, on| Some((p.to_string(), on));
+    assert_eq!(now(&g, &BTreeMap::new(), None), None);
+    assert_eq!(now(&g, &linux, None), yes("dash", Platform::Linux), "not here yet: it comes with it");
+    let here = g.local_path(&cfg);
+    file(&here.join("Dash.exe"), b"MZ");
+    file(&here.join(crate::saves::MARKER), b"");
+    assert_eq!(now(&g, &linux, None), None, "the copy has the one for Windows");
+    file(&here.join("dash"), b"\x7fELF");
+    assert_eq!(now(&g, &linux, None), yes("dash", Platform::Linux));
+    assert_eq!(now(&g, &one(System::Mac, "Dash.dmg"), None), None);
+
+    // a Windows PC and a game for Linux
+    std::env::set_var("STEAM_FAN_SYSTEM", "windows");
+    let l = Game { program: "dash".into(), platform: Platform::Linux, ..g.clone() };
+    let win = one(WIN, "Dash.exe");
+    let got = (now(&l, &win, None), now(&l, &BTreeMap::new(), None), now(&l, &BTreeMap::new(), Some(("Dash.exe", Platform::Windows))), now(&g, &linux, None));
+    let plays = (plays(&l), plays(&g));
+    std::env::remove_var("STEAM_FAN_SYSTEM");
+    let w = yes("Dash.exe", Platform::Windows);
+    assert_eq!(got, (w.clone(), None, w, None));
+    assert_eq!(plays, (false, true));
 }
 
 /// Mario Galaxy: the card with its download leaves out what's built and where the saves are, the one
@@ -214,15 +321,15 @@ fn the_card_that_knows_more_stays() {
     file(&dl.join("nova.exe"), b"MZ");
     file(&dl.join("recomplauncher.json"), br#"{"prepare": {"done": ["{data}/nova.prepared"]}, "start": {"program": ["nova.exe", "nova.appimage"]}}"#);
     give(&cfg, &mut db, &g, &dl).unwrap();
-    assert!(!dir(&cfg, &g).join("recomplauncher.json").exists());
+    assert!(!dir(&cfg, &g, WIN).join("recomplauncher.json").exists());
     assert_eq!(both(&cfg, &g), ["nova.exe", "recomplauncher.json"]);
-    let s = crate::recomps::on_shelf_windows(&cfg, &g).unwrap();
+    let s = crate::recomps::on_shelf_for(&cfg, &g, WIN).unwrap();
     assert_eq!((s.builds, s.finished, s.piece.as_str()), (true, false, "extracted/smg1/novagame.so"));
 
     // one that knows as much is the newer one: it's used
     file(&dl.join("recomplauncher.json"), br#"{"prepare": {"done": ["{install}/built/nova.so"]}, "start": {"program": ["nova.exe"]}, "saves": ["{install}/save"]}"#);
     give(&cfg, &mut db, &g, &dl).unwrap();
-    assert!(dir(&cfg, &g).join("recomplauncher.json").exists());
+    assert!(dir(&cfg, &g, WIN).join("recomplauncher.json").exists());
 }
 
 /// Wonder, Odyssey: no card. What the Linux version has built says what's missing.
@@ -239,23 +346,23 @@ fn without_a_card_the_linux_piece_says_whats_built() {
     let dl = t.path().join("dl/Wonder");
     file(&dl.join("wonder.exe"), b"MZ");
     give(&cfg, &mut db, &g, &dl).unwrap();
-    let s = crate::recomps::on_shelf_windows(&cfg, &g).unwrap();
+    let s = crate::recomps::on_shelf_for(&cfg, &g, WIN).unwrap();
     assert_eq!((s.finished, s.piece.as_str()), (false, "game/libwonder_game.so"));
 
     // a Windows PC sends it, whether it's called `libwonder_game.dll` or `wonder_game.dll`
     let made = t.path().join("made");
     file(&made.join("game/wonder_game.dll"), b"MZ built");
     let sums: Manifest = [("game/wonder_game.dll".to_string(), (8, "x".to_string()))].into();
-    crate::recomps::put(&cfg, &g, &made, &sums, true).unwrap();
-    assert!(crate::recomps::on_shelf_windows(&cfg, &g).unwrap().finished);
-    assert!(on_shelf(&cfg, &g).unwrap().version.unwrap().ready);
+    crate::recomps::put(&cfg, &g, &made, &sums, Some(WIN)).unwrap();
+    assert!(crate::recomps::on_shelf_for(&cfg, &g, WIN).unwrap().finished);
+    assert!(windows(&cfg, &g).unwrap().ready);
     assert!(!d.join("game/wonder_game.dll").exists());
 
     // a newer one keeps it
     let newer = t.path().join("dl2/Wonder");
     file(&newer.join("wonder.exe"), b"MZ newer");
     give(&cfg, &mut db, &g, &newer).unwrap();
-    assert!(on_shelf(&cfg, &g).unwrap().version.unwrap().ready);
+    assert!(windows(&cfg, &g).unwrap().ready);
 }
 
 /// Fire Emblem Warriors: the game's code is in the program itself (`program/few`).
@@ -270,5 +377,5 @@ fn a_program_that_holds_the_game_is_an_exe_here() {
     let dl = t.path().join("dl/few");
     file(&dl.join("program/few.exe"), b"MZ");
     give(&cfg, &mut db, &g, &dl).unwrap();
-    assert!(on_shelf(&cfg, &g).unwrap().version.unwrap().ready);
+    assert!(windows(&cfg, &g).unwrap().ready);
 }

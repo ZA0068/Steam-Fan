@@ -5168,17 +5168,19 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "steam-fan"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
  "eframe",
+ "serde",
+ "serde_json",
  "steam-fan-core",
 ]
 
 [[package]]
 name = "steam-fan-app"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5192,7 +5194,7 @@ dependencies = [
 
 [[package]]
 name = "steam-fan-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -5218,7 +5220,7 @@ dependencies = [
 
 [[package]]
 name = "steam-fan-server"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",

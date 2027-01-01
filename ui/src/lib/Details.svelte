@@ -8,8 +8,7 @@
   import Extras from "./Extras.svelte";
   import Kept from "./Kept.svelte";
   import Saves from "./Saves.svelte";
-  import Recomp from "./Recomp.svelte";
-  import Windows from "./Windows.svelte";
+  import Programs from "./Programs.svelte";
   import { isProgram } from "./folders.js";
   import Icon from "./Icon.svelte";
   import { me } from "./me.svelte.js";
@@ -33,8 +32,14 @@
   const modsWait = $derived(busyOn(targetId, ["add", "mod", "copy"]));
   // its extras are beside the game: they wait only while it's moved or taken off the shelf
   const keptWait = $derived(mine.some((j) => ["move", "trash"].includes(j.what)));
-  // games placed here softly as versions: they open their own page
-  const softs = $derived((game.versions ?? []).filter((v) => v.soft));
+  // versions with a folder of their own (a recomp's other version): each has its own page, with the
+  // same list on it. `head`: the game whose list it is
+  const head = $derived((game.soft?.place?.version_of && allGames.find((x) => x.id === game.soft.place.version_of)) || game);
+  const inList = $derived(head.id !== game.id);
+  const softs = $derived((head.versions ?? []).filter((v) => v.soft));
+  const headReal = $derived((head.versions ?? []).filter((v) => !v.soft && v.folder));
+  // the whole list: its real versions (or the game itself), then the others
+  const family = $derived(softs.length || headReal.length ? [...(headReal.length ? headReal : (head.versions ?? []).filter((v) => !v.soft)), ...softs] : []);
   const picked = $derived(viewFor.id === game.id ? viewFor.ver : null);
   const viewed = $derived(real.length ? (real.find((v) => v.id === picked) ?? real.find((v) => v.id === game.version_id) ?? real[0]) : null);
   const ver = $derived(viewed?.id ?? null);
@@ -44,14 +49,18 @@
     editing = null;
     updateMsg = "";
   }
-  // the Version menu: a version shows its page; a game placed here softly opens its own
+  const nowId = $derived(inList ? game.id : (viewed?.id ?? game.id));
+  const nowLabel = $derived(family.find((v) => v.id === nowId)?.label ?? viewed?.label ?? "");
+  // the Version menu: a version shows its page (one with its own folder opens its own)
+  function showVersion(v) {
+    if (v.soft) return v.id !== game.id && onopen(v.id);
+    if (!inList) return v.folder && view(v.id);
+    viewFor = { id: head.id, ver: v.folder ? v.id : null };
+    onopen(head.id);
+  }
   function pickVersion(sel) {
-    const id = sel.value;
-    if (id.startsWith("soft:")) {
-      sel.value = viewed?.id ?? "";
-      return onopen(id.slice(5));
-    }
-    view(id);
+    const v = family.find((x) => x.id === sel.value);
+    if (v) showVersion(v);
   }
   let adding = $state(null); // the Add version dialog
   // "versions" that start different programs are usually different games (an engine's folder
@@ -70,12 +79,24 @@
     const a = $state.snapshot(adding);
     error = "";
     try {
+      if (a.how === "here") {
+        const g = canJoin.find((x) => x.id === a.game);
+        // (its own name and group stay with it)
+        await api.placeSet(a.game, { group: g?.soft?.place?.group ?? "", name: g?.soft?.place?.name ?? "", version_of: head.id, label: a.version.trim() });
+        adding = null;
+        await onchanged();
+        return;
+      }
       await api.addVersion(game.id, a.version.trim(), a.current.trim(), a.how === "file" ? a.source : null, a.how === "link" ? a.url.trim() : null);
       adding = null;
     } catch (e) {
       error = String(e);
     }
   }
+  // games that can go into this list as they are: of the same kind, without versions of their own
+  const canJoin = $derived(allGames.filter((g) => g.kind === head.kind && g.id !== head.id && !g.versions?.length).sort((a, b) => (b.group === head.group) - (a.group === head.group) || a.name.localeCompare(b.name)));
+  const restOf = (name) => (name.toLowerCase().startsWith(head.name.toLowerCase()) && name.slice(head.name.length).replace(/^[\s\-_:.–—]+/, "").trim()) || name;
+  const addStart = () => ({ version: "", current: "", source: "", url: "", game: "", how: head.kind === "Recomp" || softs.length ? "here" : "file" });
   // files dropped while the Add version dialog is open are the new version
   $effect(() => {
     if (!adding) return;
@@ -235,11 +256,13 @@
   }
 
   const addsFirst = "Not in Steam yet: Play asks to add it, then starts it";
-  // (one that can't be played though it has a program: this is a Windows PC, and it's for Linux)
+  // (one that can't be played though it has a program: that's for another system)
+  const packed = $derived((viewed ?? game).packed);
   const noProgram = $derived(
-    !(viewed ?? game).program ? "No program to start was found in its folder"
-      : me.guest ? "Only for Linux so far: whoever keeps this shelf can add its Windows version"
-      : "Only for Linux so far: add its Windows version below",
+    packed ? "It's still packed (it couldn't be unpacked): download it, then unpack it yourself"
+      : !(viewed ?? game).program ? "No program to start was found in its folder"
+      : me.guest ? "No program for this system yet: whoever keeps this shelf can add one"
+      : "No program for this system yet: add one below, under Programs",
   );
 
   const arts = [
@@ -249,7 +272,7 @@
     { id: "icon", label: "Icon", hint: "Square", ratio: "1 / 1" },
   ];
   const kindText = $derived(
-    game.kind === "Steam" ? "Steam" : game.kind === "Rom" ? `Emulator · ${game.system}` : game.platform === "Linux" ? "Linux" : me.os === "linux" ? "Windows · Proton" : "Windows",
+    game.kind === "Steam" ? "Steam" : game.kind === "Rom" ? `Emulator · ${game.system}` : game.platform === "Linux" || game.platform === "Mac" ? game.platform : me.os === "linux" ? "Windows · Proton" : "Windows",
   );
   // a game kept in several versions: Play uses the one chosen here (or the newest)
   let picker = $state(null);
@@ -298,8 +321,10 @@
   );
   const canRestore = $derived(["OnlyShelf", "ShelfNewer", "Unknown"].includes(game.fresh_code));
 
-  // Play ▾: which version (or game placed here softly) to play
-  const choices = $derived((game.versions ?? []).filter((v) => v.soft || v.folder || v.id === game.version_id));
+  // Play ▾: which version to play
+  const choices = $derived(family);
+  // the one Play starts from the tile (and, of its real versions, Steam's entry)
+  const playsId = $derived(head.tile?.id ?? head.version_id);
   let playMenu = $state(null); // where the menu opens: { x, y }
   let playBox = $state(null);
   function togglePlayMenu() {
@@ -311,7 +336,7 @@
     playMenu = { x: Math.max(8, Math.min(r.left, window.innerWidth - 330)), y: below ? r.bottom + 6 : null, up: below ? null : window.innerHeight - r.top + 6 };
   }
   // Play starts the version shown; Steam's entry starts it from then on (the newest: whichever
-  // is newest from then on). A game placed here softly has its own Steam entry.
+  // is newest from then on). One with a folder of its own has its own Steam entry.
   // A game Steam doesn't have yet: ask to add it, with Steam restarting for it.
   let toSteam = $state(null); // { id, name }
   const steamBusy = $derived(jobs.some((j) => !j.done && j.what === "steam"));
@@ -322,18 +347,18 @@
     if (v.soft) return run(start(v.id, v.label));
     await run(
       (async () => {
-        if (v.folder && v.id !== game.version_id) {
-          await api.setVersion(game.id, v.id === newest?.id ? "" : v.folder);
+        if (v.folder && v.id !== head.version_id) {
+          await api.setVersion(head.id, v.id === headReal[0]?.id ? "" : v.folder);
           await onchanged();
         }
-        await start(game.id, game.name);
+        await start(head.id, head.name);
       })(),
     );
   }
   async function playPick(v) {
     playMenu = null;
-    if (!v.soft && v.folder) view(v.id);
     await playVersion(v);
+    if (!toSteam && !error) showVersion(v);
   }
   function closeMenu(e) {
     if (!playMenu) return;
@@ -374,7 +399,7 @@
         <div class="meta">
           <button class="pill link" onclick={() => onnav(game.kind)} title="All {game.kind_label}">{game.kind_label}</button>
           {#if game.group}<button class="pill link" onclick={() => onnav(game.kind, { group: game.group })} title="Everything in {game.group}">{game.group}</button>{/if}
-          {#if real.length > 1}<button class="pill ver link" onclick={() => picker?.focus()} title="Pick the version to show and play">{real.length} versions</button>{/if}
+          {#if family.length > 1}<button class="pill ver link" onclick={() => picker?.focus()} title="Pick the version to show and play">{family.length} versions</button>{/if}
           <button class="pill link" onclick={() => onnav(game.kind, kindFilter)} title="More like this">{kindText}</button>
           {#if game.size}<span class="pill">{human(game.size)}</span>{/if}
           {#if game.kind === "Steam"}
@@ -384,6 +409,7 @@
           {:else}
             <button class="pill link" onclick={() => onnav(game.kind, { filter: "shelf" })} title="Everything that's only on the shelf"><span class="dot"></span>On the shelf</button>
           {/if}
+          {#if packed}<span class="pill" title={noProgram}>📦 Packed: download only</span>{/if}
         </div>
         {#if game.kind !== "Steam"}
           <div class="tags">
@@ -401,7 +427,7 @@
             {/if}
           </div>
         {/if}
-        {#if game.soft}
+        {#if game.soft && !inList}
           {@const p = game.soft.place}
           <div class="softnote">
             <span>↗ Placed softly {p.version_of ? `as a version of ${allGames.find((x) => x.id === p.version_of)?.name ?? p.version_of}` : `in ${p.group}`}: its folder is still <span class="mono">{game.soft.group}/{game.soft.name}</span>.</span>
@@ -415,29 +441,24 @@
             <button class="btn small" disabled={busy || !status.shelf_online} onclick={() => run(api.setSeparate(game.id, true).then(onchanged))}>Show them as separate games</button>
           </div>
         {/if}
-        {#if real.length}
+        {#if family.length}
           <div class="vpick">
             <span class="faint">Version</span>
-            <select class="input" bind:this={picker} value={viewed?.id} onchange={(e) => pickVersion(e.currentTarget)}
-              title="Shows that version: its pictures, About, screenshots and files. Play starts it. ★ the newest · ▶ the one Steam's entry starts">
-              {#each real as v, i (v.id)}
-                <option value={v.id}>{v.label}{i === 0 ? " ★" : ""}{v.id === game.version_id ? " ▶" : ""}{v.built ? ` · ${day(v.built)}` : ""}{v.on_pc ? " · on this PC" : ""}{v.playable ? "" : " · no program found"}{v.old ? " · old" : ""}</option>
+            <select class="input" bind:this={picker} value={nowId} onchange={(e) => pickVersion(e.currentTarget)}
+              title="Shows that version: its pictures, About, screenshots and files. Play starts it. ★ the newest · ▶ the one Play starts from the library">
+              {#each family as v (v.id)}
+                <option value={v.id}>{v.label}{headReal.length && v.id === headReal[0].id ? " ★" : ""}{v.id === playsId ? " ▶" : ""}{v.built ? ` · ${day(v.built)}` : ""}{v.on_pc ? " · on this PC" : ""}{v.playable || v.packed ? "" : " · no program found"}{v.old ? " · old" : ""}</option>
               {/each}
-              {#if softs.length}
-                <optgroup label="Placed here softly (opens its own page)">
-                  {#each softs as v (v.id)}<option value={`soft:${v.id}`}>↗ {v.label}</option>{/each}
-                </optgroup>
-              {/if}
             </select>
-            {#if !me.guest}
+            {#if inList}
+              <button class="btn small ghost" disabled={busy || (!me.guest && !status.shelf_online)} onclick={() => run(api.placeSet(game.id, null).then(onchanged))}
+                title="Take it out of this list: it's a game of its own in the library again. Nothing moves">Not a version?</button>
+              {#if !me.guest && game.kind !== "Recomp"}<button class="btn small ghost" disabled={busy || !status.shelf_online} onclick={() => run(api.placeMakeReal(game.id).then((id) => onmoved(id)))}
+                title="Move its folder into {head.name}'s: one Steam entry for all of them">Move its folder there</button>{/if}
+            {:else if real.length && !me.guest}
             <button class="btn small ghost" disabled={busy || !status.shelf_online} onclick={() => separate(true)}
               title="These folders are different games, not versions of {game.name}: list each one on its own">Different games?</button>
             {/if}
-          </div>
-        {:else if softs.length}
-          <div class="vpick">
-            <span class="faint">Also here</span>
-            {#each softs as v (v.id)}<button class="btn small ghost" onclick={() => onopen(v.id)} title="Placed here softly: opens its own page">↗ {v.label}</button>{/each}
           </div>
         {:else if game.in_collection && !me.guest}
           <div class="vpick">
@@ -449,12 +470,12 @@
           {#if choices.length > 1}
             <div class="playgroup" bind:this={playBox}>
               <button class="btn play" disabled={busyOn(viewed?.id ?? game.id, ["add", "mod", "saves"]) || !(viewed ?? game).playable} onclick={() => (viewed ? playVersion(viewed) : run(start(game.id, game.name)))}
-                title={!(viewed ?? game).playable ? noProgram : !game.steam_id ? addsFirst : viewed ? `Start ${viewed.label} in Steam${viewed.id === game.version_id ? "" : " (Steam's entry starts it from now on)"}` : `Start ${game.name} in Steam`}><Icon name="play" /> Play{viewed ? ` ${viewed.label}` : ""}</button>
-              <button class="btn play more" aria-haspopup="menu" aria-expanded={!!playMenu} onclick={togglePlayMenu} title="Choose which version or game to play">▾</button>
+                title={!(viewed ?? game).playable ? noProgram : !game.steam_id ? addsFirst : viewed ? `Start ${viewed.label} in Steam${viewed.id === game.version_id ? "" : " (Steam's entry starts it from now on)"}` : `Start ${nowLabel || game.name} in Steam`}><Icon name="play" /> Play{nowLabel ? ` ${nowLabel}` : ""}</button>
+              <button class="btn play more" aria-haspopup="menu" aria-expanded={!!playMenu} onclick={togglePlayMenu} title="Choose which version to play">▾</button>
             </div>
           {:else if game.steam_id}
             <button class="btn play" onclick={() => run(start(game.id, game.name))}><Icon name="play" /> Play</button>
-          {:else if game.kind !== "Steam"}
+          {:else if game.kind !== "Steam" && !packed}
             <button class="btn play" disabled={!game.playable || busyOn(game.id)} onclick={() => run(start(game.id, game.name))}
               title={game.playable ? addsFirst : noProgram}><Icon name="play" /> Play</button>
           {/if}
@@ -471,17 +492,17 @@
             {#if viewed.on_pc}
               <button class="btn danger" disabled={busyOn(viewed.id)} onclick={() => run(api.remove(viewed.id))} title={me.guest ? "Your saves stay on this PC." : "Saves go to the shelf first."}><Icon name="remove" /> Remove {viewed.label} from PC</button>
             {:else}
-              <button class="btn" disabled={busyOn(viewed.id) || !status.shelf_online || !viewed.playable} onclick={() => run(api.install(viewed.id))}><Icon name="download" /> Copy {viewed.label} to this PC</button>
+              <button class="btn" disabled={busyOn(viewed.id) || !status.shelf_online || !(viewed.playable || viewed.packed)} onclick={() => run(api.install(viewed.id))}><Icon name="download" /> {viewed.packed ? "Download" : "Copy"} {viewed.label} to this PC</button>
             {/if}
           {:else if game.on_pc}
             <button class="btn danger" disabled={busyOn(game.id)} onclick={() => run(api.remove(game.id))}
               title="{me.guest ? 'Your saves stay on this PC' : 'Saves go to the shelf first'}. It stays in Steam and copies again when you press Play."><Icon name="remove" /> Remove from PC</button>
           {:else}
-            <button class="btn" disabled={busyOn(game.id) || !status.shelf_online || !game.playable} onclick={() => run(api.install(game.id))}><Icon name="download" /> Copy to this PC</button>
+            <button class="btn" disabled={busyOn(game.id) || !status.shelf_online || !(game.playable || game.packed)} onclick={() => run(api.install(game.id))}><Icon name="download" /> {game.packed ? "Download to this PC" : "Copy to this PC"}</button>
           {/if}
-          {#if isProgram(game.kind) && !me.guest}
-            <button class="btn" disabled={!status.shelf_online} onclick={() => (adding = { version: "", current: "", source: "", url: "", how: "file" })}
-              title="Add another version of {game.name}: from a file, a folder, or its download link"><Icon name="add" /> Add version</button>
+          {#if isProgram(game.kind) && !me.guest && !(inList && headReal.length)}
+            <button class="btn" disabled={!status.shelf_online} onclick={() => (adding = addStart())}
+              title="Add another version of {head.name}: a game that's here already, a file, a folder, or its download link"><Icon name="add" /> Add version</button>
           {/if}
           {#if game.kind !== "Steam" && me.guest}
             <button class="btn" disabled={busy} onclick={() => (moving = true)} title={busy ? waitFor : "Give it another name, or show it in another group. Only on this PC"}><Icon name="edit" /> Rename / Place</button>
@@ -584,25 +605,30 @@
             </div>
           {/if}
         </div>
-        <div class="box">
-          <h4>How it starts{viewed ? ` · ${viewed.label}` : ""}</h4>
-          <dl>
-            {#if game.kind === "Steam"}
-              <dt>App id</dt><dd>{game.appid}</dd>
-              <dt>Shelf build</dt><dd>{game.buildid}</dd>
-            {:else}
-              <dt>Program</dt><dd class="mono">{(viewed ? viewed.program : game.program) || "none found"}</dd>
-              {#if info?.rom_command}<dt>Command</dt><dd class="mono">{info.rom_command}</dd>{/if}
-              <dt>In Steam</dt><dd>{game.steam_id ? "yes" : "not yet: Update Steam library"}</dd>
+        {#if isProgram(game.kind)}
+          <Programs id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} program={viewed ? viewed.program : game.program} insteam={!!game.steam_id} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor}>
+            {#if game.platform === "Windows" && me.os === "linux" && info}
+              <label class="dlog" title="Proton writes everything the game does. Use it to find out why a game won't start; it makes 3D games very slow, and the log gets huge. It switches itself off when the game starts, so only that one run is logged in full.">
+                <input type="checkbox" checked={info.detailed_log} onchange={(e) => run(api.detailedLogSet(game.id, e.currentTarget.checked).then(loadInfo))} />
+                <span>Full Proton log for the next start only (to find problems: it makes games slow)</span>
+              </label>
             {/if}
-          </dl>
-          {#if game.platform === "Windows" && info}
-            <label class="dlog" title="Proton writes everything the game does. Use it to find out why a game won't start; it makes 3D games very slow, and the log gets huge. It switches itself off when the game starts, so only that one run is logged in full.">
-              <input type="checkbox" checked={info.detailed_log} onchange={(e) => run(api.detailedLogSet(game.id, e.currentTarget.checked).then(loadInfo))} />
-              <span>Full Proton log for the next start only (to find problems: it makes games slow)</span>
-            </label>
-          {/if}
-        </div>
+          </Programs>
+        {:else}
+          <div class="box">
+            <h4>How it starts{viewed ? ` · ${viewed.label}` : ""}</h4>
+            <dl>
+              {#if game.kind === "Steam"}
+                <dt>App id</dt><dd>{game.appid}</dd>
+                <dt>Shelf build</dt><dd>{game.buildid}</dd>
+              {:else}
+                <dt>Program</dt><dd class="mono">{(viewed ? viewed.program : game.program) || "none found"}</dd>
+                {#if info?.rom_command}<dt>Command</dt><dd class="mono">{info.rom_command}</dd>{/if}
+                <dt>In Steam</dt><dd>{game.steam_id ? "yes" : "not yet: Update Steam library"}</dd>
+              {/if}
+            </dl>
+          </div>
+        {/if}
         {#if game.kind !== "Steam"}
           <div class="box">
             <h4>Files{viewed ? ` · ${viewed.label}` : ""}</h4>
@@ -614,7 +640,7 @@
                 </button>
               </div>
             {/if}
-            <p class="muted small">Like Steam's Verify integrity: checks the copy on this PC against the game's fingerprints and downloads any damaged or missing file again from the shelf. Settings and saves the game changed are kept.{#if !me.guest} The shelf itself only changes when you add or re-download the game. Not on this PC yet: the shelf copy is checked instead and patched from the download link.{/if}</p>
+            <p class="muted small">Like Steam's Verify integrity: checks the copy on this PC against the game's fingerprints and downloads any damaged or missing file again from the shelf. Settings and saves the game changed are kept.{#if !me.guest}{" "}The shelf itself only changes when you add or re-download the game. Not on this PC yet: the shelf copy is checked instead and patched from the download link.{/if}</p>
             <div class="row">
               <button class="btn small" disabled={busyOn(targetId) || !status.shelf_online || (me.guest && !(target ?? game).on_pc)} onclick={() => run(api.verify(targetId))}>✔ Verify</button>
               {#if !own && !me.guest}
@@ -657,13 +683,7 @@
             <Extras id={targetId} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           {/if}
           {#if isProgram(game.kind)}
-            <Recomp id={targetId} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
-          {/if}
-          {#if isProgram(game.kind)}
             <Mods id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} versions={real.filter((v) => v.id !== targetId)} {jobs} {ondroptarget} held={modsWait} {waitFor} />
-          {/if}
-          {#if isProgram(game.kind) && !me.guest}
-            <Windows id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           {/if}
           <Saves id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} held={busyOn(targetId)} {waitFor} />
           <Kept id={targetId} label={real.length > 1 ? (viewed?.label ?? "") : ""} {jobs} online={status.shelf_online} {ondroptarget} held={keptWait} {waitFor} />
@@ -769,14 +789,22 @@
 {#if adding}
   <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && (adding = null)}>
     <div class="modal small">
-      <header><h2>Add a version of {game.name}</h2><button class="btn ghost" onclick={() => (adding = null)}>✕</button></header>
+      <header><h2>Add a version of {head.name}</h2><button class="btn ghost" onclick={() => (adding = null)}>✕</button></header>
       <div class="body addv">
-        {#if !real.length}
+        {#if !real.length && adding.how !== "here"}
           <p class="muted small">{game.name} isn't kept in versions yet. The copy on the shelf becomes one version, the new one another; both stay one entry in Steam, with a version menu.</p>
           <label class="field"><span>The version you already have is called</span><input class="input" bind:value={adding.current} placeholder="e.g. 0.0.1" /></label>
         {/if}
         <label class="field"><span>The new version is called</span><input class="input" bind:value={adding.version} placeholder="e.g. 3.2.1" /></label>
         <div class="field"><span>From</span>
+          <label class="radio"><input type="radio" name="addv" checked={adding.how === "here"} onchange={() => (adding.how = "here")} /> <span><b>A game that's in the library already</b><br /><span class="faint">Nothing moves: both keep their folder, saves, pictures and Steam entry.</span></span></label>
+          {#if adding.how === "here"}
+            <select class="input" bind:value={adding.game} onchange={() => { const g = canJoin.find((x) => x.id === adding.game); if (g) adding.version = restOf(g.name); }}>
+              <option value="" disabled>Choose a game…</option>
+              {#each canJoin as g (g.id)}<option value={g.id}>{g.name}{g.group && g.group !== head.group ? ` (${g.group})` : ""}</option>{/each}
+            </select>
+          {/if}
+          {#if !inList}
           <label class="radio"><input type="radio" name="addv" checked={adding.how === "file"} onchange={() => (adding.how = "file")} /> <span><b>A file or folder on this PC</b> <span class="faint">(or drop it here)</span><br /><span class="faint mono">{adding.source || "zip, 7z, rar, or the game's folder"}</span></span></label>
           {#if adding.how === "file"}
             <div class="row">
@@ -788,14 +816,15 @@
           {#if adding.how === "link"}
             <input class="input mono" bind:value={adding.url} placeholder="https://… (direct, GitHub, Game Jolt, Google Drive, MEGA)" />
           {/if}
+          {/if}
         </div>
-        <p class="faint small">After it's added, open the version on the game's page to give it its own logo, pictures and description. Whatever it leaves empty comes from the newest version.</p>
+        {#if adding.how !== "here"}<p class="faint small">After it's added, open the version on the game's page to give it its own logo, pictures and description. Whatever it leaves empty comes from the newest version.</p>{/if}
         {#if error}<p class="error">{error}</p>{/if}
       </div>
       <footer>
         <button class="btn" onclick={() => (adding = null)}>Cancel</button>
         <button class="btn primary"
-          disabled={!adding.version.trim() || (!real.length && !adding.current.trim()) || (adding.how === "file" ? !adding.source : !adding.url.trim())}
+          disabled={!adding.version.trim() || (adding.how === "here" ? !adding.game : (!real.length && !adding.current.trim()) || (adding.how === "file" ? !adding.source : !adding.url.trim()))}
           onclick={addVersion}>Add {adding.version.trim() || "version"}</button>
       </footer>
     </div>
@@ -805,16 +834,15 @@
 {#if playMenu}
   <div class="playmenu" role="menu" style:left="{playMenu.x}px" style:top={playMenu.y != null ? `${playMenu.y}px` : null} style:bottom={playMenu.up != null ? `${playMenu.up}px` : null}>
     {#each choices as v (v.id)}
-      <button role="menuitem" class:on={v.id === game.version_id} class:softv={v.soft} disabled={v.soft ? false : (v.folder && !v.playable) || (!v.folder && !game.playable)}
-        onclick={() => playPick(v)}>
-        <span class="pname">{v.label}{#if v.soft}<span class="vmark">↗</span>{/if}</span>
+      <button role="menuitem" class:on={v.id === playsId} disabled={!v.playable} onclick={() => playPick(v)}>
+        <span class="pname">{v.label}</span>
         <span class="faint small">
-          {#if v.soft}its own game, placed here softly{:else}{v.id === real[0]?.id ? "newest" : v.built ? day(v.built) : ""}{v.old ? " · old" : ""}{v.folder && !v.playable ? " · no program found" : ""}{/if}{v.on_pc ? " · on this PC" : ""}
+          {[v.id === headReal[0]?.id ? "newest" : v.built ? day(v.built) : "", v.old ? "old" : "", v.packed ? "still packed" : v.playable ? "" : "no program found", v.on_pc ? "on this PC" : "on the shelf"].filter(Boolean).join(" · ")}
         </span>
-        {#if v.id === game.version_id}<span class="vmark" title="Play starts this one">▶</span>{/if}
+        {#if v.id === playsId}<span class="vmark" title="Play starts this one">▶</span>{/if}
       </button>
     {/each}
-    {#if !game.steam_id}<p class="faint small pad">Not in Steam yet: Play adds it first.</p>{/if}
+    {#if !head.steam_id}<p class="faint small pad">Not in Steam yet: Play adds it first.</p>{/if}
   </div>
 {/if}
 
@@ -895,7 +923,7 @@
   .poster.edit .pen { right: 10px; bottom: 10px; }
   .poster.edit:hover { box-shadow: 0 18px 40px rgba(0, 0, 0, .55), 0 0 0 2px var(--accent); }
   .pill.link { cursor: pointer; color: inherit; font: inherit; }
-  .vpick { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+  .vpick { display: flex; align-items: center; gap: 10px; margin: 14px 0 12px; }
   .vtarget { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 10px; }
   .vpick select { width: auto; min-width: 260px; max-width: 520px; padding: 7px 10px; background: rgba(var(--bg-rgb), .7); backdrop-filter: blur(6px); }
   .pill.link:hover { border-color: var(--accent); color: var(--text); background: rgba(var(--panel-2-rgb), .9); }
@@ -925,7 +953,6 @@
   .playmenu button .vmark:last-child { grid-column: 2; grid-row: 1 / span 2; }
   .playmenu button:hover:not(:disabled) { background: var(--hover); }
   .playmenu button.on { background: rgba(var(--accent-rgb), .14); }
-  .playmenu button.softv .pname { font-style: italic; }
   .playmenu button:disabled { opacity: .45; cursor: not-allowed; }
   .playmenu .pad { margin: 6px 10px; }
   .error { color: var(--bad); margin: 10px 0 0; user-select: text; }

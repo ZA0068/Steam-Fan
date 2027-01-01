@@ -56,11 +56,16 @@ const games = [
   mk("nonsteam", "Demos", "Rog and Roll"),
   mk("recomp", "Super Mario Bros", "Super Mario 3D World + Bowser's Fury", { on_pc: true, platform: "Linux", program: "Super3D" }),
   mk("recomp", "Super Mario Bros", "Super Mario Maker 2", { platform: "Linux", program: "smm2recomp" }),
+  mk("recomp", "Super Mario Bros", "Mario Kart Wii", { on_pc: true, platform: "Linux", program: "MarioKartWii", steam_id: 21, art: { cover: "https://picsum.photos/id/1071/600/900", hero: null, logo: null, icon: null } }),
+  mk("recomp", "Super Mario Bros", "Mario Kart Wii Retro Rewind", { platform: "Linux", program: "RetroRewind", steam_id: 22, art: { cover: "https://picsum.photos/id/1072/600/900", hero: null, logo: null, icon: null },
+    soft: { group: "Super Mario Bros", name: "Mario Kart Wii Retro Rewind", place: { group: "", name: "", version_of: "recomp:Super Mario Bros/Mario Kart Wii", label: "Retro Rewind" } } }),
   mk("recomp", "Zelda", "Majora's Mask", { on_pc: true, platform: "Linux", program: "Zelda64Recompiled" }),
   mk("rom", "wii", "Super Mario Galaxy [VBKP]"),
   mk("rom", "wii/Mario", "Mario Kart Wii [RMCP]", { system: "wii", group: "wii" }),
   mk("rom", "WIIU", "SUPER MARIO 3D WORLD [ARDP]", { program: "" }),
   mk("rom", "switch", "Captain Toad"),
+  // couldn't be unpacked: download only
+  mk("rom", "switch", "Kirby's Locked Dream", { program: "", playable: false, packed: true }),
   mk("steam", "Steam", "Portal 2", { fresh: "up to date", fresh_code: "Same", on_pc: true, size: 12e9, appid: 620, steam_id: 620, art: { cover: "https://picsum.photos/id/1015/600/900", thumb: "https://picsum.photos/id/1015/300/450", hero: "https://picsum.photos/id/1015/1920/620", logo: "/logo.svg", icon: null } }),
   mk("steam", "Steam", "Commander: Conquest of the Americas Gold", { fresh: "on shelf", fresh_code: "OnlyShelf", size: 2e9, appid: 254020, steam_id: 254020 }),
 ];
@@ -85,12 +90,12 @@ const relOf = (id) => id.slice(id.indexOf(":") + 1);
 // updates and DLC of the demo emulator games
 const extrasHere = new Set();
 const recompSent = new Set();
-// Windows versions: 3D World has a finished one, Majora's Mask one that isn't set up, the rest none
-const winVersions = {
-  "3D World": { program: "Super3D.exe", size: 1.1e8, files: 214, built: 1796256000, ready: true },
-  "Majora": { program: "Zelda64Recompiled.exe", size: 4.2e7, files: 31, built: 1794873600, ready: false },
+// programs for other systems: 3D World has a finished one, Majora's Mask one that isn't set up
+const others = {
+  "3D World": [{ system: "windows", program: "Super3D.exe", size: 1.1e8, files: 214, built: 1796256000, ready: true }],
+  "Majora": [{ system: "windows", program: "Zelda64Recompiled.exe", size: 4.2e7, files: 31, built: 1794873600, ready: false }],
 };
-const winOf = (id) => Object.keys(winVersions).find((k) => id.includes(k)) ?? id;
+const othersOf = (id) => (others[Object.keys(others).find((k) => id.includes(k)) ?? id] ??= []);
 function extrasOf(id) {
   const g = games.find((x) => x.id === id);
   if (g?.kind !== "Rom" || !["wiiu", "switch"].includes(g.system.toLowerCase())) return null;
@@ -136,7 +141,9 @@ export function mockListen(event, fn) {
   return () => heard[event].splice(heard[event].indexOf(fn), 1);
 }
 const tell = (event, payload) => (heard[event] ?? []).forEach((f) => f(payload));
-const jobList = () => mockJobs.map(({ ms, cancelled, ...j }) => ({ ...j }));
+// localStorage "mock-outside" = "1": an upload started in a terminal
+const outside = () => globalThis.localStorage?.getItem("mock-outside") !== "1" ? [] : [{ id: 2 ** 50 + 1, title: "Adding Fire Emblem Engage to the shelf", what: "add", game: null, waiting: false, status: "sending the files to the server", done_bytes: 8_300_000_000, total_bytes: 17_600_000_000, speed: 13_800_000, time_left: 674, fraction: 0.47, done: false, error: null, result: null, outside: true }];
+const jobList = () => [...outside(), ...mockJobs.map(({ ms, cancelled, ...j }) => ({ ...j }))];
 let lastJob = 0;
 const ownUp = { version: "1.0.9", seq: 10, date: "2026-12-06 01:51 UTC", undo_to: null, held: false };
 function mockJob(title, what, game, ms = 9000) {
@@ -197,6 +204,8 @@ function modsOf(id) {
         mods: [m("CL_ModernSonic-V5.12", { key: "mod:a", added: 1766600000, source: "https://gamebanana.com/mods/1" }), m("CL_Tails.pk3", { empty: true, size: 0 }), m("ML_Hills.zip", { unusable: true }), ...Array.from({ length: 9 }, (_, i) => m(`KL_Level-v${i + 1}.pk3`))] }
     : id.includes("Sonic World")
       ? { place: { folder: "Mods", made: false, kinds: [], loads: [], world: { finds: true, stages: "", slots: 64, theme: "" } }, why: "", here: "", mods: [m("Shadow Android", { key: "mod:Shadow Android", files: 52, added: 1766600000, source: "https://gamebanana.com/mods/2" })] }
+    : id.includes("A.I.R.")
+      ? { place: { folder: "mods", made: false, kinds: [], loads: [] }, why: "", here: "", mods: Array.from({ length: 300 }, (_, i) => m(`${["neo_sonic", "Hill Top", "spanish.txt", "Metal Madness"][i % 4]} ${i + 1}`, { kind: ["character", "stage", "language", "music"][i % 7 % 4], files: 1 + (i % 40), size: 4000 * (i + 1) })) }
     : id === "v2"
       ? { place: { folder: "Mods", made: false, kinds: ["Characters", "Stages"], loads: [], world: { finds: false, stages: "Mods/Stages", slots: 26, theme: "CustomTheme2" } }, why: "", here: "", mods: Array.from({ length: 6 }, (_, i) => m(`ori${i + 1}`, { key: `Mods/Characters/ori${i + 1}`, kind: "Characters", files: 44 })) }
     : id === "v3"
@@ -204,6 +213,21 @@ function modsOf(id) {
       : { place: { folder: "Mods", made: true, kinds: [], loads: [] }, why: id.includes("Kirby") ? "Steam-Fan-Server on the NAS is older than mods: press Update server (Settings › Steam-Fan-Server) first, then mods can be added and removed here" : "", here: "", mods: [] });
 }
 const base = (p) => p.split(/[\\/]/).pop();
+
+/** What the window does with games in another one's version list. */
+let mockLast = null; // the one played last
+function mockLibrary() {
+  const all = (mockGuest() ? games.filter((g) => g.kind !== "Steam") : games).map((g) => ({ ...g, version_id: g.version_id ?? g.id, versions: (g.versions ?? []).filter((v) => !v.soft || !games.some((x) => x.id === v.id)) }));
+  const as = (g, label, soft) => ({ id: g.id, folder: "", label, on_pc: g.on_pc, playable: g.playable, packed: !!g.packed, built: 0, old: false, program: g.program, soft, art: g.art, own_art: [], own_info: false });
+  const listed = all.filter((g) => g.soft?.place?.version_of && all.some((h) => h.id === g.soft.place.version_of));
+  for (const g of listed) {
+    const h = all.find((x) => x.id === g.soft.place.version_of);
+    if (!h.versions.length) h.versions.push(as(h, h.name, false));
+    h.versions.push(as(g, g.soft.place.label || g.name, true));
+    if (mockLast === g.id) h.tile = { id: g.id, label: g.soft.place.label || g.name, on_pc: g.on_pc, art: g.art };
+  }
+  return { games: all.filter((g) => !listed.includes(g)), listed };
+}
 
 export function mock(cmd, args = {}) {
   switch (cmd) {
@@ -217,7 +241,7 @@ export function mock(cmd, args = {}) {
     case "import_inspect": {
       const n = base(args.path);
       const archive = /\.(zip|7z|rar)$/i.test(n);
-      return { source: args.path, is_archive: archive, name: n.replace(/\.(zip|7z|rar)$/i, ""), kind: "Fan", system: "", found: n.includes("Docs") ? [] : ["Game.exe"], files: 140 + n.length, size: 1_000_000_000 + n.length * 37_000_000, inner: "" };
+      return { source: args.path, is_archive: archive, name: n.replace(/\.(zip|7z|rar)$/i, ""), kind: "Fan", system: "", found: n.includes("Docs") ? [] : ["Game.exe"], files: 140 + n.length, size: 1_000_000_000 + n.length * 37_000_000, inner: "", packed: n.includes("Locked") ? "the archive needs a password" : "", locked: n.includes("Locked"), clutter: archive ? ["visit us.url", "Thumbs.db"] : [], clutter_size: archive ? 2048 : 0, belongs: n.includes("Sonic") ? { group: "Sonic", sure: true, likely: ["Sonic", "Mario"] } : { group: "", sure: false, likely: ["Mario", "Sonic"] } };
     }
     case "import_place": return mockJob(`Adding ${[args.name, args.version].filter(Boolean).join(" ")} to the shelf`, "add", [`${args.kind === "NonSteam" ? "nonsteam" : args.kind.toLowerCase()}:${args.group}`, args.name, args.version].filter(Boolean).join("/"));
     case "add_version": return mockJob(`Adding ${games.find((g) => g.id === args.id)?.name ?? ""} ${args.version}`, "add", `${args.id}/${args.version}`);
@@ -264,16 +288,20 @@ export function mock(cmd, args = {}) {
     case "recomp_send":
       setTimeout(() => recompSent.add(args.id), 3500);
       return mockJob(`Putting the finished ${games.find((x) => x.id === args.id)?.name} on the shelf`, "recomp", args.id, 4000);
-    case "windows_look": {
+    case "programs_look": {
       const g = games.find((x) => x.id === args.id);
-      return g?.platform === "Linux" ? { version: winVersions[winOf(args.id)] ?? null, not_needed: false, free: 2.1e12, why: "" } : null;
+      if (!g || g.kind === "Rom" || g.kind === "Steam") return null;
+      const own = { system: g.platform.toLowerCase(), own: true, program: g.program, size: 0, files: 0, built: 1796256000, ready: true };
+      return { programs: [own, ...othersOf(args.id).map((p) => ({ ...p, own: false }))], here: { macos: "mac" }[mockOs()] ?? mockOs(), free: 2.1e12, why: "" };
     }
-    case "windows_add":
-      setTimeout(() => (winVersions[winOf(args.id)] = { program: "smm2recomp.exe", size: 3.8e7, files: 40, built: 1798675200, ready: false }), 2500);
-      return mockJob(`Adding the Windows version of ${games.find((x) => x.id === args.id)?.name}`, "windows", args.id, 2600);
-    case "windows_remove":
-      delete winVersions[winOf(args.id)];
-      return `${games.find((x) => x.id === args.id)?.name}'s Windows version is in the shelf's trash for 30 days (Settings > Trash puts it back)`;
+    case "programs_add":
+      setTimeout(() => othersOf(args.id).push({ system: "mac", program: "Game-macOS.dmg", size: 3.8e7, files: 1, built: 1798675200, ready: true }), 2500);
+      return mockJob(`Adding a program of ${games.find((x) => x.id === args.id)?.name}`, "programs", args.id, 2600);
+    case "programs_remove": {
+      const all = othersOf(args.id);
+      all.splice(all.findIndex((p) => p.system === args.system), 1);
+      return `${games.find((x) => x.id === args.id)?.name}'s ${args.system} program is in the shelf's trash for 30 days (Settings > Trash puts it back)`;
+    }
     case "extras_get": {
       const g = games.find((x) => x.id === args.id);
       setTimeout(() => extrasHere.add(args.id), 3500);
@@ -324,14 +352,17 @@ export function mock(cmd, args = {}) {
       setTimeout(() => (theirs ? ((mockOff[args.id] ??= {})[args.key] = true) : (st.mods = st.mods.filter((m) => m.key !== args.key))), 900);
       return mockJob(`Removing ${args.name}`, "mod", args.id, 1000);
     }
-    case "play": return args.direct || !mockSteam().id || !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
+    case "play":
+      mockLast = args.id;
+      setTimeout(() => tell("library-changed"), 50);
+      return args.direct || !mockSteam().id || !!(games.find((g) => g.id === args.id) ?? games.find((g) => g.versions?.some((v) => v.id === args.id && !v.soft)))?.steam_id;
     case "play_adding": {
       const g = games.find((x) => x.id === args.id);
       if (g?.name === "Rog and Roll") throw "New Super Mario Bros U Deluxe is running, and would be closed with Steam: save and close it first, then press Play again";
       setTimeout(() => { g.steam_id = 99; tell("library-changed"); }, 3000);
       return mockJob(`Adding ${g?.name} to Steam`, "steam", args.id, 5000);
     }
-    case "library": return { games: mockGuest() ? games.filter((g) => g.kind !== "Steam") : games, guest: mockGuest(), os: mockOs(), folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
+    case "library": return { ...mockLibrary(), guest: mockGuest(), os: mockOs(), folders: [...folders], shelf: "/mnt/nas-games", unknown_systems: ["Nintendo 64"], has_sgdb_key: false, configured: true };
     case "relocate": case "relocate_title": return mockMove(args.id, args.kind, args.group, args.name);
     case "rename": {
       const g = games.find((x) => x.id === args.id);
@@ -482,7 +513,12 @@ export function mock(cmd, args = {}) {
       { id: "azahar", os: "linux", have: "2127.1.1", newest: "2127.1.1", newer: false, error: "" },
       { id: "pcsx2", os: "linux", have: "2.9.248", newest: "", newer: null, limited: true, retry_at: Math.floor(Date.now() / 1000) + 300, error: "GitHub's limit of 60 lookups an hour from this internet connection is used up: it lets Steam-Fan ask again in 5 minutes" },
     ]), args.again ? 900 : 100));
-    case "place_set": case "place_make_real": return "fan:x";
+    case "place_set": {
+      const g = games.find((x) => x.id === args.id), p = args.place;
+      if (g) g.soft = p ? { group: g.group, name: g.name, place: { ...p } } : null;
+      return null;
+    }
+    case "place_make_real": return "fan:x";
     case "skins_list": return [{ id: "My Neon", name: "My Neon", author: "you", description: "An exported look" }];
     case "skin_load": return { json: JSON.stringify({ name: "My Neon", theme: { colors: { bg: "#0b0013", panel: "#1a0630", text: "#ffe9ff", accent: "#ff2bd6" }, radius: 2 }, layout: "grid", icon_set: "line" }), css: ".card .title { text-transform: uppercase; letter-spacing: 1px }", base: "art://localhost/skin/My%20Neon" };
     case "skin_install": return "My Neon";

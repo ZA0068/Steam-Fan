@@ -172,7 +172,7 @@
         </label>
         {#if versionOf}
           <label class="field ver"><span>Its name in the version list</span><input class="input" bind:value={sLabel} /></label>
-          <p class="faint small">It shows in that game's version strip, marked ↗; its own page, saves and Steam entry stay its own (Steam keeps its play time).</p>
+          <p class="faint small">It's in that game's version list then. Its page, pictures, saves and Steam entry stay its own (Steam keeps its play time).</p>
         {/if}
       {:else}
       <p class="muted">The folder moves on the shelf, and its saves, artwork, screenshots, history and the copy on this PC go with it. Its Steam entry stays the same, with its play time, and is updated the next time Steam's library is updated.</p>
